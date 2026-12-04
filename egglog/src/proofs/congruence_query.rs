@@ -2,8 +2,8 @@
 //! rewritten to read the view tables, and each matched fact collects a premise
 //! proof for the rule proofs the head writes.
 
+use super::congruence::{Anchor, CongruencePass};
 use super::proof_checker::is_container_side_condition;
-use super::proof_encoding::{Anchor, ProofInstrumentor};
 use super::proof_encoding_helpers::{body_expr_index, holds_sort, recomputable_premises};
 use crate::*;
 
@@ -20,7 +20,7 @@ pub(crate) struct BodyCtx<'a> {
     body: &'a [ResolvedFact],
 }
 
-impl ProofInstrumentor<'_> {
+impl CongruencePass<'_> {
     /// Instrument fact replaces terms with looking up
     /// canonical versions in the view.
     /// It also needs to look up references to globals.
@@ -154,7 +154,7 @@ impl ProofInstrumentor<'_> {
                     {
                         // The variable names a term some view row the body reads
                         // mentions, so that row's proof reaches it (see
-                        // [`ProofInstrumentor::request_anchor`]). Which row is
+                        // [`CongruencePass::request_anchor`]). Which row is
                         // only known once the whole body is walked, and the
                         // composition asking for the anchor usually drops it,
                         // so the row is both resolved and written late.
@@ -338,7 +338,7 @@ impl ProofInstrumentor<'_> {
     /// `:unsafe-seminaive`. A head that names no premise (`(panic …)`) reads
     /// none of it, so none of it is emitted; callers that build no proof at all
     /// (`run :until`, `check`) discard the lookups and the premises, and must
-    /// [`ProofInstrumentor::drop_pending_lookups`].
+    /// [`CongruencePass::drop_pending_lookups`].
     pub(super) fn instrument_facts_in(
         &mut self,
         facts: &[ResolvedFact],
@@ -373,8 +373,8 @@ impl ProofInstrumentor<'_> {
         self.instrument_facts_in(facts, None)
     }
 
-    /// [`ProofInstrumentor::fiat_reflexive_proof`] for a term of `sort_name`,
-    /// deferred (see [`ProofInstrumentor::defer_lookup`]): the returned variable
+    /// [`CongruencePass::fiat_reflexive_proof`] for a term of `sort_name`,
+    /// deferred (see [`CongruencePass::defer_lookup`]): the returned variable
     /// is bound wherever something first reads it, and nowhere if nothing does.
     fn reflexive_fiat_proof(&mut self, sort_name: &str, value: &str) -> String {
         let mut group = vec![];

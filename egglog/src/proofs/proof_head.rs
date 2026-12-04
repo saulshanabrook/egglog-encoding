@@ -23,10 +23,10 @@ use crate::{
     },
     core::ResolvedCall,
     proofs::{
+        congruence::CongruencePass,
+        congruence_lifting::{ProofBuilder, RuleFiringId, SynthKey},
         proof_checker::eval_expr_with_subst,
-        proof_encoding::ProofInstrumentor,
         proof_format::{Justification, Proof, ProofId, Proposition},
-        proof_lifting::{ProofBuilder, RuleFiringId, SynthKey},
     },
     typechecking::FuncType,
     util::{HashMap, HashSet, IndexMap},
@@ -1168,7 +1168,7 @@ impl ProofAlgebra for ProofBuilder<'_> {
 
 /// Applying the algebra emits the proof: each step is a row, named by the
 /// variable it binds.
-impl ProofAlgebra for ProofInstrumentor<'_> {
+impl ProofAlgebra for CongruencePass<'_> {
     type Proof = String;
 
     fn sym(&mut self, proof: String) -> String {

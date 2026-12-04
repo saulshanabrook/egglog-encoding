@@ -5,10 +5,10 @@
 //! defines the `ContainerRebuild` / `ContainerRebuildProof` primitives that
 //! canonicalize a container's elements to their union-find leaders (and, in
 //! proof mode, prove the rebuild). Also holds the encoder-side spec bookkeeping
-//! ([`ProofInstrumentor::build_container_rebuild_spec`] and the primitive-name
+//! ([`CongruencePass::build_container_rebuild_spec`] and the primitive-name
 //! lookups).
 
-use super::proof_encoding::ProofInstrumentor;
+use super::congruence::CongruencePass;
 use crate::exec_state::{Internal, RegistrySealed};
 use crate::*;
 use egglog_bridge::TableAction;
@@ -444,7 +444,7 @@ fn rebuild_leaves_with_proofs(
     Some(rebuild_with_leaders(cvs, es, sort, value, &leaders))
 }
 
-impl ProofInstrumentor<'_> {
+impl CongruencePass<'_> {
     /// Build the [`ContainerRebuildSpec`] for a container sort: mint and cache
     /// the fresh rebuild-primitive names. The primitives themselves are
     /// registered from the spec when the Sort is typechecked (see

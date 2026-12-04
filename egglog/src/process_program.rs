@@ -611,7 +611,7 @@ impl EGraph {
             }
 
             ResolvedNCommand::ProveExists(span, resolved_call) => {
-                let mut instrument = ProofInstrumentor::new(self);
+                let mut instrument = CongruencePass::new(self);
                 let (proof_store, proof_id) =
                     instrument
                         .prove_exists(&resolved_call)

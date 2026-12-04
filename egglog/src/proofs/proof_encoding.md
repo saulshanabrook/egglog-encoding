@@ -17,6 +17,21 @@ The same table shapes are used either way: union-find and view rows carry a
 proof column that is `()` (of sort `Unit`) with proofs off and a real `@Proof`
 with them on.
 
+Compilation runs in three phases after proof normal form: query flattening,
+congruence lowering, and proof recording. `congruence::CongruencePass` emits an
+explicit union-find/view program with typed provenance operations and record
+signatures. `proof_recording::record` gives each signature an append-only table,
+adds its fresh-ID column, and lowers recording operations to the fused row
+backend. The recording pass does not interpret equality or source rule heads.
+The intermediate annotations also cover merge-body effects and rebuilding.
+
+This preserves the optimized compact representation: premise IDs, head columns,
+canonicalization bridges, and packed equality recipes. It does not switch to
+searching a log of firing substitutions. `congruence_lifting::CongruenceLifter`
+interprets those recipes, then delegates flat premise reconstruction to the
+flattening lifter. Both share a proof arena and memoized plans. Container
+rebuilding retains its existing runtime intrinsic and the same record format.
+
 This document has two parts.
 [**The equality encoding**](#the-equality-encoding) is the tables, actions,
 queries, and maintenance rules; its snippets are all shown with proofs off.
@@ -25,6 +40,28 @@ equality was derived and what it was derived from, never the equality itself;
 proof lifting computes that afterwards. For a rule head the row records less
 still — a *skeleton* naming the firing — which is the second of the two layers
 that part is told in.
+
+## Query flattening
+
+Queries first pass through `proof_normal_form`. Its restrictions and warnings
+remain part of the proof interface, and its output is the program used by the
+source proof checker. Pattern flattening runs after that normalization, before
+global removal and equality encoding. It replaces nested constructor arguments
+with query-local bindings, retaining the source tree edges and premise order.
+Primitive expressions retain their proof-normal-form spelling.
+
+The equality encoder records premises of these flat queries. During proof
+reconstruction, `proofs::flatten::FlatQuery` lifts them to the normalized source
+premises with symmetry and positional congruence. It reconstructs source
+substitutions without auxiliary flattening variables. The lifter consumes
+existing evidence: it never assumes that an arbitrary term exists. Plans are
+cached per rule for the duration of reconstruction, and synthesized proofs
+share the ordinary proof arena.
+
+The tree traversal lives in `crate::flatten` and is also used by the slotted
+frontend. Slotted selects its own inline arguments and refreshes bound names
+before traversal; its source-proof lifter continues to handle Alpha and
+Equivariance. Both clients retain source paths independently of join ordering.
 
 The running example throughout is:
 
@@ -414,7 +451,7 @@ with the [`Proposition`](crate::proofs::proof_format::Proposition) `t1 = t2` it
 proves (see [`crate::proofs::proof_format`]). The checker reads propositions;
 the e-graph never stores one.
 
-[`lift_proof`](crate::proofs::proof_lifting::lift_proof) runs after extraction and
+[`lift_proof`](crate::proofs::congruence_lifting::lift_proof) runs after extraction and
 before checking and simplification. It reconstructs propositions and rule
 substitutions against the source program, evaluating global references from
 their bindings as it goes.

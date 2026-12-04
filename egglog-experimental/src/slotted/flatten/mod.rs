@@ -50,73 +50,55 @@ pub(super) fn flatten(
     tmp: &str,
     names: &mut PatternNames,
 ) -> Result<Vec<Atom>, String> {
-    fn go(
-        lang: &Language,
-        t: &Term,
-        at: (String, Vec<usize>),
-        tmp: &str,
-        id: &mut usize,
-        names: &mut PatternNames,
-        out: &mut Vec<Atom>,
-    ) -> Result<(), String> {
-        let Term::Node(n, args) = t else {
-            return Err("a pattern's root must be a constructor call".into());
-        };
-        let (root, path) = at;
-        let op = &lang.constructors[n];
-        let (children, pays) = op.split(args);
-        let mut kids = Vec::new();
-        let mut nested = Vec::new();
-        let columns = op
-            .columns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (!matches!(c, Column::Payload(_))).then_some(i));
-        for (j, c) in columns.zip(children) {
-            match c {
-                Term::Variable(_) | Term::Slot(_) => kids.push(c.clone()),
-                Term::Node(n, _)
-                    if lang.constructors[n].children().is_empty() && !c.has_payload_variable() =>
-                {
-                    kids.push(c.clone())
-                }
-                Term::Node(_, _) => {
-                    *id += 1;
-                    let name = names.fresh(&format!("{tmp}{id}"));
-                    kids.push(Term::Variable(name.clone()));
-                    let mut subpath = path.clone();
-                    subpath.push(j);
-                    nested.push((c, (name, subpath)));
-                }
-                _ => return Err("unsupported term in pattern".into()),
-            }
-        }
-        out.push(Atom {
-            root,
-            path,
-            op: n.clone(),
-            kids,
-            pays: pays.into_iter().cloned().collect(),
-        });
-        for (c, name) in nested {
-            go(lang, c, name, tmp, id, names, out)?;
-        }
-        Ok(())
+    let mut term = t.clone();
+    lang.refresh_shadowed(&mut term);
+    if !matches!(term, Term::Node(..)) {
+        return Err("a pattern's root must be a constructor call".into());
     }
-    let mut t = t.clone();
-    lang.refresh_shadowed(&mut t);
-    let mut out = Vec::new();
     names.reserve(root);
-    go(
-        lang,
-        &t,
-        (root.into(), vec![]),
-        tmp,
-        &mut 0,
-        names,
-        &mut out,
-    )?;
-    Ok(out)
+    let mut next = 0;
+    let flattened = egglog::flatten::flatten_pattern(
+        &term,
+        root.to_owned(),
+        &|term| match term {
+            Term::Node(_, args) => args,
+            _ => unreachable!("only constructor patterns are flattened"),
+        },
+        &|parent, column, child| {
+            let Term::Node(head, _) = parent else {
+                unreachable!()
+            };
+            !matches!(lang.constructors[head].columns[column], Column::Payload(_))
+                && matches!(child, Term::Node(head, _) if !lang.constructors[head].children().is_empty() || child.has_payload_variable())
+        },
+        &mut |_| {
+            next += 1;
+            let name = names.fresh(&format!("{tmp}{next}"));
+            (name.clone(), Term::Variable(name))
+        },
+    );
+    flattened
+        .into_iter()
+        .map(|atom| {
+            let Term::Node(head, _) = atom.source else {
+                unreachable!()
+            };
+            let (children, payloads) = lang.constructors[head].split(&atom.arguments);
+            if children
+                .iter()
+                .any(|child| !matches!(child, Term::Variable(_) | Term::Slot(_) | Term::Node(..)))
+            {
+                return Err("unsupported term in pattern".into());
+            }
+            Ok(Atom {
+                root: atom.binding,
+                path: atom.path,
+                op: head.clone(),
+                kids: children.into_iter().cloned().collect(),
+                pays: payloads.into_iter().cloned().collect(),
+            })
+        })
+        .collect()
 }
 
 pub(super) fn pattern_names(atoms: &[Atom]) -> Vec<(Vec<usize>, String)> {

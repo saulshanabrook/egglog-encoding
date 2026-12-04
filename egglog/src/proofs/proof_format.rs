@@ -1003,8 +1003,8 @@ impl Proof {
 mod tests {
     use super::*;
     use crate::proofs::{
-        proof_encoding_rebuild::rebuild_skeleton,
-        proof_lifting::{ProofBuilder, ProofLifter, Synthesis},
+        congruence_lifting::{CongruenceLifter, ProofBuilder, Synthesis},
+        congruence_rebuild::rebuild_skeleton,
     };
     use crate::util::SymbolGen;
 
@@ -1088,7 +1088,7 @@ mod tests {
         let prog = vec![];
         let globals = HashMap::default();
         let mut proof_ids = DenseIdMap::new();
-        let mut lifting = ProofLifter::new(&prog, &globals, raw, &mut proof_ids);
+        let mut lifting = CongruenceLifter::new(&prog, &globals, raw, &mut proof_ids);
         let mut synthesis = Synthesis::default();
         let mut lift = |id| {
             let lifted = lifting.proof(
@@ -1318,7 +1318,7 @@ mod tests {
         );
         let mut proof_ids = DenseIdMap::new();
         let mut synthesis = Synthesis::default();
-        ProofLifter::new(&[], &HashMap::default(), &firing.raw, &mut proof_ids).proof(
+        CongruenceLifter::new(&[], &HashMap::default(), &firing.raw, &mut proof_ids).proof(
             &mut ProofBuilder {
                 store: &mut store,
                 synthesis: &mut synthesis,

@@ -5,6 +5,7 @@ use crate::proofs::proof_encoding_helpers::{
 use crate::proofs::proof_head::{
     Head, HeadPlan, HeadPosition, HeadProof, HeadRun, ProofAlgebra, constructor_operand,
 };
+use crate::proofs::proof_recording::{CongruenceProgram, Records};
 use crate::typechecking::FuncType;
 use crate::*;
 
@@ -60,7 +61,7 @@ fn ordered_endpoints(lhs: &Operand, rhs: &Operand) -> (String, String) {
 }
 
 /// What justifies the rows of the `idx`th subexpression of `fname`'s merge body
-/// (see [`ProofInstrumentor::instrument_merge_body`]).
+/// (see [`CongruencePass::instrument_merge_body`]).
 fn merge_idx(fname: &str, idx: usize) -> Justification {
     Justification::MergeIdx(
         fname.to_string(),
@@ -184,8 +185,8 @@ pub(crate) enum Connector {
 }
 
 /// A constructor's *natural* node — children at their as-built ids — and the
-/// proofs about it. Shared by [`ProofInstrumentor::add_constructor_with_proof`]
-/// and [`ProofInstrumentor::instrument_construct_into`].
+/// proofs about it. Shared by [`CongruencePass::add_constructor_with_proof`]
+/// and [`CongruencePass::instrument_construct_into`].
 struct Natural {
     /// The children at their deduped ids, the view's key.
     dedup_args: Vec<String>,
@@ -209,7 +210,7 @@ pub(crate) struct ViewIndex {
 /// outlives any one command: the names the encoding has minted, what it has
 /// already declared, and how far its global-action numbering has got.
 ///
-/// The per-command half is [`ProofInstrumentor`], which is rebuilt for each
+/// The per-command half is [`CongruencePass`], which is rebuilt for each
 /// command and reads what it needs from here.
 // TODO refactor so that encoding state is optional on the e-graph, ProofNames not optional on EncodingState. Then we don't have to clone proof names everywhere.
 #[derive(Clone)]
@@ -270,14 +271,15 @@ impl EncodingState {
 /// Lowers one command, wrapping the [`EGraph`] it reads and writes.
 ///
 /// A fresh one is built per command (see
-/// [`ProofInstrumentor::add_term_encoding`]), so every field below is scratch
+/// [`CongruencePass::lower`]), so every field below is scratch
 /// for that command — proofs held back until something reads them, declarations
 /// owed by the statements written so far, the anchors of the body being walked.
 /// Anything that has to outlive the command belongs in [`EncodingState`], which
 /// is where the global-action numbering a fiat names is read from and written
 /// back to.
-pub(crate) struct ProofInstrumentor<'a> {
+pub(crate) struct CongruencePass<'a> {
     pub(crate) egraph: &'a mut EGraph,
+    records: Records,
     /// Proof variables the encoder knows prove `t = t`, keyed by the emitted
     /// variable name. Names are globally fresh, so entries never collide across
     /// the generated programs.
@@ -446,8 +448,8 @@ impl BodyAnchors {
 }
 
 /// A held-back proof: finished statements, emitted as they stand (see
-/// [`ProofInstrumentor::defer_lookup`]), or a composition the encoder can still
-/// rewrite into one row (see [`ProofInstrumentor::mint_sym`]).
+/// [`CongruencePass::defer_lookup`]), or a composition the encoder can still
+/// rewrite into one row (see [`CongruencePass::mint_sym`]).
 enum Deferred {
     /// Finished statements, together with the proof variables they read. Those
     /// groups are emitted first, so a group may be held back before the ones it
@@ -468,7 +470,7 @@ fn read_vars(args_joined: &str) -> impl Iterator<Item = &str> {
         .map(|arg| arg.trim_matches(|c| c == '(' || c == ')'))
 }
 
-impl<'a> ProofInstrumentor<'a> {
+impl<'a> CongruencePass<'a> {
     pub(crate) fn new(egraph: &'a mut EGraph) -> Self {
         // Where this program's global actions start in the one proof checking
         // reads, which is what a fiat names instead of naming its endpoints. The
@@ -482,6 +484,7 @@ impl<'a> ProofInstrumentor<'a> {
             generated_fresh_ids: HashSet::default(),
             constructor_operands: None,
             egraph,
+            records: Records::default(),
             reflexive: HashSet::default(),
             deferred: HashMap::default(),
             sealed: HashSet::default(),
@@ -491,12 +494,29 @@ impl<'a> ProofInstrumentor<'a> {
         }
     }
 
-    /// Make a term state and use it to instrument the code.
-    pub(crate) fn add_term_encoding(
+    /// Lower equality to explicit union-find and views, with provenance
+    /// annotations interpreted by this pass's lifter. Recording is a later pass.
+    pub(crate) fn lower(
         egraph: &'a mut EGraph,
         program: Vec<ResolvedNCommand>,
-    ) -> Result<Vec<Command>, Error> {
-        Self::new(egraph).add_term_encoding_helper(program)
+    ) -> Result<CongruenceProgram, Error> {
+        let mut pass = Self::new(egraph);
+        let commands = pass.add_term_encoding_helper(program)?;
+        Ok(pass.records.finish(commands))
+    }
+
+    fn record_call(&mut self, relation: &str) -> String {
+        self.records
+            .call(relation, &mut self.egraph.parser.symbol_gen)
+    }
+
+    pub(super) fn record_schema(&mut self, relation: &str, fields: &str) -> String {
+        self.records.signature(
+            relation,
+            fields,
+            &self.egraph.proof_state.proof_names.proof_datatype,
+            &mut self.egraph.parser.symbol_gen,
+        )
     }
 
     /// How many global actions `command` contributes to the program proof
@@ -1479,7 +1499,7 @@ impl<'a> ProofInstrumentor<'a> {
             for (depth, element) in chain.iter().enumerate() {
                 let arity = element.arg_proofs.len();
                 let proj_prim = self.proj_prim_constructor(arity);
-                let mint = crate::proofs::proof_fresh::mint_prim_name(&proj_prim);
+                let mint = self.record_call(&proj_prim);
                 let projected = if depth + 1 == chain.len() {
                     proof.clone()
                 } else {
@@ -1597,7 +1617,7 @@ impl<'a> ProofInstrumentor<'a> {
             let spelling = skeleton.spelling();
             (name, format!("\"{spelling}\" {}", columns.join(" ")))
         });
-        let mint = crate::proofs::proof_fresh::mint_prim_name(&name);
+        let mint = self.record_call(&name);
         stmts.push(format!("(let {proof} ({mint} {args}))"));
     }
 
@@ -1622,10 +1642,8 @@ impl<'a> ProofInstrumentor<'a> {
             .fiat_declared
             .insert(sort.to_string())
         {
-            let proof = self.proof_sort();
-            self.pending_decls.push(format!(
-                "(function {name} ({sort} {sort} {proof}) Unit :no-merge :internal-hidden :internal-role term-node)\n"
-            ));
+            let signature = self.record_schema(&name, &format!("{sort} {sort}"));
+            self.pending_decls.push(signature);
         }
         name
     }
@@ -1649,9 +1667,8 @@ impl<'a> ProofInstrumentor<'a> {
         }
         let proof = self.proof_sort();
         let columns: String = std::iter::repeat_n(format!("{proof} "), args).collect();
-        self.pending_decls.push(format!(
-            "(function {name} (String i64 {columns}{proof}) Unit :no-merge :internal-hidden :internal-role term-node)\n"
-        ));
+        let signature = self.record_schema(&name, &format!("String i64 {columns}"));
+        self.pending_decls.push(signature);
         name
     }
 
@@ -1798,7 +1815,7 @@ impl<'a> ProofInstrumentor<'a> {
     ) -> String {
         self.emit_pending_lookups(stmts, args_joined);
         let v = self.fresh_var();
-        let mint = crate::proofs::proof_fresh::mint_prim_name(name);
+        let mint = self.record_call(name);
         let sep = if args_joined.is_empty() { "" } else { " " };
         stmts.push(format!("(let {v} ({mint}{sep}{args_joined}))"));
         v
@@ -2815,8 +2832,7 @@ impl<'a> ProofInstrumentor<'a> {
         if !self.egraph.proof_state.term_header_added {
             res.extend(self.term_header());
             if self.egraph.proof_state.proofs_enabled {
-                let proof_header = self.proof_header();
-                res.extend(self.parse_program(&proof_header));
+                res.extend(self.proof_header());
             }
             self.egraph.proof_state.term_header_added = true;
         }
@@ -2930,7 +2946,7 @@ mod fresh_liveness_tests {
     #[test]
     fn generated_fresh_liveness_respects_scope_literals_and_other_primitives() {
         let mut graph = EGraph::default();
-        let mut encoder = ProofInstrumentor::new(&mut graph);
+        let mut encoder = CongruencePass::new(&mut graph);
         let mut statements = vec![];
         let unused = encoder.fresh_id(&mut statements, "T");
         let used = encoder.fresh_id(&mut statements, "T");

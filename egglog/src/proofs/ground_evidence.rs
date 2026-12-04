@@ -1,11 +1,13 @@
 //! Import existing evidence and compose ordinary raw proofs for ground terms.
 
+use super::congruence_lifting::{
+    CongruenceLifter, ProofBuilder, ProofVisitor, Synthesis, global_bindings,
+};
 use super::ground::{Node, Row, fail};
 use super::proof_extractor::RootExtractor;
 use super::proof_format::{
     ProofId, ProofStore, RawProof, RawProofId, RawProofStore, RecordedProofs,
 };
-use super::proof_lifting::{ProofBuilder, ProofLifter, ProofVisitor, Synthesis, global_bindings};
 use crate::*;
 use egglog_numeric_id::DenseIdMap;
 use std::iter::once;
@@ -151,7 +153,7 @@ impl<'program> Proofs<'program> {
         self.decoded.term_dag = std::mem::take(&mut self.term_dag);
         let roots = {
             let mut lifting =
-                ProofLifter::new(self.program, &self.globals, &self.raw, &mut self.lifted);
+                CongruenceLifter::new(self.program, &self.globals, &self.raw, &mut self.lifted);
             let mut builder = ProofBuilder {
                 store: &mut self.decoded,
                 synthesis: &mut self.synthesis,
@@ -503,7 +505,7 @@ impl<'program> Proofs<'program> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::{proof_format::Justification, proof_lifting::ProofOrigin};
+    use crate::proofs::{congruence_lifting::ProofOrigin, proof_format::Justification};
 
     fn graph() -> EGraph {
         let mut graph = EGraph::new_with_proofs();

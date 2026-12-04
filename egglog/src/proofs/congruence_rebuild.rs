@@ -1,14 +1,14 @@
 //! Maintenance-rule generation for the term/proof encoding: the rebuild rules
 //! that keep each function's view and subsumed tables canonical, plus the rule
 //! that executes a requested subsumption. (`@UF` path compression stays in
-//! [`super::proof_encoding`].)
+//! [`super::congruence`].)
 
-use super::proof_encoding::{ProofInstrumentor, ViewIndex};
+use super::congruence::{CongruencePass, ViewIndex};
 use super::proof_encoding_helpers::{DROP_REFLEXIVE_STEP, Skeleton};
 use crate::*;
 
 /// The composition a view rebuild's packed row states, over the columns
-/// [`ProofInstrumentor::indexed_rebuild_rule`] writes: the row proof in column
+/// [`CongruencePass::indexed_rebuild_rule`] writes: the row proof in column
 /// 0, then one step proof per canonicalized child in `children`, in the order
 /// the composition applies them, then the e-class's own step when `eclass`.
 ///
@@ -25,7 +25,7 @@ pub(super) fn rebuild_skeleton(children: &[usize], eclass: bool) -> Skeleton {
     skeleton
 }
 
-impl ProofInstrumentor<'_> {
+impl CongruencePass<'_> {
     /// The declarations `name`'s subsumption marker needs: the marker relation,
     /// the maintenance rule that applies it to the view, and one rebuild rule per
     /// eq-sort child keeping the marker keyed on canonical children.

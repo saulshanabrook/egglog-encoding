@@ -5,12 +5,12 @@ mod tests {
         ResolvedFact, RuleEvalMode, remove_globals::remove_globals, sanitize_internal_names,
     };
     use crate::core::ResolvedCall;
+    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis};
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_encoding_helpers::recomputable_premises;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
     use crate::proofs::proof_head::{Firing, HeadPlan, HeadProof, ProofAlgebra};
-    use crate::proofs::proof_lifting::{ProofBuilder, Synthesis};
     use crate::util::{HashMap, HashSet, IndexMap, SymbolGen};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
@@ -1664,13 +1664,9 @@ mod tests {
         );
     }
 
-    /// The encoder records one premise per body fact of the rule *after*
-    /// `remove_globals` appends a lookup fact per global the head mentions —
-    /// except the facts [`recomputable_premises`] gates out — while the proof
-    /// checker replays the rule as written, without those facts. Proof lifting
-    /// pairs premises with written facts by position, so the premise count must
-    /// cover the written body's recorded facts, and the extras are exactly the
-    /// trailing ones.
+    /// The encoder records non-recomputable flat facts, plus trailing global
+    /// lookups. Congruence lifting recovers flat premises in order; flattening's
+    /// lifter then reconstructs the written facts for the source checker.
     #[test]
     fn rule_premises_cover_the_written_body_facts() {
         let source = r#"
@@ -1697,6 +1693,17 @@ mod tests {
             .iter()
             .filter_map(|cmd| match cmd {
                 GenericNCommand::NormRule { rule } => Some((rule.name.clone(), rule.body.clone())),
+                _ => None,
+            })
+            .collect();
+        let flattened: HashMap<String, Vec<ResolvedFact>> = checker
+            .proof_check_program
+            .iter()
+            .filter_map(|cmd| match cmd {
+                GenericNCommand::NormRule { rule } => Some((
+                    rule.name.clone(),
+                    super::super::flatten::FlatQuery::for_rule(rule).facts,
+                )),
                 _ => None,
             })
             .collect();
@@ -1728,42 +1735,47 @@ mod tests {
         // generates: lifting recomputes a gated premise instead of reading a
         // recorded one, so only the ungated facts need covering.
         for (name, premises) in &recorded {
-            let facts = recomputable_premises(&written[name], &|_| false)
+            let facts = recomputable_premises(&flattened[name], &|_| false)
                 .iter()
                 .filter(|gated| !**gated)
                 .count();
             assert!(
                 *premises >= facts,
-                "rule '{name}' recorded {premises} premises for a body of {facts} recorded facts"
+                "rule '{name}' recorded {premises} premises for a flat body of {facts} recorded facts"
             );
         }
         // Pin both sides of the inequality, so neither half can drift unnoticed:
         // the global reference adds exactly one trailing lookup fact, a rule
-        // without one records exactly its written facts, and a gated fact records
+        // without one records exactly its flat facts, and a gated fact records
         // none.
         assert_eq!(
             recorded.get("with_global").copied(),
-            Some(written["with_global"].len() + 1),
+            Some(flattened["with_global"].len() + 1),
             "a head reading a global should record one extra premise"
         );
         assert_eq!(
             recorded.get("without_global").copied(),
-            Some(written["without_global"].len()),
-            "a rule mentioning no global should record one premise per written fact"
+            Some(flattened["without_global"].len()),
+            "a rule mentioning no global should record one premise per flat fact"
         );
         assert_eq!(
             recorded.get("with_guard").copied(),
-            Some(written["with_guard"].len() - 1),
+            Some(flattened["with_guard"].len() - 1),
             "a base-value guard should record no premise"
         );
 
+        assert_eq!(
+            flattened["with_guard"].len(),
+            written["with_guard"].len() + 1
+        );
+
         // The extras being *trailing* is what makes pairing by position correct,
-        // and it rests entirely on `remove_globals` mapping the written facts in
+        // and it rests entirely on `remove_globals` mapping the flat facts in
         // place and appending the lookups after them. No written body here
         // mentions a global, so the mapping is the identity and the prefix
         // compares exactly.
         let removed = remove_globals(
-            checker.proof_check_program.clone(),
+            super::super::flatten::flatten_program(checker.proof_check_program.clone()),
             &mut SymbolGen::new("premise_order".to_string()),
             &mut Default::default(),
         );
@@ -1772,7 +1784,7 @@ mod tests {
             let GenericNCommand::NormRule { rule } = command else {
                 continue;
             };
-            let before = &written[&rule.name];
+            let before = &flattened[&rule.name];
             assert!(
                 rule.body.len() >= before.len(),
                 "`remove_globals` dropped a body fact of rule '{}'",

@@ -1,7 +1,7 @@
-use crate::proofs::proof_encoding::ProofInstrumentor;
+use crate::proofs::congruence::CongruencePass;
+use crate::proofs::congruence_lifting::{ProofVisitor, lift_proof};
 use crate::proofs::proof_extractor::extract_root;
 use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
-use crate::proofs::proof_lifting::{ProofVisitor, lift_proof};
 use crate::util::HashSet;
 use crate::{ResolvedCall, TermDag, Value};
 use thiserror::Error;
@@ -31,7 +31,7 @@ impl crate::EGraph {
                 .collect(),
         )?;
         let call = ResolvedCall::Func(self.functions[&name].func_type.clone());
-        ProofInstrumentor::new(self)
+        CongruencePass::new(self)
             .prove_exists_with(&call, Some(visit))
             .map_err(|error| crate::Error::ProofError { span, error })
     }
@@ -74,7 +74,7 @@ fn wrapped_premise(store: &ProofStore, proof_id: ProofId) -> Option<ProofId> {
     }
 }
 
-impl ProofInstrumentor<'_> {
+impl CongruencePass<'_> {
     /// Prove that a row of `call`'s view exists, or fail if no proof can be
     /// found. Any encoded function has such a view, so this reaches a custom
     /// function's rows too, not only a constructor's.

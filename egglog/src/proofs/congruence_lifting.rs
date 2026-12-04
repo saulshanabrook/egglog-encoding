@@ -3,6 +3,7 @@
 //! lend its raw-ID memo to successive lifters; the checker never consults it.
 
 use super::{
+    flatten::FlatQuery,
     proof_checker::{
         ProofCheckError, ProofCheckErrorKind, eval_expr_with_subst, eval_merge_expr, run_merge,
     },
@@ -331,7 +332,7 @@ impl ProofBuilder<'_> {
     }
 }
 
-pub(super) struct ProofLifter<'a> {
+pub(super) struct CongruenceLifter<'a> {
     program: &'a [ResolvedNCommand],
     globals: &'a HashMap<String, TermId>,
     raw: &'a RawProofStore,
@@ -339,12 +340,13 @@ pub(super) struct ProofLifter<'a> {
     rules: HashMap<&'a str, &'a ResolvedRule>,
     actions: Vec<&'a crate::ast::ResolvedAction>,
     head_plans: HashMap<String, Rc<HeadPlan>>,
+    flat_queries: HashMap<String, Rc<FlatQuery>>,
     action_plans: HashMap<usize, Rc<HeadPlan>>,
     /// The furthest replay of each firing, shared by all its proof columns.
     head_walks: HashMap<(String, Vec<ProofId>), HeadWalk>,
 }
 
-impl<'a> ProofLifter<'a> {
+impl<'a> CongruenceLifter<'a> {
     pub(super) fn new(
         program: &'a [ResolvedNCommand],
         globals: &'a HashMap<String, TermId>,
@@ -365,6 +367,7 @@ impl<'a> ProofLifter<'a> {
             rules,
             actions: crate::proofs::proof_checker::gather_global_actions(program).collect(),
             head_plans: HashMap::default(),
+            flat_queries: HashMap::default(),
             action_plans: HashMap::default(),
             head_walks: HashMap::default(),
         }
@@ -409,8 +412,8 @@ impl<'a> ProofLifter<'a> {
         body_index: usize,
         arg_terms: &[TermId],
     ) -> (TermId, usize) {
-        let resolved = self.rule_named(rule);
-        let body = crate::proofs::proof_encoding_helpers::body_exprs(&resolved.body);
+        let query = self.flat_query(self.rule_named(rule));
+        let body = crate::proofs::proof_encoding_helpers::body_exprs(&query.facts);
         let expr = body
             .get(body_index)
             .unwrap_or_else(|| panic!("rule {rule} has no body node {body_index}"));
@@ -973,6 +976,13 @@ impl<'a> ProofLifter<'a> {
         plan
     }
 
+    fn flat_query(&mut self, rule: &ResolvedRule) -> Rc<FlatQuery> {
+        self.flat_queries
+            .entry(rule.name.clone())
+            .or_insert_with(|| Rc::new(FlatQuery::for_rule(rule)))
+            .clone()
+    }
+
     /// A firing's premise proof per body fact, and the substitution they fix.
     /// Substitution entries come out in the order the variables first occur in
     /// the rule body.
@@ -991,11 +1001,12 @@ impl<'a> ProofLifter<'a> {
         premise_proofs: &[RawProofId],
     ) -> (Vec<ProofId>, IndexMap<String, TermId>) {
         let globals = self.globals;
-        let recomputable = recomputable_premises(&rule.body, &|var| globals.contains_key(var));
+        let query = self.flat_query(rule);
+        let recomputable = recomputable_premises(&query.facts, &|var| globals.contains_key(var));
         let mut stored = premise_proofs.iter();
         let mut substitution = IndexMap::default();
-        let mut lifted = Vec::with_capacity(rule.body.len());
-        for (fact, recomputable) in rule.body.iter().zip(recomputable) {
+        let mut lifted = Vec::with_capacity(query.facts.len());
+        for (fact, recomputable) in query.facts.iter().zip(recomputable) {
             let premise = if recomputable {
                 store.recomputed_premise(name, fact, &substitution)
             } else {
@@ -1003,7 +1014,7 @@ impl<'a> ProofLifter<'a> {
                     panic!(
                         "rule {name} recorded {} premises for a body of {} facts",
                         premise_proofs.len(),
-                        rule.body.len()
+                        query.facts.len()
                     )
                 });
                 let premise = self.proof(store, raw);
@@ -1027,6 +1038,15 @@ impl<'a> ProofLifter<'a> {
                 store.store.unify_fact(fact, premise, &mut substitution);
             }
             lifted.push(premise);
+        }
+        let lifted = query.lift(store, &lifted);
+        // Reconstruct source bindings in source order. Auxiliary query variables
+        // belong only to flattening and must not escape in rule certificates.
+        substitution.clear();
+        for (fact, &premise) in rule.body.iter().zip(&lifted) {
+            if !crate::proofs::proof_checker::is_container_side_condition(fact) {
+                store.store.unify_fact(fact, premise, &mut substitution);
+            }
         }
         (lifted, substitution)
     }
@@ -1056,7 +1076,7 @@ impl ProofStore {
             synthesis: &mut synthesis,
         };
         let mut proof_ids = DenseIdMap::new();
-        let mut lifting = ProofLifter::new(prog, &globals, raw_store, &mut proof_ids);
+        let mut lifting = CongruenceLifter::new(prog, &globals, raw_store, &mut proof_ids);
         let roots = raw_proof_ids
             .iter()
             .map(|&root| lifting.proof(&mut builder, root))

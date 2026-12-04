@@ -66,6 +66,7 @@ pub use proofs::proof_encoding_helpers::{
 
 /// Proof reconstruction and checking APIs.
 pub mod proof {
+    pub use crate::proofs::congruence_lifting::{ProofOrigin, ProofVisitor};
     pub use crate::proofs::proof_checker::{
         ProofCheckContext, ProofCheckError, ProofCheckErrorKind,
     };
@@ -73,9 +74,9 @@ pub mod proof {
         Justification, Proof, ProofId, ProofStore, Proposition, RecordedProofs,
         proof_term_to_string,
     };
-    pub use crate::proofs::proof_lifting::{ProofOrigin, ProofVisitor};
     pub use crate::proofs::proof_normal_form::proof_form_fact;
 }
+pub mod flatten;
 use scheduler::{SchedulerId, SchedulerRecord};
 pub use serialize::{SerializeConfig, SerializeOutput, SerializedNode};
 use sort::*;
@@ -104,7 +105,7 @@ use util::*;
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-use crate::proofs::proof_encoding::{EncodingState, ProofInstrumentor};
+use crate::proofs::congruence::{CongruencePass, EncodingState};
 use crate::proofs::proof_encoding_helpers::{
     ProofEncodingUnsupportedReason, command_supports_proof_encoding,
 };
@@ -2646,16 +2647,17 @@ impl EGraph {
         } else {
             // The proof checker consumes the per-row top-level fiat actions.
             let per_row_before_proofs =
-                ProofInstrumentor::lower_inputs(self, resolved_before_proofs.clone())?;
+                CongruencePass::lower_inputs(self, resolved_before_proofs.clone())?;
             // Execution keeps `(input …)` for native loading. Globals use the
             // same desugaring as native execution, on the source type information.
             for command in &resolved_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            let typechecked_no_globals = self.lower_source_globals(resolved_before_proofs);
+            let flattened = proofs::flatten::flatten_program(resolved_before_proofs);
+            let typechecked_no_globals = self.lower_source_globals(flattened);
             let numbered_before = self.proof_state.global_actions_numbered;
-            let term_encoding_added =
-                ProofInstrumentor::add_term_encoding(self, typechecked_no_globals)?;
+            let congruence = CongruencePass::lower(self, typechecked_no_globals)?;
+            let term_encoding_added = proofs::proof_recording::record(congruence, &mut self.parser);
             // A fiat names a global action by index, so the encoder's numbering
             // has to be the one `gather_global_actions` will walk. It counts the
             // encoded program's commands while the checker walks the lowered

@@ -13,7 +13,7 @@ use crate::{
         ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, Schedule, Span,
     },
     core::ResolvedCall,
-    proofs::{proof_checker::is_container_side_condition, proof_encoding::ProofInstrumentor},
+    proofs::{congruence::CongruencePass, proof_checker::is_container_side_condition},
     util::{FreshGen, HashMap, HashSet, SymbolGen},
 };
 
@@ -33,14 +33,14 @@ pub(crate) struct EncodingNames {
     /// The fiat justification that a term a top-level action built exists, which
     /// names where that term is written rather than naming the term.
     pub(crate) fiat_term_constructor: String,
-    /// The sorts [`ProofInstrumentor::fiat_constructor`] has declared.
+    /// The sorts [`CongruencePass::fiat_constructor`] has declared.
     pub(crate) fiat_declared: HashSet<String>,
     /// Prefix of the rule proofs carrying their body premises inline: premise
     /// count `k`'s constructor is [`Self::fused_rule`]. One prefix rather than a
     /// name per arity, so that re-parsing a desugared program recovers the same
     /// names without having encoded its rules.
     pub(crate) rule_fused_prefix: String,
-    /// The premise counts [`ProofInstrumentor::rule_arity_header`] has declared.
+    /// The premise counts [`CongruencePass::rule_arity_header`] has declared.
     pub(crate) rule_fused_declared: HashSet<usize>,
     /// A later proof of the same head: the previous column's rule proof plus one
     /// canonicalization bridge.
@@ -50,7 +50,7 @@ pub(crate) struct EncodingNames {
     /// [`Self::packed_proof`]. Derived from one name for the same reason as
     /// [`Self::rule_fused_prefix`].
     pub(crate) packed_prefix: String,
-    /// The column counts [`ProofInstrumentor::packed_proof_constructor`] has
+    /// The column counts [`CongruencePass::packed_proof_constructor`] has
     /// declared.
     pub(crate) packed_declared: HashSet<usize>,
     pub(crate) merge_fn_idx_constructor: String,
@@ -66,7 +66,7 @@ pub(crate) struct EncodingNames {
     /// rule body, so a call taking `k` arguments uses [`Self::proj_prim`] of `k`.
     /// Derived from one name for the same reason as [`Self::rule_fused_prefix`].
     pub(crate) proj_prim_prefix: String,
-    /// The argument counts [`ProofInstrumentor::proj_prim_constructor`] has declared.
+    /// The argument counts [`CongruencePass::proj_prim_constructor`] has declared.
     pub(crate) proj_prim_declared: HashSet<usize>,
     pub(crate) container_normalize_constructor: String,
     pub(crate) eval_constructor: String,
@@ -79,7 +79,7 @@ pub(crate) struct EncodingNames {
     // Per-function fresh names
     pub(crate) subsumed_name: HashMap<String, String>,
     /// The functions whose subsumption scaffolding some program has already
-    /// declared (see [`ProofInstrumentor::subsume_marker`]).
+    /// declared (see [`CongruencePass::subsume_marker`]).
     pub(crate) subsume_declared: HashSet<String>,
 }
 
@@ -467,7 +467,7 @@ impl EncodingNames {
     }
 }
 
-impl ProofInstrumentor<'_> {
+impl CongruencePass<'_> {
     pub(crate) fn uf_name(&mut self, sort: &str) -> String {
         if let Some(name) = self.egraph.proof_state.uf_parent.get(sort) {
             name.clone()
@@ -534,9 +534,7 @@ impl ProofInstrumentor<'_> {
             let proof = names.proof_datatype.clone();
             let premises = vec![proof.as_str(); arity].join(" ");
             let sep = if arity == 0 { "" } else { " " };
-            decls.push(format!(
-                "(function {name} (String{sep}{premises} i64 {proof}) Unit :no-merge :internal-hidden :internal-role term-node)"
-            ));
+            decls.push(self.record_schema(&name, &format!("String{sep}{premises} i64")));
         }
         if decls.is_empty() {
             return vec![];
@@ -564,9 +562,7 @@ impl ProofInstrumentor<'_> {
         }
         let proof = self.proof_names().proof_datatype.clone();
         let columns: String = std::iter::repeat_n(format!("{proof} "), columns).collect();
-        let decl = format!(
-            "(function {name} (String {columns}{proof}) Unit :no-merge :internal-hidden :internal-role term-node)\n"
-        );
+        let decl = self.record_schema(&name, &format!("String {columns}"));
         (name, decl)
     }
 
@@ -674,134 +670,47 @@ impl ProofInstrumentor<'_> {
         self.egraph.parser.symbol_gen.fresh("pv")
     }
 
-    /// Header string for proof encoding, defining sorts and constructors.
-    /// Correspondings to `RawProof` in [`crate::proofs::proof_format`].
-    pub(crate) fn proof_header(&mut self) -> String {
-        let EncodingNames {
-            ref proof_datatype,
-            ref fiat_prefix,
-            ref fiat_union_constructor,
-            ref fiat_term_constructor,
-            ref rule_link_constructor,
-            ref merge_fn_idx_constructor,
-            ref merge_fn_row_constructor,
-            ref eq_trans_constructor,
-            ref eq_sym_constructor,
-            ref congr_constructor,
-            ref congr_all_constructor,
-            ref proj_constructor,
-            ref proj_prim_prefix,
-            ref container_normalize_constructor,
-            ref eval_constructor,
-            ..
-        } = *self.proof_names();
-
-        format!(
-            "
-;; The proof datatype records the global proof constructor names so container
-;; rebuild can recover them on re-parse (see ContainerRebuildSpec).
-(sort {proof_datatype} :internal-proof-names {congr_constructor} {congr_all_constructor} {eq_trans_constructor} {eq_sym_constructor} {container_normalize_constructor} {fiat_prefix} {proj_constructor} {proj_prim_prefix})
-
-;; Proof terms are relations, not constructors: the encoding mints a fresh id
-;; and asserts the row (both in one `mint-<Relation>!` call), so congruent
-;; duplicates are kept (never merged away) rather than relying on native
-;; congruence. The final column of each relation is the minted output id.
-
-;; Fiat justification of a top-level `union`: which global action it is in the
-;; program proof checking reads, and whether the encoding oriented the edge
-;; against that action's operand order (see the `ordering-swapped` primitive).
-;; Lifting evaluates the action to recover both endpoints, so the row names
-;; neither of them:
-;;   (FiatUnion <global action index> <0 or 1> <proof>)
-(function {fiat_union_constructor} (i64 i64 {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; Fiat justification that a term a top-level action builds exists, stating
-;; `t = t`. It names where the term is written — which global action, and which
-;; node of it in `action_exprs` order — so lifting evaluates that node instead
-;; of the row naming the term:
-;;   (FiatTerm <global action index> <expression index> <proof>)
-(function {fiat_term_constructor} (i64 i64 {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; Fiat justification for globals and primitives, gives two terms t1 = t2 for the
-;; proposition being justified. Its endpoints are values of one sort, so there is
-;; a `Fiat_<Sort>` per fiat-ed sort, declared on first use (see
-;; `ProofInstrumentor::fiat_constructor`):
-;;   (Fiat_<Sort> <term> <term> <proof>)
-;; A rule proof written before its head interns anything carries its premises
-;; inline, in a `Rule_<k>` declared per premise count (see `rule_arity_header`):
-;;   (Rule_<k> <rule name> <one proof per body fact> <column>)
-;; Every rule proof after that names an earlier column's proof — which carries
-;; the shared premises and the bridges recorded before it — plus the one *bridge*
-;; premise recorded since: the view-row proof of the subterm the head interned,
-;; saying which e-class it landed in. `<column>` says which proof of the head's
-;; lowering this is (see `proof_head`); proof lifting derives the proposition
-;; from it, so no term is stored. The rule name is not repeated either: it is
-;; read off the `Rule_<k>` row ending the chain.
-;;   (RuleLink <earlier column's proof> <bridge proof> <column>)
-(function {rule_link_constructor} ({proof_datatype} {proof_datatype} i64 {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; A site with a fixed composition rather than a rule head — a top-level action,
-;; a merge body, a view rebuild, a merge collision — writes one packed row
-;; standing for the whole composition, in a `Packed_<k>` declared per proof-column
-;; count (see `packed_proof_constructor`). The first column spells the composition
-;; over the rest, in prefix order: `sym`, `trans`, `congr`, `p<n>` for the proof in
-;; column n, and a bare number for a congruence's child position. So
-;;   (Packed_2 \"trans_sym_p0_p1\" <hi proof> <lo proof>)
-;; is the `@UF` edge a merge collision displaces, where both carried proofs share
-;; their left-hand side, and
-;;   (Packed_2 \"congr_p0_3_p1\" <row proof> <step proof>)
-;; is a view rebuild that canonicalized child column 3.
-
-;; term-free merge justification for an FD custom-function view subexpression:
-;; name of function, two premise proofs, and the pre-order index of the merge-body
-;; subexpression whose conclusion is reconstructed during proof conversion
-(function {merge_fn_idx_constructor} (String {proof_datatype} {proof_datatype} i64 {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-;; term-free merge justification for an FD custom-function view row:
-;; name of function and two premise proofs; the whole-row conclusion is
-;; reconstructed during proof conversion by running the whole merge body
-(function {merge_fn_row_constructor} (String {proof_datatype} {proof_datatype} {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; transitivity of equality proofs
-(function {eq_trans_constructor} ({proof_datatype} {proof_datatype} {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; symmetry of equality proofs
-(function {eq_sym_constructor} ({proof_datatype} {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-;; given a proof that t1 = f(..., ci, ...)
-;; and the child index i of ci in the term f(..., ci, ...)
-;; and a proof that ci = c2,
-;; produces a justification that t1 = f(..., c2, ...)
-(function {congr_constructor} ({proof_datatype} i64 {proof_datatype} {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; element-matching congruence (used by container rebuilds): given a proof that
-;; t1 = c and a proof that a = b, produces a justification that t1 = c with
-;; every child of c equal to a replaced by b.
-(function {congr_all_constructor} ({proof_datatype} {proof_datatype} {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; given a proof that t1 = f(..., ci, ...) and the child index i,
-;; produces a justification that ci = ci
-(function {proj_constructor} ({proof_datatype} i64 {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; primitive projection: given a proof per argument of a rule-body call that
-;; reads an element out of a container, produces a justification that the element
-;; equals itself. The call is named by its rule and its index in that rule's body
-;; rather than by the primitive's name, which would not pin down a validator
-;; since primitives are overloaded. Proof lifting resolves the typed
-;; container argument from that primitive's signature, runs its validator on the
-;; argument terms, and projects along the term path to the result only from that
-;; argument, so the row stores no term. There is a `ProjPrim_<k>` per argument
-;; count (see `ProofInstrumentor::proj_prim_constructor`):
-;;   (ProjPrim_<k> <rule name> <body index> <one proof per argument> <proof>)
-
-;; given a proof that t1 = c, where c is a container term, produces a proof that
-;; t1 = normalize(c) (the container's canonicalization: sort/dedup for sets,
-;; last-write-wins for maps, sort for multisets)
-(function {container_normalize_constructor} ({proof_datatype} {proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-
-;; marks the proof of a container side condition. Carries nothing: the side
-;; condition is re-evaluated against the rule body when checked.
-(function {eval_constructor} ({proof_datatype}) Unit :no-merge :internal-hidden :internal-role term-node)
-                "
-        )
+    /// Provenance signatures interpreted by the congruence lifter. The storage
+    /// representation of each record is chosen by the subsequent recording pass.
+    pub(crate) fn proof_header(&mut self) -> Vec<Command> {
+        let names = self.proof_names().clone();
+        let proof = &names.proof_datatype;
+        // Container rebuilding is a runtime intrinsic. Preserve the semantic
+        // recipe names on the sort so its specification survives encoded replay.
+        let mut declarations = format!(
+            "(sort {proof} :internal-proof-names {} {} {} {} {} {} {} {})",
+            names.congr_constructor,
+            names.congr_all_constructor,
+            names.eq_trans_constructor,
+            names.eq_sym_constructor,
+            names.container_normalize_constructor,
+            names.fiat_prefix,
+            names.proj_constructor,
+            names.proj_prim_prefix,
+        );
+        for (name, fields) in [
+            (names.fiat_union_constructor, "i64 i64".to_owned()),
+            (names.fiat_term_constructor, "i64 i64".to_owned()),
+            (names.rule_link_constructor, format!("{proof} {proof} i64")),
+            (
+                names.merge_fn_idx_constructor,
+                format!("String {proof} {proof} i64"),
+            ),
+            (
+                names.merge_fn_row_constructor,
+                format!("String {proof} {proof}"),
+            ),
+            (names.eq_trans_constructor, format!("{proof} {proof}")),
+            (names.eq_sym_constructor, proof.clone()),
+            (names.congr_constructor, format!("{proof} i64 {proof}")),
+            (names.congr_all_constructor, format!("{proof} {proof}")),
+            (names.proj_constructor, format!("{proof} i64")),
+            (names.container_normalize_constructor, proof.clone()),
+            (names.eval_constructor, String::new()),
+        ] {
+            declarations.push_str(&self.record_schema(&name, &fields));
+        }
+        self.parse_program(&declarations)
     }
 }
 
@@ -1106,7 +1015,7 @@ struct Scanned {
 
 /// The reflexive anchors a rule body offers and the ones its premises read, as
 /// the encoder collects them (see
-/// [`crate::proofs::proof_encoding::BodyAnchors`]).
+/// [`crate::proofs::congruence::BodyAnchors`]).
 #[derive(Default)]
 struct BodyAnchorScan {
     /// Values a view atom's row proof reaches.
@@ -1791,7 +1700,7 @@ impl crate::constraint::TypeConstraint for DropReflexiveStepTypeConstraint {
 /// arguments after the call itself.
 ///
 /// A proof names a body call by its index here (see
-/// [`ProofInstrumentor::request_element_anchor`]). The encoder and proof
+/// [`CongruencePass::request_element_anchor`]). The encoder and proof
 /// lifting both index through this function, so they cannot disagree.
 pub(crate) fn body_exprs(body: &[ResolvedFact]) -> Vec<&ResolvedExpr> {
     fn walk<'a>(expr: &'a ResolvedExpr, out: &mut Vec<&'a ResolvedExpr>) {
@@ -1839,7 +1748,7 @@ pub(crate) enum ActionNode<'a> {
 /// the row a `set` writes.
 ///
 /// A fiat names a term by its index here (see
-/// [`ProofInstrumentor::reflexive_for_justification`]); [`body_exprs`] says
+/// [`CongruencePass::reflexive_for_justification`]); [`body_exprs`] says
 /// what keeps the two sides agreeing. Global reads remain one source node;
 /// their storage keys introduced by global lowering are not source expressions.
 pub(crate) fn action_nodes(action: &ResolvedAction) -> Vec<ActionNode<'_>> {
