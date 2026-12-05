@@ -26,7 +26,6 @@ use crate::{
     free_join::{
         CounterId, CounterReservation, Counters, ExternalFunctions, TableId, TableInfo, Variable,
     },
-    offsets::Subset,
     pool::{Clear, Pooled, with_pool_set},
     row_buffer::TaggedRowBuffer,
     table_spec::{ColumnId, Constraint, MutationBuffer},
@@ -705,13 +704,16 @@ impl<'a> ExecutionState<'a> {
             let subset = match index.get().unwrap().get_subset(&value) {
                 Some(subset) => with_pool_set(|ps| subset.to_owned(&ps.get_pool())),
                 // No rows hold this key.
-                None => Subset::empty(),
+                None => return,
             };
             (subset, Vec::new())
         } else {
             (table_info.table.all(), vec![constraint])
         };
 
+        if subset.size() == 0 {
+            return;
+        }
         let imp = &table_info.table;
         let cols: SmallVec<[_; 8]> = (0..imp.spec().arity()).map(ColumnId::from_usize).collect();
         let mut cur = Offset::new(0);

@@ -2798,11 +2798,23 @@ impl TableAction {
         &self,
         state: &ExecutionState,
         value: Value,
+        f: impl FnMut(ScanEntry<'_>),
+    ) {
+        self.for_each_matching_col(state, self.read_projection.input_arity, value, f);
+    }
+
+    /// Call `f` on rows whose function column `col` equals `value`.
+    /// Panics if `col` is outside the function's input and output columns.
+    pub fn for_each_matching_col(
+        &self,
+        state: &ExecutionState,
+        col: usize,
+        value: Value,
         mut f: impl FnMut(ScanEntry<'_>),
     ) {
         let schema_math = self.table_math;
-        let output_col = ColumnId::from_usize(self.read_projection.input_arity);
-        state.for_each_matching_col(self.table, output_col, value, |row| {
+        assert!(col < schema_math.func_cols, "not a function column");
+        state.for_each_matching_col(self.table, ColumnId::from_usize(col), value, |row| {
             let subsumed = schema_math.subsume && row[schema_math.subsume_col()] == SUBSUMED;
             f(ScanEntry {
                 vals: &row[0..schema_math.func_cols],

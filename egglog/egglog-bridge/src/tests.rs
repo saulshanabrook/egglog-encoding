@@ -224,6 +224,7 @@ fn matching_columns_preserve_projection_subsumption_and_index_refresh() {
             (vec![keys[2], a, unit], false),
         ];
         egraph.add_values(expected.iter().map(|(row, _)| (table, row.clone())));
+        let action = TableAction::new(&egraph, table);
         for phase in 0..3 {
             if phase == 1 {
                 if !flat {
@@ -262,6 +263,14 @@ fn matching_columns_preserve_projection_subsumption_and_index_refresh() {
                 actual.sort();
                 matching.sort();
                 assert_eq!(actual, matching, "flat={flat}, phase={phase}, col={column}");
+                egraph.with_execution_state(None, |state| {
+                    let mut actual = Vec::new();
+                    action.for_each_matching_col(state, column, value, |row| {
+                        actual.push((row.vals.to_vec(), row.subsumed));
+                    });
+                    actual.sort();
+                    assert_eq!(actual, matching);
+                });
             }
         }
     }
