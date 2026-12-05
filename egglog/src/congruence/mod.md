@@ -1,0 +1,29 @@
+# Lowering congruence
+
+The congruence pass replaces implicit equality maintenance with ordinary tables,
+rules, and schedules. Its input is typed source code with flat queries and
+lowered global bindings. Its output contains no proof operations. A separate
+origin map identifies source commands and generated maintenance rules for
+clients that need to translate results back.
+
+For each equality sort, a parent table maps a value to a smaller representative.
+When two writes give the same key different parents, the merge keeps the
+smaller parent and relates the displaced parent to it. Compression composes
+two parent links. These are ordinary function merges and rule actions.
+
+A source constructor becomes a table keyed by its arguments, with one output
+holding its representative. Interning reuses an existing output or allocates
+one for a missing key. A collision relates the two outputs through the parent
+table. When a constructor is unioned with an available value, constructing its
+row directly into that value can avoid allocating an intermediate value.
+
+Rebuilding replaces affected arguments and outputs by representatives and
+updates the corresponding rows. Indexes find occurrences of changed equality
+values. Container columns use a native traversal to rebuild their elements;
+custom function outputs retain their source merge behavior. Subsumption has
+its own bookkeeping and maintenance rules.
+
+Schedules run compression and rebuilding around source operations until the
+explicit tables are canonical. The table layouts, indexes, and function merges
+are implementation optimizations of the extended egglog paper's explicit
+union-find translation. Their semantics do not depend on proof mode.

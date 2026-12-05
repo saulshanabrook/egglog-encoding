@@ -839,26 +839,24 @@ impl EGraph {
                 let resolved = self.type_info.typecheck_function(symbol_gen, fdecl)?;
                 // Register view primitives during typechecking so encoded replay
                 // can resolve them before the tables exist.
-                if resolved.role.is_view()
+                if (resolved.role.is_view() || resolved.identity_vals.is_some())
                     && let Some(ft) = self.type_info.get_func_type(&resolved.name)
-                    && ft.outputs.len() >= 2
+                    && (ft.outputs.len() >= 2 || resolved.identity_vals == Some(1))
                 {
                     let (name, input, outputs) =
                         (resolved.name.clone(), ft.input.clone(), ft.outputs.clone());
-                    if resolved.role == FunctionRole::FunctionView && input.is_empty()
-                        || resolved.role == FunctionRole::GlobalView
-                    {
-                        self.add_read_primitive(
-                            ExtractFunctionRoot {
-                                name: format!("view-root-{name}"),
-                                function: self
-                                    .type_info
-                                    .source_types()
-                                    .get_func_type(&name)
-                                    .unwrap(),
-                            },
-                            None,
-                        );
+                    if !resolved.role.is_constructor_view() || resolved.role.is_global() {
+                        let mut source = ft.as_ref().clone();
+                        source.outputs.truncate(1);
+                        let reader = ExtractFunctionRoot {
+                            name: format!("view-root-{name}"),
+                            function: Arc::new(source),
+                        };
+                        if resolved.role.is_global() {
+                            self.add_write_primitive(reader, None);
+                        } else {
+                            self.add_read_primitive(reader, None);
+                        }
                     }
                     register_view_primitives(self, &name, input, outputs);
                 }
@@ -1374,10 +1372,12 @@ impl TypeInfo {
                 fdecl.span.clone(),
             ));
         }
-        // View tables must have at least one input (the e-class), except the
-        // proof-mode functional-dependency tuple view `(children) -> (eclass, proof)`, which keys on
-        // children only (a 0-arg constructor's view then has no inputs).
-        if fdecl.role.is_view() && fdecl.schema.input.is_empty() && !fdecl.schema.is_tuple_output()
+        // A functional-dependency view stores the e-class in its output. Its
+        // key can be empty for a nullary constructor.
+        if fdecl.role.is_view()
+            && fdecl.schema.input.is_empty()
+            && !fdecl.schema.is_tuple_output()
+            && fdecl.identity_vals != Some(1)
         {
             return Err(TypeError::ViewTableNoInputs(
                 fdecl.name.clone(),

@@ -173,8 +173,7 @@ expression: proof_snapshot
 (let t_28 (t2 t_8))
 (let t_29 (typeof t_7 (Var "f")))
 (let t_30 (typeof t_7 (Var "x")))
-(let t_31 (TArr t_30 (TUnitConst)))
-(let t_32
+(let t_31
   (premises
                 (Rule
                   (= t_8 t_8)
@@ -182,8 +181,8 @@ expression: proof_snapshot
                     "(rewrite (typeof ctx (Lam x t1 e)) (TArr t1 (typeof (Cons x t1 ctx) e)))")
                   t_21
                   t_23)))
-(let t_33 (ctx t_7))
-(let t_34 (substitution t_33 (f (Var "f")) (e (Var "x")) t_28))
+(let t_32 (ctx t_7))
+(let t_33 (substitution t_32 (f (Var "f")) (e (Var "x")) t_28))
 (Rule
   (= t_5 (TUnitConst))
   (name
@@ -271,8 +270,8 @@ expression: proof_snapshot
               1))
           0))
       (substitution (ctx (NilConst)) t_13 t_14 t_27 t_28))
-    (Trans
-      (= t_29 t_31)
+    (Congr
+      (= t_29 (TArr t_30 (TUnitConst)))
       (Rule
         (= t_29 (TArr (TUnitConst) (TUnitConst)))
         (name "(rewrite (typeof (Cons x t ctx) (Var x)) t)")
@@ -284,45 +283,41 @@ expression: proof_snapshot
       ((typeof ctx f)
        (typeof ctx e))
          )")
-            t_32
-            t_34))
+            t_31
+            t_33))
         (substitution
           (@rewrite_var___1 t_29)
           (x "f")
           (t (TArr (TUnitConst) (TUnitConst)))
           t_22))
-      (Congr
-        (= (TArr (TUnitConst) (TUnitConst)) t_31)
-        (Fiat
-          (= (TArr (TUnitConst) (TUnitConst)) (TArr (TUnitConst) (TUnitConst))))
-        (Trans
-          (= (TUnitConst) t_30)
-          (Sym (= (TUnitConst) t_24) prf_2)
-          (Sym
-            (= t_24 t_30)
-            (Rule
-              (= t_30 t_24)
-              (name
-                "(rewrite (typeof (Cons y ty ctx) (Var x)) (typeof ctx (Var x)) :when ((!= x y)))")
-              (premises
-                (Rule
-                  (= t_30 t_30)
-                  (name
-                    "(rule ((= (typeof ctx (App f e)) t2))
+      (Trans
+        (= (TUnitConst) t_30)
+        (Sym (= (TUnitConst) t_24) prf_2)
+        (Sym
+          (= t_24 t_30)
+          (Rule
+            (= t_30 t_24)
+            (name
+              "(rewrite (typeof (Cons y ty ctx) (Var x)) (typeof ctx (Var x)) :when ((!= x y)))")
+            (premises
+              (Rule
+                (= t_30 t_30)
+                (name
+                  "(rule ((= (typeof ctx (App f e)) t2))
       ((typeof ctx f)
        (typeof ctx e))
          )")
-                  t_32
-                  t_34)
-                (Fiat (= () ())))
-              (substitution
-                (@rewrite_var___2 t_30)
-                (y "f")
-                (ty (TArr (TUnitConst) (TUnitConst)))
-                t_22
-                (x "x")))))
-        0)))
-  (substitution t_33 (f (Var "f")) (e (Var "x")) t_27 (t2 (TUnitConst))))
+                t_31
+                t_33)
+              (Fiat (= () ())))
+            (substitution
+              (@rewrite_var___2 t_30)
+              (y "f")
+              (ty (TArr (TUnitConst) (TUnitConst)))
+              t_22
+              (x "x")))))
+      0))
+  (substitution t_32 (f (Var "f")) (e (Var "x")) t_27 (t2 (TUnitConst))))
 )
 (
 (let t (App (Var "f") (Var "x")))
@@ -423,8 +418,7 @@ expression: proof_snapshot
 (let t_28 (t2 t_8))
 (let t_29 (typeof t_7 (Var "f")))
 (let t_30 (typeof t_7 (Var "x")))
-(let t_31 (TArr t_30 (TUnitConst)))
-(let t_32
+(let t_31
   (premises
                 (Rule
                   (= t_8 t_8)
@@ -432,8 +426,8 @@ expression: proof_snapshot
                     "(rewrite (typeof ctx (Lam x t1 e)) (TArr t1 (typeof (Cons x t1 ctx) e)))")
                   t_21
                   t_23)))
-(let t_33 (ctx t_7))
-(let t_34 (substitution t_33 (f (Var "f")) (e (Var "x")) t_28))
+(let t_32 (ctx t_7))
+(let t_33 (substitution t_32 (f (Var "f")) (e (Var "x")) t_28))
 (Rule
   (= t_5 (TUnitConst))
   (name
@@ -521,8 +515,8 @@ expression: proof_snapshot
               1))
           0))
       (substitution (ctx (NilConst)) t_13 t_14 t_27 t_28))
-    (Trans
-      (= t_29 t_31)
+    (Congr
+      (= t_29 (TArr t_30 (TUnitConst)))
       (Rule
         (= t_29 (TArr (TUnitConst) (TUnitConst)))
         (name "(rewrite (typeof (Cons x t ctx) (Var x)) t)")
@@ -534,45 +528,41 @@ expression: proof_snapshot
       ((typeof ctx f)
        (typeof ctx e))
          )")
-            t_32
-            t_34))
+            t_31
+            t_33))
         (substitution
           (@rewrite_var___1 t_29)
           (x "f")
           (t (TArr (TUnitConst) (TUnitConst)))
           t_22))
-      (Congr
-        (= (TArr (TUnitConst) (TUnitConst)) t_31)
-        (Fiat
-          (= (TArr (TUnitConst) (TUnitConst)) (TArr (TUnitConst) (TUnitConst))))
-        (Trans
-          (= (TUnitConst) t_30)
-          (Sym (= (TUnitConst) t_24) prf_2)
-          (Sym
-            (= t_24 t_30)
-            (Rule
-              (= t_30 t_24)
-              (name
-                "(rewrite (typeof (Cons y ty ctx) (Var x)) (typeof ctx (Var x)) :when ((!= x y)))")
-              (premises
-                (Rule
-                  (= t_30 t_30)
-                  (name
-                    "(rule ((= (typeof ctx (App f e)) t2))
+      (Trans
+        (= (TUnitConst) t_30)
+        (Sym (= (TUnitConst) t_24) prf_2)
+        (Sym
+          (= t_24 t_30)
+          (Rule
+            (= t_30 t_24)
+            (name
+              "(rewrite (typeof (Cons y ty ctx) (Var x)) (typeof ctx (Var x)) :when ((!= x y)))")
+            (premises
+              (Rule
+                (= t_30 t_30)
+                (name
+                  "(rule ((= (typeof ctx (App f e)) t2))
       ((typeof ctx f)
        (typeof ctx e))
          )")
-                  t_32
-                  t_34)
-                (Fiat (= () ())))
-              (substitution
-                (@rewrite_var___2 t_30)
-                (y "f")
-                (ty (TArr (TUnitConst) (TUnitConst)))
-                t_22
-                (x "x")))))
-        0)))
-  (substitution t_33 (f (Var "f")) (e (Var "x")) t_27 (t2 (TUnitConst))))
+                t_31
+                t_33)
+              (Fiat (= () ())))
+            (substitution
+              (@rewrite_var___2 t_30)
+              (y "f")
+              (ty (TArr (TUnitConst) (TUnitConst)))
+              t_22
+              (x "x")))))
+      0))
+  (substitution t_32 (f (Var "f")) (e (Var "x")) t_27 (t2 (TUnitConst))))
 )
 (
 (let t (Cons "y" (TUnitConst) (NilConst)))

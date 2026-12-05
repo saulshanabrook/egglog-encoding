@@ -29,6 +29,8 @@ pub struct ContainerRebuildSpec {
     pub internal_rebuild_prim: String,
     /// The proof-producing rebuild primitive; `None` in term-only mode.
     pub internal_rebuild_proof_prim: Option<String>,
+    /// Read trace primitive and its vector-of-evidence output sort.
+    pub internal_read_trace: Option<Box<(String, String)>>,
 }
 
 impl Display for ContainerRebuildSpec {
@@ -36,6 +38,9 @@ impl Display for ContainerRebuildSpec {
         write!(f, "(container-rebuild-spec {}", self.internal_rebuild_prim)?;
         if let Some(proof_prim) = &self.internal_rebuild_proof_prim {
             write!(f, " {proof_prim}")?;
+        }
+        if let Some((primitive, sort)) = self.internal_read_trace.as_deref() {
+            write!(f, " :reads {primitive} {sort}")?;
         }
         write!(f, ")")
     }
@@ -1479,8 +1484,8 @@ pub type FunctionDecl = GenericFunctionDecl<String, String>;
 pub(crate) type ResolvedFunctionDecl = GenericFunctionDecl<ResolvedCall, ResolvedVar>;
 
 /// A function's role in the lowered program.
-/// Encoded view declarations return the source result followed by its evidence
-/// (`Unit` when proofs are disabled). Their role preserves the source operation's
+/// Encoded views return the source result, followed by evidence in proof mode.
+/// Their role preserves the source operation's
 /// meaning for [`TypeInfo::source_types`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FunctionRole {
@@ -2047,10 +2052,39 @@ where
             } => GenericCommand::Sort {
                 span,
                 name: fun(name),
-                presort_and_args,
+                presort_and_args: presort_and_args.map(|(name, args)| {
+                    let name = fun(name);
+                    let args = args
+                        .into_iter()
+                        .map(|arg| {
+                            arg.visit_exprs(&mut |expr| match expr {
+                                Expr::Call(span, name, args) => Expr::Call(span, fun(name), args),
+                                Expr::Var(span, name) => Expr::Var(span, fun(name)),
+                                other => other,
+                            })
+                        })
+                        .collect();
+                    (name, args)
+                }),
                 uf: uf.map(|(ctor, index)| (fun(ctor), index.map(&mut *fun))),
-                container_rebuild,
-                proof_constructors,
+                container_rebuild: container_rebuild.map(|spec| ContainerRebuildSpec {
+                    internal_rebuild_prim: fun(spec.internal_rebuild_prim),
+                    internal_rebuild_proof_prim: spec.internal_rebuild_proof_prim.map(&mut *fun),
+                    internal_read_trace: spec.internal_read_trace.map(|trace| {
+                        let (primitive, sort) = *trace;
+                        Box::new((fun(primitive), fun(sort)))
+                    }),
+                }),
+                proof_constructors: proof_constructors.map(|names| ProofConstructorNames {
+                    congr: fun(names.congr),
+                    congr_all: fun(names.congr_all),
+                    trans: fun(names.trans),
+                    sym: fun(names.sym),
+                    normalize: fun(names.normalize),
+                    fiat: fun(names.fiat),
+                    proj: fun(names.proj),
+                    proj_prim: fun(names.proj_prim),
+                }),
                 unionable,
             },
             GenericCommand::Datatype {

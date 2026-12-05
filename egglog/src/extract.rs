@@ -1101,10 +1101,10 @@ impl Function {
         }
     }
 
-    /// Whether this is the functional-dependency view `(children) -> (eclass, {Unit|Proof})`,
-    /// where the e-class is the first output column rather than the last input column.
+    /// Whether the view stores its value in the first output column.
     pub(crate) fn is_fd_view(&self) -> bool {
-        self.decl.role.is_view() && self.func_type.outputs.len() > 1
+        self.decl.role.is_view()
+            && (self.func_type.outputs.len() > 1 || self.decl.identity_vals == Some(1))
     }
 
     /// Whether this is a term/proof relation with its id in the last input column.

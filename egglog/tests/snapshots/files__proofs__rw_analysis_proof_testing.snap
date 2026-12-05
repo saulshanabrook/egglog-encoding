@@ -266,18 +266,7 @@ expression: proof_snapshot
                                       (@n_4 (TopConst))
                                       (val (TopConst)))))
 (let prf_19
-  (Congr
-                          (= t_5 t_3)
-                          (Rule
-                            (= t_5 t_5)
-                            (name
-                              "(rule ((= (Prog l) (If b l1 l2))
-         (= $Top (const-prop l b)))
-        ((RProg l (If b l1 l2)))
-           )")
-                            (premises
-                              prf_1
-                              (Rule
+  (Rule
                                 (= t_6 t_6)
                                 (name
                                   "(rule ((RProg (L li) (Ass (V x) e))
@@ -296,8 +285,21 @@ expression: proof_snapshot
                                   t_26
                                   (y "b")
                                   (@n_4 (TopConst))
-                                  (val (TopConst))))
-                              (Fiat (= (TopConst) (TopConst))))
+                                  (val (TopConst)))))
+(let prf_20
+  (Congr
+                          (= t_5 t_3)
+                          (Rule
+                            (= t_5 t_5)
+                            (name
+                              "(rule ((= (Prog l) (If b l1 l2))
+         (= $Top (const-prop l b)))
+        ((RProg l (If b l1 l2)))
+           )")
+                            (premises
+                              prf_1
+                              prf_19
+                              (Proj (= (TopConst) (TopConst)) prf_19 2))
                             (substitution
                               (l (L 5))
                               (b (V "b"))
@@ -306,14 +308,14 @@ expression: proof_snapshot
                               (@n_21 (TopConst))))
                           (Sym (= t_4 (Prog (L 5))) prf_1)
                           1))
-(let prf_20
+(let prf_21
   (Congr
                     prop
-                    (Trans (= t_3 t_3) (Sym prop prf_19) prf_19)
+                    (Trans (= t_3 t_3) (Sym prop prf_20) prf_20)
                     prf_1
                     1))
 (let t_27 (const-prop (L 5) (V "x") (I 10)))
-(let prf_21
+(let prf_22
   (Rule
                     (= t_27 t_27)
                     (name
@@ -323,7 +325,7 @@ expression: proof_snapshot
                     (premises prf_4)
                     (substitution (li 4) (x (V "x")) (k (I 10)))))
 (let prop_6 (= (I 10) (I 10)))
-(let prf_22
+(let prf_23
   (Rule
                 (= t_2 t_2)
                 (name
@@ -332,7 +334,7 @@ expression: proof_snapshot
         ((set (const-prop l1 x) val)
          (set (const-prop l2 x) val))
            )")
-                (premises prf_20 prf_21 (Proj prop_6 prf_21 2))
+                (premises prf_21 prf_22 (Proj prop_6 prf_22 2))
                 (substitution
                   (l (L 5))
                   (b (V "b"))
@@ -344,7 +346,7 @@ expression: proof_snapshot
 (let t_28 (const-prop (L 13) (V "zero") (I 0)))
 (let t_29 (const-prop (L 5) (V "zero") (I 0)))
 (let t_30 (const-prop (L 4) (V "zero") (I 0)))
-(let prf_23
+(let prf_24
   (Rule
                         (= t_30 t_30)
                         (name
@@ -354,7 +356,7 @@ expression: proof_snapshot
                         (premises prf_7)
                         (substitution (li 3) (x (V "zero")) (k (I 0)))))
 (let prop_7 (= (I 0) (I 0)))
-(let prf_24
+(let prf_25
   (Rule
                     (= t_29 t_29)
                     (name
@@ -363,7 +365,7 @@ expression: proof_snapshot
          (!= x y))
         ((set (const-prop (L (+ li 1)) (V y)) val))
            )")
-                    (premises prf_4 prf_23 (Proj prop_7 prf_23 2) prf_15)
+                    (premises prf_4 prf_24 (Proj prop_7 prf_24 2) prf_15)
                     (substitution
                       (li 4)
                       (x "x")
@@ -371,7 +373,7 @@ expression: proof_snapshot
                       (y "zero")
                       (@n_4 (I 0))
                       (val (I 0)))))
-(let prf_25
+(let prf_26
   (Rule
                 (= t_28 t_28)
                 (name
@@ -380,7 +382,7 @@ expression: proof_snapshot
         ((set (const-prop l1 x) val)
          (set (const-prop l2 x) val))
            )")
-                (premises prf_20 prf_24 (Proj prop_7 prf_24 2))
+                (premises prf_21 prf_25 (Proj prop_7 prf_25 2))
                 (substitution
                   (l (L 5))
                   (b (V "b"))
@@ -410,8 +412,8 @@ expression: proof_snapshot
          )")
           (premises
             prf
-            prf_22
-            prf_25
+            prf_23
+            prf_26
             (Sym
               (= (I 10) t_31)
               (Rule
@@ -428,10 +430,10 @@ expression: proof_snapshot
          )")
                     (premises
                       prf
-                      prf_22
-                      (Proj prop_6 prf_22 2)
-                      prf_25
-                      (Proj prop_7 prf_25 2))
+                      prf_23
+                      (Proj prop_6 prf_23 2)
+                      prf_26
+                      (Proj prop_7 prf_26 2))
                     (substitution
                       (l (L 13))
                       (x (V "y"))

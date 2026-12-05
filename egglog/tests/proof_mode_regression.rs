@@ -281,7 +281,7 @@ fn fail_with_term_building_extract_has_the_same_behavior_in_all_modes() {
         let error = egraph
             .parse_and_run_program(None, "(fail (extract (A)))")
             .unwrap_err();
-        assert!(matches!(error, Error::ExpectFail(_)));
+        assert!(matches!(error, Error::ExpectFail(_)), "{error:?}");
         egraph
             .parse_and_run_program(None, "(fail (check (A)))")
             .unwrap();
@@ -329,7 +329,7 @@ fn fail_rolls_back_when_every_wrapped_command_succeeds() {
         let error = egraph
             .parse_and_run_program(None, "(relation R (i64)) (fail (R 1))")
             .unwrap_err();
-        assert!(matches!(error, Error::ExpectFail(_)));
+        assert!(matches!(error, Error::ExpectFail(_)), "{error:?}");
         egraph
             .parse_and_run_program(None, "(fail (check (R 1)))")
             .unwrap();
