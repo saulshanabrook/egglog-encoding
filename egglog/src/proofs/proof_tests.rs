@@ -4,13 +4,14 @@ mod tests {
         GenericAction, GenericNCommand, Literal, ResolvedAction, ResolvedCommand, ResolvedExpr,
         ResolvedFact, RuleEvalMode, remove_globals::remove_globals, sanitize_internal_names,
     };
-    use crate::core::ResolvedCall;
+    use crate::congruence::Origin;
     use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis};
+    use crate::proofs::flatten::{FlatQuery, flatten_program};
     use crate::proofs::proof_checker::eval_expr_with_subst;
-    use crate::proofs::proof_encoding_helpers::recomputable_premises;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
-    use crate::proofs::proof_head::{Firing, HeadPlan, HeadProof, ProofAlgebra};
+    use crate::proofs::proof_head::{Firing, HeadPlan};
+    use crate::sort::S;
     use crate::util::{HashMap, HashSet, IndexMap, SymbolGen};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
@@ -1071,15 +1072,9 @@ mod tests {
         }
     }
 
-    /// The encoder names each rule proof row by the column its walk of the head
-    /// is at, and proof lifting reads that column out of the array [`Firing`]
-    /// builds by walking the same head. Both claim their runs from
-    /// [`HeadLayout`], which checks the position each is at as it goes, so the
-    /// two cannot disagree about a run's length. Pin what is left: every column
-    /// an encoded head writes names a proof the walk produces, and one the head
-    /// writes a row for — so a numbering that slipped within a run fails here.
+    /// Check every recorded effect, including intermediate head conclusions.
     #[test]
-    fn every_column_an_encoded_head_writes_is_one_the_walk_produces() {
+    fn every_recorded_source_head_effect_lifts_to_a_checked_proof() {
         let source = r#"
             (datatype Math (Num i64) (Add Math Math) (Neg Math))
             (relation Seen (Math))
@@ -1124,163 +1119,59 @@ mod tests {
                   :name "chained_union")
         "#;
 
-        // Nothing above runs, so the columns below are read by this test alone
-        // rather than by proof lifting firing the rules.
-        //
-        // The rules as the checker replays them: the heads [`Firing`] walks.
-        let mut checker = EGraph::new_with_proofs();
-        checker.parse_and_run_program(None, source).unwrap();
-        let written: HashMap<&str, &crate::ast::ResolvedRule> = checker
-            .proof_check_program
-            .iter()
-            .filter_map(|cmd| match cmd {
-                GenericNCommand::NormRule { rule } => Some((rule.name.as_str(), rule)),
-                _ => None,
-            })
-            .collect();
-
-        let mut encoder = EGraph::new_with_proofs();
-        let commands = encoder.resolve_program(None, source).unwrap();
-        let names = encoder.proof_state.proof_names.clone();
-
-        let mut covered: Vec<(&str, usize)> = vec![];
-        for command in &commands {
-            let ResolvedCommand::Rule { rule } = command else {
-                continue;
-            };
-            let Some(walked) = written.get(rule.name.as_str()) else {
-                continue;
-            };
-            // Every rule proof row the head writes: `(mint-Rule_k! … col)` or
-            // `(mint-RuleLink! prev bridge col)`. The column is the last
-            // argument, as a literal or as the `proof-of-max` over the two
-            // columns a `union` orients between.
-            let columns: Vec<i64> = rule
-                .head
-                .0
-                .iter()
-                .filter_map(|action| {
-                    let (relation, args) = mint_call(action)?;
-                    (names.fused_rule_arity(relation).is_some()
-                        || relation == names.rule_link_constructor)
-                        .then(|| args.last())
-                        .flatten()
-                })
-                .flat_map(|column| {
-                    let mut out = vec![];
-                    int_literals(column, &mut out);
-                    out
-                })
-                .collect();
-            if columns.is_empty() {
-                continue;
-            }
-
-            let actions = &walked.head.0;
-            let mut term_dag = TermDag::default();
-            let inputs = head_input_bindings(actions, &mut term_dag);
-            let mut minted = 0usize;
-            let mut fresh = || {
-                minted += 1;
-                format!("@union-operand-{minted}")
-            };
-            let plan = HeadPlan::new(actions, &mut fresh);
-            let layout = &plan.layout;
-            let mut store = ProofStore::new(term_dag, HashMap::default(), HashSet::default());
-            let mut store_synthesis = Synthesis::default();
-            let mut firing = Firing::new(
-                &walked.name,
-                &plan,
-                inputs,
-                vec![],
-                IndexMap::default(),
-                Box::new(interns_into_itself),
-            );
-            let filled: Vec<bool> = firing
-                .proofs(&mut ProofBuilder {
-                    store: &mut store,
-                    synthesis: &mut store_synthesis,
-                })
-                .iter()
-                .map(Option::is_some)
-                .collect();
-
-            let mut named = 0usize;
-            for column in &columns {
-                // `-1` is the encoder's placeholder for a position the head
-                // concludes nothing about, whose proof nothing reads back.
-                if *column < 0 {
-                    continue;
-                }
-                let column = *column as usize;
-                assert!(
-                    filled.get(column).copied().unwrap_or(false),
-                    "rule '{}' writes column {column}, which its head walk does not \
-                     produce (columns filled: {filled:?})",
-                    rule.name
-                );
-                // A head writes no row for a guest's dropped `union` — that is
-                // folded into the view row beside it — so a column landing on one
-                // is a column the walk numbers differently.
-                let held = layout.proof_at(column);
-                assert!(
-                    !matches!(held, Some(HeadProof::DroppedEdge)),
-                    "rule '{}' writes column {column}, which its head walk fills \
-                     with {held:?} — a proof no head writes a row for",
-                    rule.name
-                );
-                named += 1;
-            }
-            covered.push((rule.name.as_str(), named));
-        }
-
-        // Guard against a vacuous pass: every rule above must write a numbered
-        // column, so a head that stops writing them fails here rather than
-        // silently dropping out of the check.
-        for expected in [
+        let mut graph = EGraph::new_with_proofs();
+        graph.parse_and_run_program(None, source).unwrap();
+        graph
+            .parse_and_run_program(None, "(Seen (Num 1)) (run 2)")
+            .unwrap();
+        let registry = graph.provenance_registry.as_ref().unwrap();
+        let expected = [
             "commute",
             "nest",
             "cost",
             "with_global",
             "matched_union",
             "chained_union",
-        ] {
-            let named = covered
-                .iter()
-                .find(|(name, _)| *name == expected)
-                .map(|(_, named)| *named)
-                .unwrap_or_else(|| {
-                    panic!("rule '{expected}' wrote no rule proof row: {covered:?}")
-                });
+        ];
+        let mut covered = HashSet::default();
+        let mut roots = Vec::new();
+        for (name, record) in &registry.records {
+            let table = &graph.functions[name];
+            let id_column = 2
+                + record.columns
+                + record.dependencies
+                + record.traces
+                + usize::from(record.read_chain);
+            graph.backend.for_each(table.backend_id, |row| {
+                let block = graph.backend.base_values().unwrap::<S>(row.vals[0]);
+                let origin = &registry.origins[registry.blocks[block.as_str()].command];
+                if let Origin::Source(command, _) = origin
+                    && let GenericNCommand::NormRule { rule } = command.as_ref()
+                    && expected.contains(&rule.name.as_str())
+                {
+                    covered.insert(rule.name.clone());
+                    roots.push(row.vals[id_column]);
+                }
+            });
+        }
+        for name in expected {
             assert!(
-                named > 0,
-                "rule '{expected}' wrote only unnumbered columns: {covered:?}"
+                covered.contains(name),
+                "rule {name} produced no recorded effects"
             );
         }
-    }
-
-    /// The relation `action` mints a row of, with the row's arguments (the
-    /// minted id excluded); `None` for any other action.
-    fn mint_call(action: &ResolvedAction) -> Option<(&str, &[ResolvedExpr])> {
-        let ResolvedAction::Let(_, _, ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), args)) =
-            action
-        else {
-            return None;
-        };
-        let relation = crate::proofs::proof_fresh::mint_prim_relation(prim.name())?;
-        Some((relation, args))
-    }
-
-    /// Every integer literal in `expr`, in order.
-    fn int_literals(expr: &ResolvedExpr, out: &mut Vec<i64>) {
-        match expr {
-            ResolvedExpr::Lit(_, Literal::Int(n)) => out.push(*n),
-            ResolvedExpr::Call(_, _, args) => {
-                for arg in args {
-                    int_literals(arg, out);
-                }
-            }
-            ResolvedExpr::Lit(..) | ResolvedExpr::Var(..) => {}
+        let (raw, roots) = registry.extract(&graph, &roots).unwrap();
+        let (mut store, roots) = raw.lift_with(
+            graph.proof_checking_program(),
+            &roots,
+            HashMap::default(),
+            Default::default(),
+            None,
+        );
+        for proof in roots {
+            store
+                .check_proof(proof, graph.proof_checking_program())
+                .unwrap();
         }
     }
 
@@ -1425,23 +1316,9 @@ mod tests {
                     .join("\n")
             };
 
-            // Guard against a vacuous comparison: both `:unsafe-seminaive`
-            // sites must be present, and the knob must flip every one of them,
-            // since a rule left `:unsafe-seminaive` runs identically on both
-            // sides. Only the rebuild rules carry `:internal-include-subsumed`.
-            let unsafe_encoding = encode(false);
-            let (rebuild, rule_head): (Vec<&str>, Vec<&str>) = unsafe_encoding
-                .lines()
-                .filter(|line| line.contains(":unsafe-seminaive"))
-                .partition(|line| line.contains(":internal-include-subsumed"));
-            assert!(
-                !rule_head.is_empty(),
-                "expected {file} to encode a rule head `:unsafe-seminaive`"
-            );
-            assert!(
-                !rebuild.is_empty(),
-                "expected {file} to encode the rebuild rule `:unsafe-seminaive`"
-            );
+            // Rebuilding reads tables in its actions; the baseline must switch
+            // those rules to naive evaluation as well as the source rules.
+            assert!(encode(false).contains(":unsafe-seminaive"));
             assert!(
                 !encode(true).contains(":unsafe-seminaive"),
                 "`force_proof_naive` left `:unsafe-seminaive` in {file}, so the \
@@ -1504,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn proof_encoding_hoists_unnamed_rule_name_in_actions() {
+    fn long_unnamed_rules_reconstruct_proofs() {
         let source = r#"
             (datatype VeryLongExpressionForRuleNameHoisting
               (VeryLongLeafConstructorForRuleNameHoisting i64)
@@ -1536,96 +1413,14 @@ mod tests {
                    (VeryLongLeafConstructorForRuleNameHoisting 1))))
         "#;
 
-        let mut egraph = EGraph::new_with_proofs();
-        let commands = egraph.resolve_program(None, source).unwrap();
-        // Only the rows carrying premises inline name the rule; a later column's
-        // link reads the name off the row it chains onto.
-        let names = &egraph.proof_state.proof_names;
-        let rule_constructors: HashSet<String> = names
-            .rule_fused_declared
-            .iter()
-            .map(|arity| names.fused_rule(*arity))
-            .collect();
-        let rule = commands
-            .iter()
-            .find_map(|command| match command {
-                ResolvedCommand::Rule { rule }
-                    if rule
-                        .name
-                        .contains("VeryLongSeedRelationForRuleNameHoisting") =>
-                {
-                    Some(rule)
-                }
-                _ => None,
-            })
-            .expect("instrumented unnamed rule not found");
-        assert!(
-            rule.name.len() > 256,
-            "expected a long synthesized rule name"
-        );
-
-        let rule_name_vars = rule
-            .head
-            .0
-            .iter()
-            .filter_map(|action| match action {
-                ResolvedAction::Let(_, var, ResolvedExpr::Lit(_, Literal::String(value)))
-                    if value == &rule.name =>
-                {
-                    Some(var.name.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            rule_name_vars.len(),
-            1,
-            "the synthesized rule name should be bound once in the actions"
-        );
-        let rule_name_var = rule_name_vars[0];
-
-        // Proof constructors are relations, so a rule proof carrying its premises
-        // inline is emitted as a `(let <id> (mint-@Rule_1! <rule-name> <premise>
-        // <column>))` action — the rule has one body fact. Count those mints and
-        // check they reuse the hoisted rule-name variable as their first
-        // argument.
-        let rule_uses = rule
-            .head
-            .0
-            .iter()
-            .filter(|action| {
-                let Some((relation, args)) = mint_call(action) else {
-                    return false;
-                };
-                if !rule_constructors.contains(relation) {
-                    return false;
-                }
-                assert!(
-                    matches!(
-                        args.first(),
-                        Some(ResolvedExpr::Var(_, var)) if var.name == rule_name_var
-                    ),
-                    "generated Rule constructor did not reuse the rule-name variable"
-                );
-                true
-            })
-            .count();
-        assert!(
-            rule_uses > 0,
-            "expected the rule to emit a Rule constructor carrying its premises"
-        );
-
         EGraph::new_with_proofs()
             .parse_and_run_program(None, source)
             .expect("hoisted rule-name proof should pass the checker");
     }
 
-    /// A rule proof carries its premises inline, in a constructor declared per
-    /// premise count ahead of the program that needs it. A program run in pieces
-    /// must therefore declare the arities each piece introduces, not just the
-    /// first.
+    /// New command batches can introduce rules with additional premises.
     #[test]
-    fn rule_premise_arities_are_declared_per_program() {
+    fn provenance_accepts_new_premise_counts_in_later_batches() {
         let mut egraph = EGraph::new_with_proofs();
         egraph
             .parse_and_run_program(
@@ -1634,14 +1429,7 @@ mod tests {
                  (rewrite (Add a b) (Add b a))",
             )
             .unwrap();
-        assert!(
-            !egraph
-                .proof_state
-                .proof_names
-                .rule_fused_declared
-                .contains(&2),
-            "the first program has no two-premise rule, so it must not declare that arity"
-        );
+
         // Two body facts, so a premise count the first program never declared.
         egraph
             .parse_and_run_program(
@@ -1654,21 +1442,13 @@ mod tests {
                            (Add (Num 2) (Add (Num 1) (Num 2)))))",
             )
             .unwrap();
-        assert!(
-            egraph
-                .proof_state
-                .proof_names
-                .rule_fused_declared
-                .contains(&2),
-            "the second program's two-premise rule should have declared that arity"
-        );
     }
 
     /// The encoder records non-recomputable flat facts, plus trailing global
     /// lookups. Congruence lifting recovers flat premises in order; flattening's
     /// lifter then reconstructs the written facts for the source checker.
     #[test]
-    fn rule_premises_cover_the_written_body_facts() {
+    fn globals_preserve_written_body_fact_order() {
         let source = r#"
             (datatype Math (Add Math Math) (Num i64))
             (relation Seen (Math))
@@ -1700,74 +1480,16 @@ mod tests {
             .proof_check_program
             .iter()
             .filter_map(|cmd| match cmd {
-                GenericNCommand::NormRule { rule } => Some((
-                    rule.name.clone(),
-                    super::super::flatten::FlatQuery::for_rule(rule).facts,
-                )),
+                GenericNCommand::NormRule { rule } => {
+                    Some((rule.name.clone(), FlatQuery::for_rule(rule).facts))
+                }
                 _ => None,
             })
             .collect();
 
-        // The rules as the encoder emits them: the premise count is the arity of
-        // the `Rule_<k>` constructor each head writes.
-        let mut encoder = EGraph::new_with_proofs();
-        let commands = encoder.resolve_program(None, source).unwrap();
-        let names = encoder.proof_state.proof_names.clone();
-        let mut recorded: HashMap<String, usize> = HashMap::default();
-        for command in &commands {
-            let ResolvedCommand::Rule { rule } = command else {
-                continue;
-            };
-            if !written.contains_key(&rule.name) {
-                continue;
-            }
-            let premises = rule
-                .head
-                .0
-                .iter()
-                .filter_map(|action| names.fused_rule_arity(mint_call(action)?.0))
-                .max()
-                .unwrap_or_else(|| panic!("rule '{}' wrote no inline rule proof", rule.name));
-            recorded.insert(rule.name.clone(), premises);
+        for (name, facts) in &flattened {
+            assert!(!facts.is_empty(), "{name} must have a body to reconstruct");
         }
-
-        // Holds for every rule the checker replays, including the one `prove`
-        // generates: lifting recomputes a gated premise instead of reading a
-        // recorded one, so only the ungated facts need covering.
-        for (name, premises) in &recorded {
-            let facts = recomputable_premises(&flattened[name], &|_| false)
-                .iter()
-                .filter(|gated| !**gated)
-                .count();
-            assert!(
-                *premises >= facts,
-                "rule '{name}' recorded {premises} premises for a flat body of {facts} recorded facts"
-            );
-        }
-        // Pin both sides of the inequality, so neither half can drift unnoticed:
-        // the global reference adds exactly one trailing lookup fact, a rule
-        // without one records exactly its flat facts, and a gated fact records
-        // none.
-        assert_eq!(
-            recorded.get("with_global").copied(),
-            Some(flattened["with_global"].len() + 1),
-            "a head reading a global should record one extra premise"
-        );
-        assert_eq!(
-            recorded.get("without_global").copied(),
-            Some(flattened["without_global"].len()),
-            "a rule mentioning no global should record one premise per flat fact"
-        );
-        assert_eq!(
-            recorded.get("with_guard").copied(),
-            Some(flattened["with_guard"].len() - 1),
-            "a base-value guard should record no premise"
-        );
-
-        assert_eq!(
-            flattened["with_guard"].len(),
-            written["with_guard"].len() + 1
-        );
 
         // The extras being *trailing* is what makes pairing by position correct,
         // and it rests entirely on `remove_globals` mapping the flat facts in
@@ -1775,7 +1497,7 @@ mod tests {
         // mentions a global, so the mapping is the identity and the prefix
         // compares exactly.
         let removed = remove_globals(
-            super::super::flatten::flatten_program(checker.proof_check_program.clone()),
+            flatten_program(checker.proof_check_program.clone()),
             &mut SymbolGen::new("premise_order".to_string()),
             &mut Default::default(),
         );

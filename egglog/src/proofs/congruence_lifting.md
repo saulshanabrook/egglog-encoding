@@ -1,0 +1,38 @@
+# Lifting derivations to source proofs
+
+A provenance derivation explains a row in the program produced by congruence
+lowering. Lifting interprets that row using the compiler's source correspondence.
+Only this stage assigns source-equality meanings to generated operations:
+
+| Lowered operation | Source proof |
+| --- | --- |
+| Parent compression | Transitivity of the two parent premises |
+| Parent or constructor collision | Symmetry and transitivity through the shared endpoint |
+| Rebuilding a view | Congruence for changed children, with transitivity for a changed representative |
+| Container rebuilding | Element congruence followed by container normalization |
+| Source rule or action | The source conclusion under the recorded premises and reads |
+| Source function merge | The source merge evaluated on the two colliding rows |
+
+For example, compression derives `UF(a, c)` from `UF(a, b)` and `UF(b, c)`.
+Provenance explains this as an ordinary rule firing with two premises. The
+lifter interprets those premises as `a = b` and `b = c`, then uses transitivity
+to prove `a = c`. Equality reasoning enters here, after reconstruction.
+
+Reconstruction first follows the recorded dependencies. It never repairs a
+missing dependency by consulting a newer row in a mutable table. The lifter then
+builds a shared equality-proof arena; repeated references reuse the same proof.
+
+A source rule's premises determine its substitution. The head is replayed in
+source order, using recorded constructor reads to connect written terms to the
+representatives used during execution. Multiple conclusions of the same firing
+share this replay. Primitive validators recover source values, including
+container term forms whose element order differs from their runtime layout.
+
+Global table reads connect a binding's representative to the term originally
+assigned to it. The source checker still sees the original binding. Source
+positions survive through lifting so extensions such as the slotted encoding
+can translate the resulting proof again.
+
+Finally, the flattening lifter combines flat premises into the original nested
+patterns. The resulting certificate mentions source rules and equality steps;
+it does not mention parent tables, provenance IDs, or maintenance rules.

@@ -1,19 +1,12 @@
-//! Container rebuild for the term/proof encoding.
-//!
-//! Registers a container sort's rebuild primitives from its
-//! [`ContainerRebuildSpec`] ([`register_container_rebuild_from_spec`]), and
-//! defines the `ContainerRebuild` / `ContainerRebuildProof` primitives that
-//! canonicalize a container's elements to their union-find leaders (and, in
-//! proof mode, prove the rebuild). Also holds the encoder-side spec bookkeeping
-//! ([`CongruencePass::build_container_rebuild_spec`] and the primitive-name
-//! lookups).
+//! Runtime traversal of container values and their recorded equality reads.
 
-use super::congruence::CongruencePass;
 use crate::exec_state::{Internal, RegistrySealed};
+use crate::sort::VecContainer;
 use crate::*;
 use egglog_bridge::TableAction;
 use egglog_core_relations::CounterId;
 use egglog_numeric_id::NumericId;
+use std::sync::Arc;
 
 /// Mint a fresh proof id and assert the relation row `(<action> args… out ())`,
 /// returning `out`. Proof constructors are relations, so a proof node is created
@@ -79,9 +72,9 @@ pub(crate) fn register_uf_canon(
         move |egraph, _| egraph.register_view_column_read(table.clone(), 1, 0),
     );
 
-    // The proof column is `Unit` in term mode, and no rule reads it there.
+    // Only instrumented parent tables have an evidence column.
     if proofs_enabled {
-        let proof_sort: ArcSort = std::sync::Arc::new(EqSort {
+        let proof_sort: ArcSort = Arc::new(EqSort {
             name: eg.proof_state.proof_names.proof_datatype.clone(),
         });
         let table = uf_name.to_string();
@@ -153,6 +146,22 @@ pub(crate) fn register_container_rebuild_from_spec(
         None,
     );
 
+    if let Some((name, output)) = spec.internal_read_trace.as_deref() {
+        let output = eg
+            .get_sort_by_name(output)
+            .expect("the provenance pass declares its trace sort")
+            .clone();
+        eg.add_read_primitive(
+            ContainerReadTrace {
+                name: name.clone(),
+                input: container_sort.clone(),
+                output,
+                tables: uf_names.clone(),
+            },
+            None,
+        );
+    }
+
     if let Some(proof_prim) = &spec.internal_rebuild_proof_prim {
         let id_counter = eg.backend.id_counter();
         // The global proof constructors, recovered from proof_state (repopulated
@@ -160,7 +169,7 @@ pub(crate) fn register_container_rebuild_from_spec(
         let names = &eg.proof_state.proof_names;
         let congr_all_name = names.congr_all_constructor.clone();
         let container_normalize_name = names.container_normalize_constructor.clone();
-        let proof_sort: ArcSort = std::sync::Arc::new(EqSort {
+        let proof_sort: ArcSort = Arc::new(EqSort {
             name: names.proof_datatype.clone(),
         });
         eg.add_full_primitive(
@@ -444,70 +453,66 @@ fn rebuild_leaves_with_proofs(
     Some(rebuild_with_leaders(cvs, es, sort, value, &leaders))
 }
 
-impl CongruencePass<'_> {
-    /// Build the [`ContainerRebuildSpec`] for a container sort: mint and cache
-    /// the fresh rebuild-primitive names. The primitives themselves are
-    /// registered from the spec when the Sort is typechecked (see
-    /// [`register_container_rebuild_from_spec`]).
-    pub(super) fn build_container_rebuild_spec(
-        &mut self,
-        container_sort: &ArcSort,
-    ) -> ContainerRebuildSpec {
-        let sort_name = container_sort.name().to_string();
-        let proof_mode = self.egraph.proof_state.proofs_enabled;
+/// Dependencies read by a container traversal. This records table evidence IDs;
+/// interpreting those rows as equalities belongs to the congruence lifter.
+#[derive(Clone)]
+struct ContainerReadTrace {
+    name: String,
+    input: ArcSort,
+    output: ArcSort,
+    tables: HashMap<String, String>,
+}
 
-        let internal_rebuild_prim = self.egraph.parser.symbol_gen.fresh("container_rebuild");
-        self.egraph
-            .proof_state
-            .container_rebuild_name
-            .insert(sort_name.clone(), internal_rebuild_prim.clone());
+impl Primitive for ContainerReadTrace {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
+        SimpleTypeConstraint::new(
+            &self.name,
+            vec![self.input.clone(), self.output.clone()],
+            span.clone(),
+        )
+        .into_box()
+    }
+}
 
-        let internal_rebuild_proof_prim = proof_mode.then(|| {
-            let proof_prim = self
-                .egraph
-                .parser
-                .symbol_gen
-                .fresh("container_rebuild_proof");
-            self.egraph
-                .proof_state
-                .container_rebuild_proof_name
-                .insert(sort_name, proof_prim.clone());
-            proof_prim
-        });
-
-        ContainerRebuildSpec {
-            internal_rebuild_prim,
-            internal_rebuild_proof_prim,
+impl ReadPrim for ContainerReadTrace {
+    fn apply<'a, 'db>(&self, mut state: ReadState<'a, 'db>, args: &[Value]) -> Option<Value> {
+        fn collect(
+            state: &ReadState<'_, '_>,
+            tables: &HashMap<String, String>,
+            sort: &ArcSort,
+            value: Value,
+            seen: &mut HashSet<Value>,
+            reads: &mut Vec<Value>,
+        ) {
+            for (element_sort, element) in sort.inner_values(state.container_values(), value) {
+                if element_sort.is_eq_sort() {
+                    if seen.insert(element)
+                        && let Some((leader, Some(proof))) =
+                            lookup_uf_row(state, tables, &element_sort, element, true)
+                        && leader != element
+                    {
+                        reads.push(proof);
+                    }
+                } else if element_sort.is_eq_container_sort() {
+                    collect(state, tables, &element_sort, element, seen, reads);
+                }
+            }
         }
-    }
-
-    /// The (already-built) container value-rebuild primitive name for a sort.
-    pub(super) fn container_rebuild_prim(&mut self, container_sort: &ArcSort) -> String {
-        self.egraph
-            .proof_state
-            .container_rebuild_name
-            .get(container_sort.name())
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!(
-                    "container rebuild primitive not built for sort {}",
-                    container_sort.name()
-                )
-            })
-    }
-
-    /// The (already-built) container proof-rebuild primitive name for a sort.
-    pub(super) fn container_rebuild_proof_prim(&mut self, container_sort: &ArcSort) -> String {
-        self.egraph
-            .proof_state
-            .container_rebuild_proof_name
-            .get(container_sort.name())
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!(
-                    "container rebuild proof primitive not built for sort {}",
-                    container_sort.name()
-                )
-            })
+        let mut data = Vec::new();
+        collect(
+            &state,
+            &self.tables,
+            &self.input,
+            args[0],
+            &mut HashSet::default(),
+            &mut data,
+        );
+        Some(state.register_container(VecContainer {
+            do_rebuild: false,
+            data,
+        }))
     }
 }

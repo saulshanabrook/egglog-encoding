@@ -5,6 +5,7 @@ pub mod ast;
 #[cfg(feature = "bin")]
 mod cli;
 mod command_macro;
+pub(crate) mod congruence;
 pub mod constraint;
 mod core;
 mod exec_state;
@@ -58,6 +59,7 @@ use log::{Level, log_enabled};
 use numeric_id::DenseIdMap;
 use prelude::*;
 use process_program::ProgramSource;
+use proofs::input::lower_inputs;
 #[doc(hidden)]
 pub use proofs::proof_certificate::{CertificateVerdict, check_certificates};
 pub use proofs::proof_encoding_helpers::{
@@ -87,6 +89,7 @@ use std::fs::File;
 use std::hash::Hash;
 use std::io::Write as _;
 use std::iter::once;
+use std::mem::swap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,14 +107,19 @@ use util::*;
 
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
+use crate::congruence::{Pass as EqualityPass, State as EqualityState};
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-use crate::proofs::congruence::{CongruencePass, EncodingState};
+use crate::proofs::congruence_provenance::Registry as ProvenanceRegistry;
+use crate::proofs::flatten::flatten_program;
+use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::proof_encoding_helpers::{
     ProofEncodingUnsupportedReason, command_supports_proof_encoding,
 };
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
 use crate::proofs::proof_normal_form::proof_form;
+use crate::proofs::provenance::State as ProvenanceState;
+use crate::proofs::state::EncodingState;
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
 
@@ -415,6 +423,9 @@ pub struct EGraph {
     /// Registry for command-level macros
     command_macros: CommandMacroRegistry,
     proof_state: EncodingState,
+    congruence_state: Option<EqualityState>,
+    provenance_state: Option<ProvenanceState>,
+    provenance_registry: Option<ProvenanceRegistry>,
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
     proof_check_program: Vec<ResolvedNCommand>,
 }
@@ -503,10 +514,10 @@ impl Function {
                 TableKind::Function
             },
             input_arity,
-            if rows_are_enodes {
+            if rows_are_enodes || self.is_fd_view() {
                 1
             } else {
-                self.func_type.outputs.len() - usize::from(self.is_fd_view())
+                self.func_type.outputs.len()
             },
         )
     }
@@ -573,6 +584,9 @@ impl EGraph {
             warned_about_global_prefix: false,
             command_macros: Default::default(),
             proof_state,
+            congruence_state: None,
+            provenance_state: None,
+            provenance_registry: None,
             proof_check_program: vec![],
         };
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
@@ -1000,21 +1014,29 @@ impl EGraph {
         match self.pushed_egraph.take() {
             Some(mut e) => {
                 // Work performed in the popped scope still belongs to this run.
-                std::mem::swap(&mut self.overall_report, &mut e.overall_report);
+                swap(&mut self.overall_report, &mut e.overall_report);
                 // Preserve the symbol generator so that fresh symbols
                 // generated after pop don't collide with ones generated before pop.
-                std::mem::swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
+                swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
                 // Likewise the global-action numbering a fiat names: the program
                 // proof checking reads keeps what the popped scope contributed,
                 // so the count it is an index into must not go back either.
-                std::mem::swap(
+                swap(
                     &mut self.proof_state.global_actions_numbered,
                     &mut e.proof_state.global_actions_numbered,
                 );
                 // And the program itself, for the same reason: a command that
                 // ran is one proof checking has to know about, and dropping it
                 // would renumber everything a later fiat names.
-                std::mem::swap(&mut self.proof_check_program, &mut e.proof_check_program);
+                swap(&mut self.proof_check_program, &mut e.proof_check_program);
+                // Reconstruction metadata describes the emitted program, which
+                // retains commands from popped scopes just like source checking.
+                swap(&mut self.provenance_registry, &mut e.provenance_registry);
+                if let (Some(current), Some(saved)) =
+                    (&mut self.provenance_state, &mut e.provenance_state)
+                {
+                    swap(&mut current.next_block, &mut saved.next_block);
+                }
                 *self = *e;
                 Ok(())
             }
@@ -1448,6 +1470,7 @@ impl EGraph {
             .process_program_internal(ProgramSource::from_commands(prog.into_iter()), false)?;
 
         self.proof_check_program = resolved.resolved_before_proofs;
+        self.provenance_registry = proof_check_eg.provenance_registry;
         Ok(())
     }
 
@@ -2204,6 +2227,10 @@ impl EGraph {
         ]
         .iter()
         .any(|generated| generated.as_str() == name)
+            || self
+                .congruence_state
+                .as_ref()
+                .is_some_and(|state| state.is_maintenance(&name))
         {
             RulesetTimingRole::Equality
         } else {
@@ -2460,7 +2487,8 @@ impl EGraph {
         let view_id = view.backend_id;
         // Proofs are on for this relation iff the view's proof column (its last
         // output) is not `Unit`; term-encoding-only mode uses `Unit` there.
-        let proofs = view.func_type.outputs.last().unwrap().name() != "Unit";
+        let has_payload = view.func_type.outputs.len() > 1;
+        let proofs = has_payload && view.func_type.outputs.last().unwrap().name() != "Unit";
         // A constructor's and a relation's output is the e-class the load mints;
         // a function's is a value the rows carry. That is the split the view
         // records, and it has to agree with the one `input_actions` made when it
@@ -2535,7 +2563,9 @@ impl EGraph {
             if output_is_minted {
                 vrow.push(fv);
             }
-            vrow.push(view_proof);
+            if has_payload {
+                vrow.push(view_proof);
+            }
             batch.push((view_id, vrow));
         }
         self.backend.add_values(batch);
@@ -2646,18 +2676,56 @@ impl EGraph {
             })
         } else {
             // The proof checker consumes the per-row top-level fiat actions.
-            let per_row_before_proofs =
-                CongruencePass::lower_inputs(self, resolved_before_proofs.clone())?;
+            let per_row_before_proofs = lower_inputs(self, resolved_before_proofs.clone())?;
             // Execution keeps `(input …)` for native loading. Globals use the
             // same desugaring as native execution, on the source type information.
             for command in &resolved_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            let flattened = proofs::flatten::flatten_program(resolved_before_proofs);
+            let execution = if self.proof_state.proofs_enabled {
+                per_row_before_proofs.clone()
+            } else {
+                resolved_before_proofs
+            };
+            let flattened = flatten_program(execution);
             let typechecked_no_globals = self.lower_source_globals(flattened);
             let numbered_before = self.proof_state.global_actions_numbered;
-            let congruence = CongruencePass::lower(self, typechecked_no_globals)?;
-            let term_encoding_added = proofs::proof_recording::record(congruence, &mut self.parser);
+            let state = self
+                .congruence_state
+                .get_or_insert_with(|| EqualityState::new(&mut self.parser.symbol_gen));
+            state.next_action = numbered_before;
+            let types = &self
+                .proof_state
+                .original_typechecking
+                .as_ref()
+                .unwrap()
+                .type_info;
+            let lowered =
+                EqualityPass::lower(&mut self.parser, types, state, typechecked_no_globals)?;
+            self.proof_state.global_actions_numbered +=
+                gather_global_actions(&per_row_before_proofs).count();
+            let term_encoding_added = if self.proof_state.proofs_enabled {
+                if self.provenance_state.is_none() {
+                    self.provenance_state = Some(ProvenanceState::new(
+                        self.proof_state.proof_names.proof_datatype.clone(),
+                        &mut self.parser.symbol_gen,
+                    ));
+                    self.provenance_registry = Some(ProvenanceRegistry::default());
+                }
+                self.provenance_state.as_mut().unwrap().force_naive =
+                    self.proof_state.force_proof_naive;
+                self.provenance_registry.as_mut().unwrap().instrument(
+                    lowered,
+                    &mut self.parser,
+                    self.provenance_state.as_mut().unwrap(),
+                )
+            } else {
+                lowered
+                    .commands
+                    .into_iter()
+                    .map(|item| item.command)
+                    .collect()
+            };
             // A fiat names a global action by index, so the encoder's numbering
             // has to be the one `gather_global_actions` will walk. It counts the
             // encoded program's commands while the checker walks the lowered
@@ -2665,7 +2733,7 @@ impl EGraph {
             // global actions a command contributes.
             debug_assert_eq!(
                 self.proof_state.global_actions_numbered - numbered_before,
-                crate::proofs::proof_checker::gather_global_actions(&per_row_before_proofs).count(),
+                gather_global_actions(&per_row_before_proofs).count(),
                 "the encoder numbered a different number of global actions than this command \
                  contributes to the program proof checking reads"
             );

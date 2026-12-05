@@ -1,5 +1,7 @@
 //! Import existing evidence and compose ordinary raw proofs for ground terms.
 
+use std::mem::take;
+
 use super::congruence_lifting::{
     CongruenceLifter, ProofBuilder, ProofVisitor, Synthesis, global_bindings,
 };
@@ -65,22 +67,34 @@ impl<'program> Proofs<'program> {
             .get_sort_by_name(&egraph.proof_state.proof_names.proof_datatype)
             .ok_or_else(|| fail("missing proof sort"))?
             .clone();
-        let mut raw = RawProofStore::new(&egraph.proof_state.proof_names);
-        let mut extractor = RootExtractor::new();
         let mut imported = HashMap::default();
-        for node in &nodes {
-            if let Some(row) = node.row {
-                for value in once(row.proof).chain(row.to_leader) {
-                    if imported.contains_key(&value) {
-                        continue;
+        let raw = if let Some(registry) = &egraph.provenance_registry {
+            let values = nodes
+                .iter()
+                .filter_map(|node| node.row)
+                .flat_map(|row| once(row.proof).chain(row.to_leader))
+                .collect::<Vec<_>>();
+            let (raw, proofs) = registry.extract(egraph, &values)?;
+            imported.extend(values.into_iter().zip(proofs));
+            raw
+        } else {
+            let mut raw = RawProofStore::new(&egraph.proof_state.proof_names);
+            let mut extractor = RootExtractor::new();
+            for node in &nodes {
+                if let Some(row) = node.row {
+                    for value in once(row.proof).chain(row.to_leader) {
+                        if imported.contains_key(&value) {
+                            continue;
+                        }
+                        let term = extractor
+                            .extract(egraph, &mut raw.term_dag, value, &sort)
+                            .ok_or_else(|| fail("could not materialize existing proof evidence"))?;
+                        imported.insert(value, raw.parse(term));
                     }
-                    let term = extractor
-                        .extract(egraph, &mut raw.term_dag, value, &sort)
-                        .ok_or_else(|| fail("could not materialize existing proof evidence"))?;
-                    imported.insert(value, raw.parse(term));
                 }
             }
-        }
+            raw
+        };
         // Eval is a rule side condition, not a standalone equality.
         let roots = raw
             .proofs()
@@ -131,7 +145,7 @@ impl<'program> Proofs<'program> {
         value_heads: HashSet<String>,
         roots: &[RawProofId],
     ) -> (Self, Vec<ProofId>) {
-        let mut term_dag = std::mem::take(&mut raw.term_dag);
+        let mut term_dag = take(&mut raw.term_dag);
         let globals = global_bindings(program, &mut term_dag)
             .unwrap_or_else(|_| panic!("failed to gather globals from program"));
         let mut proofs = Self {
@@ -150,7 +164,7 @@ impl<'program> Proofs<'program> {
 
     /// Resume only this owner's memo; new borrowed plans never outlive the call.
     fn decode_roots(&mut self, roots: &[RawProofId]) -> Vec<ProofId> {
-        self.decoded.term_dag = std::mem::take(&mut self.term_dag);
+        self.decoded.term_dag = take(&mut self.term_dag);
         let roots = {
             let mut lifting =
                 CongruenceLifter::new(self.program, &self.globals, &self.raw, &mut self.lifted);
@@ -163,7 +177,7 @@ impl<'program> Proofs<'program> {
                 .map(|&root| lifting.proof(&mut builder, root))
                 .collect()
         };
-        self.term_dag = std::mem::take(&mut self.decoded.term_dag);
+        self.term_dag = take(&mut self.decoded.term_dag);
         roots
     }
 
@@ -270,8 +284,34 @@ impl<'program> Proofs<'program> {
                 | RawProof::FiatTerm(..)
                 | RawProof::FiatUnion(..)
                 | RawProof::Eval => {}
-                RawProof::Rule(_, premises, bridges, _) => {
-                    pending.extend(premises.iter().chain(bridges).rev().copied())
+                RawProof::Rule(_, premises, bridges, _) => pending.extend(
+                    premises
+                        .iter()
+                        .chain(&bridges.bridges)
+                        .chain(bridges.globals.iter().map(|(_, proof)| proof))
+                        .rev()
+                        .copied(),
+                ),
+                RawProof::MergeHead(_, old, new, evidence, _) => {
+                    pending.extend([*old, *new]);
+                    pending.extend(
+                        evidence
+                            .bridges
+                            .iter()
+                            .chain(evidence.globals.iter().map(|(_, proof)| proof))
+                            .copied(),
+                    );
+                }
+                RawProof::Action(_, bridges, _) => pending.extend(
+                    bridges
+                        .bridges
+                        .iter()
+                        .chain(bridges.globals.iter().map(|(_, proof)| proof))
+                        .rev()
+                        .copied(),
+                ),
+                RawProof::BodyValue(_, _, anchors) => {
+                    pending.extend(anchors.iter().map(|(_, proof)| *proof))
                 }
                 RawProof::ProjPrim(_, _, arguments) => {
                     pending.extend(arguments.iter().rev().copied())
@@ -472,8 +512,8 @@ impl<'program> Proofs<'program> {
             // Import decodes a superset of the requested roots. Fresh lifting
             // preserves exactly which origins are visited and in which order.
             self.raw.term_dag = self.term_dag;
-            let normalizers = std::mem::take(&mut self.decoded.container_normalizers);
-            let value_heads = std::mem::take(&mut self.decoded.prim_value_constructors);
+            let normalizers = take(&mut self.decoded.container_normalizers);
+            let value_heads = take(&mut self.decoded.prim_value_constructors);
             // Do not retain the import arena alongside the visitor's fresh lift.
             drop(self.decoded);
             drop(self.lifted);

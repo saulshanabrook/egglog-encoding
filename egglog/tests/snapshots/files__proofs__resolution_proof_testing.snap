@@ -13,29 +13,27 @@ expression: proof_snapshot
             (name "(rewrite (myor a $False) a)")
             (premises (Fiat (= t t)))
             (substitution (@rewrite_var___5 t) (a (negate (p 0))))))
-(let t_1 (myor (p 2) t))
-(let t_2 (myor (negate (p 2)) (FalseConst)))
-(let prop (= (TrueConst) t_2))
-(let t_3 (myor (p 1) t_2))
+(let t_1 (myor (negate (p 2)) (FalseConst)))
+(let prop (= (TrueConst) t_1))
 (let prf_1
   (Rule
-                      (= t_2 (TrueConst))
+                      (= t_1 (TrueConst))
                       (name "(rewrite (myor $False a) a)")
                       (premises
                         (Congr
-                          (= (TrueConst) (myor (FalseConst) t_2))
-                          (Sym (= (TrueConst) t_3) (Fiat (= t_3 (TrueConst))))
+                          (= (TrueConst) (myor (FalseConst) t_1))
+                          (Fiat (= (TrueConst) (myor (p 1) t_1)))
                           (Fiat (= (p 1) (FalseConst)))
                           0))
-                      (substitution (@rewrite_var___4 (TrueConst)) (a t_2))))
+                      (substitution (@rewrite_var___4 (TrueConst)) (a t_1))))
 (let prf_2 (Sym prop prf_1))
-(let prf_3 (Fiat (= t_2 t_2)))
+(let prf_3 (Fiat (= t_1 t_1)))
 (let prf_4
   (Rule
-                          (= t_2 (negate (p 2)))
+                          (= t_1 (negate (p 2)))
                           (name "(rewrite (myor a $False) a)")
                           (premises prf_3)
-                          (substitution (@rewrite_var___5 t_2) (a (negate (p 2))))))
+                          (substitution (@rewrite_var___5 t_1) (a (negate (p 2))))))
 (Rule
   (= (p 0) (FalseConst))
   (name
@@ -58,7 +56,7 @@ expression: proof_snapshot
           (premises
             (Congr
               (= (TrueConst) (myor (p 2) (negate (p 0))))
-              (Sym (= (TrueConst) t_1) (Fiat (= t_1 (TrueConst))))
+              (Fiat (= (TrueConst) (myor (p 2) t)))
               prf
               1)
             (Congr
@@ -67,11 +65,11 @@ expression: proof_snapshot
                 (= (TrueConst) (myor (TrueConst) (FalseConst)))
                 prf_2
                 (Congr
-                  (= t_2 (myor (TrueConst) (FalseConst)))
+                  (= t_1 (myor (TrueConst) (FalseConst)))
                   prf_3
                   (Trans
                     (= (negate (p 2)) (TrueConst))
-                    (Sym (= (negate (p 2)) t_2) prf_4)
+                    (Sym (= (negate (p 2)) t_1) prf_4)
                     prf_1)
                   0))
               (Trans (= (TrueConst) (negate (p 2))) prf_2 prf_4)
@@ -81,7 +79,6 @@ expression: proof_snapshot
 )
 (
 (let t (myor (negate (p 2)) (FalseConst)))
-(let t_1 (myor (p 1) t))
 (Rule
   (= (p 2) (FalseConst))
   (name
@@ -104,7 +101,7 @@ expression: proof_snapshot
         (premises
           (Congr
             (= (TrueConst) (myor (FalseConst) t))
-            (Sym (= (TrueConst) t_1) (Fiat (= t_1 (TrueConst))))
+            (Fiat (= (TrueConst) (myor (p 1) t)))
             (Fiat (= (p 1) (FalseConst)))
             0))
         (substitution (@rewrite_var___4 (TrueConst)) (a t)))))

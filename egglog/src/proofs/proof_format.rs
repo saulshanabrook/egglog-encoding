@@ -135,6 +135,18 @@ impl RecordedProofs {
 /// Compared to [`Proof`], a [`RawProof`] leaves out the implicit [`Proposition`] being proven (in some cases) and
 /// leaves off the implicit rule substitution.
 /// Lifting to a [`Proof`] with [`ProofStore::lift`] fills in these details.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub(super) struct HeadEvidence {
+    pub bridges: Vec<RawProofId>,
+    pub globals: Vec<(String, RawProofId)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(super) enum HeadConclusion {
+    Column(usize),
+    Binding,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) enum RawProof {
     /// Equalities added at the top level are justified by fiat.
@@ -157,7 +169,11 @@ pub(super) enum RawProof {
     /// order. The column names which proof of the head's lowering this is (see
     /// [`crate::proofs::proof_head`]); lifting derives the equality from that
     /// and the bridges, so the row stores no terms.
-    Rule(String, Vec<RawProofId>, Vec<RawProofId>, i64),
+    Rule(String, Vec<RawProofId>, HeadEvidence, i64),
+    /// A top-level action's conclusion and the view rows its constructors read.
+    Action(usize, HeadEvidence, HeadConclusion),
+    /// A lowered merge effect; no column denotes the function's resulting row.
+    MergeHead(String, RawProofId, RawProofId, HeadEvidence, Option<usize>),
     /// A term-free merge proof: given proofs `f(…, old) = f(…, old)` and
     /// `f(…, new) = f(…, new)`, the index `idx` identifies which subexpression of the
     /// merge body this justifies (a pre-order index over the body tree). The
@@ -198,6 +214,8 @@ pub(super) enum RawProof {
     /// desugars this into one or more [`RawProof::Proj`] steps along the path to
     /// the result.
     ProjPrim(String, usize, Vec<RawProofId>),
+    /// A scalar value computed from body bindings, including container side conditions.
+    BodyValue(String, usize, Vec<(String, RawProofId)>),
     /// Given a proof that `t1 = c` for a container term `c`, produces a proof of
     /// `t1 = normalize(c)` — the container's canonicalization (reorder/dedup/
     /// merge), which a structural `Congr` chain can't express.
@@ -674,7 +692,15 @@ impl RawProofStore {
             let premises = premises.iter().map(|arg| self.child_proof(*arg)).collect();
             let bridges = bridges.iter().map(|arg| self.child_proof(*arg)).collect();
             let column = self.parse_int(column);
-            return self.add_proof(RawProof::Rule(name, premises, bridges, column));
+            return self.add_proof(RawProof::Rule(
+                name,
+                premises,
+                HeadEvidence {
+                    bridges,
+                    globals: Vec::new(),
+                },
+                column,
+            ));
         }
 
         let shape = self.shape(&head).unwrap_or_else(|| {
@@ -1002,11 +1028,19 @@ impl Proof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::{
-        congruence_lifting::{CongruenceLifter, ProofBuilder, Synthesis},
-        congruence_rebuild::rebuild_skeleton,
-    };
+    use crate::proofs::congruence_lifting::{CongruenceLifter, ProofBuilder, Synthesis};
     use crate::util::SymbolGen;
+
+    fn rebuild_skeleton(children: &[usize], eclass: bool) -> Skeleton {
+        let mut skeleton = Skeleton::Leaf(0);
+        for (step, &child) in children.iter().enumerate() {
+            skeleton = skeleton.congr(child, Skeleton::Leaf(1 + step));
+        }
+        if eclass {
+            skeleton = Skeleton::Leaf(1 + children.len()).sym().trans(skeleton);
+        }
+        skeleton
+    }
 
     /// One firing of a rebuild rule over a four-child view row, as the proofs
     /// the rule packs: the row proof `e_old = f(old0 old1 old2 old3)`, a step

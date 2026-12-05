@@ -1,19 +1,7 @@
-//! The term/proof encoding's fresh-id, view-interning, and proof-row primitives.
-//!
-//! User terms are stored directly in source-named FD views, rather than in
-//! separate term relations. Building a term interns it through the view and
-//! mints its e-class only on a miss (`()` is the proof-off payload):
-//!
-//! ```text
-//! (let canonical (intern-Add! a b ()))
-//! ```
-//!
-//! Proof nodes remain append-only relations. Their `mint-<Relation>!` primitive
-//! mints a proof id and writes its row in one statement.
-//!
-//! These primitives carry only type constraints here. Their runtime entrypoints
-//! operate directly on the e-graph's relational storage.
+//! Runtime primitives for FD views and append-only provenance records.
 
+use crate::constraint::{assign, impossible};
+use crate::exec_state::{Internal, RegistrySealed};
 use crate::*;
 
 /// Read the source output of a custom-function view without creating it.
@@ -42,7 +30,19 @@ impl Primitive for ExtractFunctionRoot {
 
 impl ReadPrim for ExtractFunctionRoot {
     fn apply<'a, 'db>(&self, mut state: ReadState<'a, 'db>, args: &[Value]) -> Option<Value> {
-        crate::exec_state::Internal::apply_resolved_function(&mut state, &self.function, args)
+        Internal::apply_resolved_function(&mut state, &self.function, args)
+    }
+}
+
+// Global bindings are immutable during a rule firing and may be read by merges.
+impl WritePrim for ExtractFunctionRoot {
+    fn apply<'a, 'db>(&self, state: WriteState<'a, 'db>, args: &[Value]) -> Option<Value> {
+        debug_assert!(self.function.role.is_global());
+        let table = state.registry().lookup_table(&self.function.name)?;
+        table
+            .is_live(state.es())
+            .then(|| table.lookup(state.es(), args))
+            .flatten()
     }
 }
 
@@ -59,10 +59,12 @@ pub(crate) fn mint_prim_name(relation: &str) -> String {
     format!("mint-{relation}!")
 }
 
-/// The relation a [`mint_prim_name`] names, or `None` for any other primitive.
-#[cfg(test)]
-pub(crate) fn mint_prim_relation(prim: &str) -> Option<&str> {
-    prim.strip_prefix("mint-")?.strip_suffix('!')
+pub(crate) fn retained_mint_prim_name(relation: &str) -> String {
+    format!("retain-or-mint-{relation}!")
+}
+
+pub(crate) fn selected_row_prim_name(relation: &str) -> String {
+    format!("record-if-selected-{relation}!")
 }
 
 /// Register a proof-node relation's mint primitive. `arg_sorts` is the
@@ -77,8 +79,8 @@ pub(crate) fn register_mint(
     let n_args = arg_sorts.len();
     let mint = MintRow {
         name: mint_prim_name(relation),
-        arg_sorts,
-        id_sort,
+        arg_sorts: arg_sorts.clone(),
+        id_sort: id_sort.clone(),
     };
     let name = relation.to_string();
     eg.add_internal_primitive(mint, WriteState::valid_contexts(), move |egraph, _| {
@@ -86,6 +88,26 @@ pub(crate) fn register_mint(
         // that the node exists.
         let unit = egraph.base_values().get(());
         egraph.register_mint_row(name.clone(), n_args, vec![unit])
+    });
+    let retained = MintRow {
+        name: retained_mint_prim_name(relation),
+        arg_sorts: [id_sort.clone(), id_sort.clone()]
+            .into_iter()
+            .chain(arg_sorts)
+            .collect(),
+        id_sort,
+    };
+    let mut selected = retained.clone();
+    selected.name = selected_row_prim_name(relation);
+    let name = relation.to_owned();
+    eg.add_internal_primitive(selected, WriteState::valid_contexts(), move |egraph, _| {
+        let unit = egraph.base_values().get(());
+        egraph.register_selected_row(name.clone(), n_args, vec![unit])
+    });
+    let name = relation.to_owned();
+    eg.add_internal_primitive(retained, WriteState::valid_contexts(), move |egraph, _| {
+        let unit = egraph.base_values().get(());
+        egraph.register_retained_mint_row(name.clone(), n_args, vec![unit])
     });
 }
 
@@ -115,10 +137,8 @@ impl Primitive for MintRow {
     }
 }
 
-/// Register an FD view's interner and (in proof mode) its proof-column reader,
-/// so the encoding can canonicalize a freshly-built term at insertion time.
-/// `out_sorts` is the view's output tuple `(eclass, proof)` (proof is `Unit`
-/// when proofs are off). The runtime entrypoint reads and writes the view's storage.
+/// Register the interner and optional evidence reader for an FD view.
+/// The first output is the source value; a second output holds its evidence.
 pub(crate) fn register_view_primitives(
     eg: &mut EGraph,
     view_name: &str,
@@ -150,8 +170,7 @@ pub(crate) fn register_view_primitives(
         eg.add_internal_primitive(
             view_proof,
             WriteState::valid_contexts(),
-            // The proof is output column 1 of the FD view `(eclass, proof)`; the
-            // The e-graph stays proof-agnostic (this is a generic view-column read).
+            // Evidence is output column 1; the backend reads an ordinary column.
             move |egraph, _| egraph.register_view_column_read(name.clone(), n_keys, 1),
         );
     }
@@ -278,7 +297,7 @@ impl TypeConstraint for GetFreshTypeConstraint {
     ) -> Vec<Box<dyn crate::constraint::Constraint<crate::core::AtomTerm, ArcSort>>> {
         // `("Sort") -> out`: two signature entries (the string arg and the output).
         let [arg, out] = arguments else {
-            return vec![crate::constraint::impossible(
+            return vec![impossible(
                 crate::constraint::ImpossibleConstraint::ArityMismatch {
                     atom: crate::core::Atom {
                         span: self.span.clone(),
@@ -298,14 +317,14 @@ impl TypeConstraint for GetFreshTypeConstraint {
         if let crate::core::AtomTerm::Literal(_, crate::ast::Literal::String(sort_name)) = arg
             && let Some(out_sort) = typeinfo.get_sort_by_name(sort_name)
         {
-            let mut cs = vec![crate::constraint::assign(out.clone(), out_sort.clone())];
+            let mut cs = vec![assign(out.clone(), out_sort.clone())];
             if let Some(ss) = string_sort {
-                cs.push(crate::constraint::assign(arg.clone(), ss.clone()));
+                cs.push(assign(arg.clone(), ss.clone()));
             }
             return cs;
         }
         match string_sort {
-            Some(ss) => vec![crate::constraint::assign(arg.clone(), ss.clone())],
+            Some(ss) => vec![assign(arg.clone(), ss.clone())],
             None => vec![],
         }
     }

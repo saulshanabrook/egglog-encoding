@@ -1,11 +1,18 @@
 //! Flatten nested patterns into constructor atoms and lift proofs back to source rules.
+//!
+//! The shared traversal chooses no slot or payload semantics. This module
+//! selects which slotted arguments to bind and builds rewrites with their
+//! free-name and renaming conditions. [`unflatten`] lifts their proofs back to
+//! source rules, including alpha-equivalence and equivariance.
 
 pub(super) mod unflatten;
 
 use super::model::*;
 use super::query::{Conditions, ProofNames};
 use egglog::ast::{Expr, Fact, Rewrite as SourceRewrite};
+use egglog::flatten::flatten_pattern;
 use std::collections::BTreeSet;
+use std::iter::once;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rewrite {
@@ -57,7 +64,7 @@ pub(super) fn flatten(
     }
     names.reserve(root);
     let mut next = 0;
-    let flattened = egglog::flatten::flatten_pattern(
+    let flattened = flatten_pattern(
         &term,
         root.to_owned(),
         &|term| match term {
@@ -193,7 +200,7 @@ pub(super) fn rewrite(
         predicate(
             "free-names-are",
             vars(
-                &std::iter::once(var.clone())
+                &once(var.clone())
                     .chain(slots.iter().cloned())
                     .collect::<Vec<_>>(),
             ),
@@ -203,7 +210,7 @@ pub(super) fn rewrite(
         predicate(
             if *free { "free" } else { "not-free" },
             vars(
-                &std::iter::once(slot.clone())
+                &once(slot.clone())
                     .chain(names.iter().cloned())
                     .collect::<Vec<_>>(),
             ),

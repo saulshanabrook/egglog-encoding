@@ -10,13 +10,12 @@ expression: proof_snapshot
 (let t_3 (intersect t_1 t_2))
 (let t_4 (intersect (f (Var "a1")) (f (Var "a2"))))
 (let t_5 (f t_4))
-(let t_6 (intersect (Var "a1") (Var "a2")))
-(let t_7
+(let t_6
   (premises
-              (Sym (= (Var "a3") t_6) (Fiat (= t_6 (Var "a3"))))
+              (Fiat (= (Var "a3") (intersect (Var "a1") (Var "a2"))))
               (Fiat (= (f (Var "a1")) (f (Var "a1"))))
               (Fiat (= (f (Var "a2")) (f (Var "a2"))))))
-(let t_8
+(let t_7
   (substitution
               (x3 (Var "a3"))
               (x1 (Var "a1"))
@@ -32,8 +31,8 @@ expression: proof_snapshot
          (= f2 (f x2)))
         ((union (intersect f1 f2) (f x3)))
            )")
-            t_7
-            t_8))
+            t_6
+            t_7))
 (let prf_1
   (Rule
           (= t_3 t_5)
@@ -52,8 +51,8 @@ expression: proof_snapshot
          (= f2 (f x2)))
         ((union (intersect f1 f2) (f x3)))
            )")
-              t_7
-              t_8)
+              t_6
+              t_7)
             (Fiat (= t_1 t_1))
             (Fiat (= t_2 t_2)))
           (substitution
@@ -78,37 +77,37 @@ expression: proof_snapshot
 (let t_4 (intersect t_2 t_3))
 (let t_5 (intersect (f (Var "a1")) (f (Var "a2"))))
 (let t_6 (f t_5))
-(let t_7 (intersect (Var "a1") (Var "a2")))
-(let t_8
+(let t_7
   (premises
-              (Sym (= (Var "a3") t_7) (Fiat (= t_7 (Var "a3"))))
+              (Fiat (= (Var "a3") (intersect (Var "a1") (Var "a2"))))
               (Fiat (= (f (Var "a1")) (f (Var "a1"))))
               (Fiat (= (f (Var "a2")) (f (Var "a2"))))))
-(let t_9 (f1 (f (Var "a1"))))
-(let t_10
+(let t_8 (f1 (f (Var "a1"))))
+(let t_9
   (substitution
               (x3 (Var "a3"))
               (x1 (Var "a1"))
               (x2 (Var "a2"))
-              t_9
+              t_8
               (f2 (f (Var "a2")))))
 (let prf (Fiat (= t_2 t_2)))
-(let t_11 (x1 (f (Var "a1"))))
-(let t_12 (f1 t_2))
-(let t_13 (f2 t_3))
-(let t_14 (intersect (f (Var "a1")) (f (Var "b2"))))
-(let t_15 (intersect (Var "b1") (Var "b2")))
-(let t_16
+(let t_10 (x1 (f (Var "a1"))))
+(let t_11 (f1 t_2))
+(let t_12 (f2 t_3))
+(let t_13 (intersect (f (Var "a1")) (f (Var "b2"))))
+(let t_14
   (premises
-              (Sym (= (Var "b3") t_15) (Fiat (= t_15 (Var "b3"))))
-              (Fiat (= (f (Var "a1")) (f (Var "b1"))))
+              (Fiat (= (Var "b3") (intersect (Var "b1") (Var "b2"))))
+              (Sym
+                (= (f (Var "a1")) (f (Var "b1")))
+                (Fiat (= (f (Var "b1")) (f (Var "a1")))))
               (Fiat (= (f (Var "b2")) (f (Var "b2"))))))
-(let t_17
+(let t_15
   (substitution
               (x3 (Var "b3"))
               (x1 (Var "b1"))
               (x2 (Var "b2"))
-              t_9
+              t_8
               (f2 (f (Var "b2")))))
 (Trans
   (= t t_1)
@@ -127,8 +126,8 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-          t_8
-          t_10))
+          t_7
+          t_9))
       0)
     (Sym
       (= t_6 t_4)
@@ -149,15 +148,15 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-            t_8
-            t_10)
+            t_7
+            t_9)
           prf
           (Fiat (= t_3 t_3)))
-        (substitution (x3 t_5) t_11 (x2 (f (Var "a2"))) t_12 t_13))))
+        (substitution (x3 t_5) t_10 (x2 (f (Var "a2"))) t_11 t_12))))
   (Congr
     (= t_4 t_1)
     (Rule
-      (= t_4 (f t_14))
+      (= t_4 (f t_13))
       (name
         "(rule ((= x3 (intersect x1 x2))
        (= f1 (f x1))
@@ -166,28 +165,28 @@ expression: proof_snapshot
          )")
       (premises
         (Rule
-          (= t_14 t_14)
+          (= t_13 t_13)
           (name
             "(rule ((= x3 (intersect x1 x2))
        (= f1 (f x1))
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-          t_16
-          t_17)
+          t_14
+          t_15)
         prf
         (Fiat (= t_3 (f (f (Var "b2"))))))
-      (substitution (x3 t_14) t_11 (x2 (f (Var "b2"))) t_12 t_13))
+      (substitution (x3 t_13) t_10 (x2 (f (Var "b2"))) t_11 t_12))
     (Rule
-      (= t_14 (f (Var "b3")))
+      (= t_13 (f (Var "b3")))
       (name
         "(rule ((= x3 (intersect x1 x2))
        (= f1 (f x1))
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-      t_16
-      t_17)
+      t_14
+      t_15)
     0))
 )
 (
@@ -197,13 +196,12 @@ expression: proof_snapshot
 (let t_3 (intersect t_1 t_2))
 (let t_4 (intersect (f (Var "a1")) (f (Var "a2"))))
 (let t_5 (f t_4))
-(let t_6 (intersect (Var "a1") (Var "a2")))
-(let t_7
+(let t_6
   (premises
-            (Sym (= (Var "a3") t_6) (Fiat (= t_6 (Var "a3"))))
+            (Fiat (= (Var "a3") (intersect (Var "a1") (Var "a2"))))
             (Fiat (= (f (Var "a1")) (f (Var "a1"))))
             (Fiat (= (f (Var "a2")) (f (Var "a2"))))))
-(let t_8
+(let t_7
   (substitution
             (x3 (Var "a3"))
             (x1 (Var "a1"))
@@ -225,8 +223,8 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-        t_7
-        t_8))
+        t_6
+        t_7))
     0)
   (Sym
     (= t_5 t_3)
@@ -247,8 +245,8 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-          t_7
-          t_8)
+          t_6
+          t_7)
         (Fiat (= t_1 t_1))
         (Fiat (= t_2 t_2)))
       (substitution
@@ -267,36 +265,36 @@ expression: proof_snapshot
 (let t_5 (f (f (Var "a1"))))
 (let t_6 (f (f (Var "a2"))))
 (let t_7 (intersect t_5 t_6))
-(let t_8 (intersect (Var "b1") (Var "b2")))
-(let t_9
+(let t_8
   (premises
-                    (Sym (= (Var "b3") t_8) (Fiat (= t_8 (Var "b3"))))
-                    (Fiat (= (f (Var "a1")) (f (Var "b1"))))
+                    (Fiat (= (Var "b3") (intersect (Var "b1") (Var "b2"))))
+                    (Sym
+                      (= (f (Var "a1")) (f (Var "b1")))
+                      (Fiat (= (f (Var "b1")) (f (Var "a1")))))
                     (Fiat (= (f (Var "b2")) (f (Var "b2"))))))
-(let t_10 (f1 (f (Var "a1"))))
-(let t_11
+(let t_9 (f1 (f (Var "a1"))))
+(let t_10
   (substitution
                     (x3 (Var "b3"))
                     (x1 (Var "b1"))
                     (x2 (Var "b2"))
-                    t_10
+                    t_9
                     (f2 (f (Var "b2")))))
 (let prf (Fiat (= t_5 t_5)))
-(let t_12 (x1 (f (Var "a1"))))
-(let t_13 (f1 t_5))
-(let t_14 (f2 t_6))
-(let t_15 (intersect (Var "a1") (Var "a2")))
-(let t_16
+(let t_11 (x1 (f (Var "a1"))))
+(let t_12 (f1 t_5))
+(let t_13 (f2 t_6))
+(let t_14
   (premises
-                  (Sym (= (Var "a3") t_15) (Fiat (= t_15 (Var "a3"))))
+                  (Fiat (= (Var "a3") (intersect (Var "a1") (Var "a2"))))
                   (Fiat (= (f (Var "a1")) (f (Var "a1"))))
                   (Fiat (= (f (Var "a2")) (f (Var "a2"))))))
-(let t_17
+(let t_15
   (substitution
                   (x3 (Var "a3"))
                   (x1 (Var "a1"))
                   (x2 (Var "a2"))
-                  t_10
+                  t_9
                   (f2 (f (Var "a2")))))
 (Congr
   (= t (f (f (Var "b3"))))
@@ -325,11 +323,11 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-                t_9
-                t_11)
+                t_8
+                t_10)
               prf
               (Fiat (= t_6 (f (f (Var "b2"))))))
-            (substitution (x3 t_1) t_12 (x2 (f (Var "b2"))) t_13 t_14)))
+            (substitution (x3 t_1) t_11 (x2 (f (Var "b2"))) t_12 t_13)))
         (Rule
           (= t_7 t_4)
           (name
@@ -347,11 +345,11 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-              t_16
-              t_17)
+              t_14
+              t_15)
             prf
             (Fiat (= t_6 t_6)))
-          (substitution (x3 t_3) t_12 (x2 (f (Var "a2"))) t_13 t_14)))
+          (substitution (x3 t_3) t_11 (x2 (f (Var "a2"))) t_12 t_13)))
       (Rule
         (= t_3 (f (Var "a3")))
         (name
@@ -360,8 +358,8 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-        t_16
-        t_17)
+        t_14
+        t_15)
       0))
   (Rule
     (= t_1 (f (Var "b3")))
@@ -371,16 +369,14 @@ expression: proof_snapshot
        (= f2 (f x2)))
       ((union (intersect f1 f2) (f x3)))
          )")
-    t_9
-    t_11)
+    t_8
+    t_10)
   0)
 )
 (
 (let t (intersect (f (Var "a1")) (f (Var "a2"))))
-(let t_1 (intersect (Var "a1") (Var "a2")))
-(let t_2 (f1 (f (Var "a1"))))
-(let t_3 (intersect (f (Var "a1")) (f (Var "b2"))))
-(let t_4 (intersect (Var "b1") (Var "b2")))
+(let t_1 (f1 (f (Var "a1"))))
+(let t_2 (intersect (f (Var "a1")) (f (Var "b2"))))
 (Rule
   (= (@ExistsConstructor_1) (@ExistsConstructor_1))
   (name "@prove_exists_rule_1")
@@ -396,19 +392,19 @@ expression: proof_snapshot
       ((union (intersect f1 f2) (f x3)))
          )")
         (premises
-          (Sym (= (Var "a3") t_1) (Fiat (= t_1 (Var "a3"))))
+          (Fiat (= (Var "a3") (intersect (Var "a1") (Var "a2"))))
           (Fiat (= (f (Var "a1")) (f (Var "a1"))))
           (Fiat (= (f (Var "a2")) (f (Var "a2")))))
         (substitution
           (x3 (Var "a3"))
           (x1 (Var "a1"))
           (x2 (Var "a2"))
-          t_2
+          t_1
           (f2 (f (Var "a2"))))))
     (Sym
-      (= (f (Var "b3")) t_3)
+      (= (f (Var "b3")) t_2)
       (Rule
-        (= t_3 (f (Var "b3")))
+        (= t_2 (f (Var "b3")))
         (name
           "(rule ((= x3 (intersect x1 x2))
        (= f1 (f x1))
@@ -416,15 +412,17 @@ expression: proof_snapshot
       ((union (intersect f1 f2) (f x3)))
          )")
         (premises
-          (Sym (= (Var "b3") t_4) (Fiat (= t_4 (Var "b3"))))
-          (Fiat (= (f (Var "a1")) (f (Var "b1"))))
+          (Fiat (= (Var "b3") (intersect (Var "b1") (Var "b2"))))
+          (Sym
+            (= (f (Var "a1")) (f (Var "b1")))
+            (Fiat (= (f (Var "b1")) (f (Var "a1")))))
           (Fiat (= (f (Var "b2")) (f (Var "b2")))))
         (substitution
           (x3 (Var "b3"))
           (x1 (Var "b1"))
           (x2 (Var "b2"))
-          t_2
+          t_1
           (f2 (f (Var "b2"))))))
     (Fiat (= () ())))
-  (substitution (@v t) (@v_1 t_3)))
+  (substitution (@v t) (@v_1 t_2)))
 )

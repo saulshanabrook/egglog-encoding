@@ -1,20 +1,15 @@
-//! Flatten proof-normalized queries and lift their premises back to that form.
-//!
-//! This pass does not implement proof normal form: that user-facing restriction
-//! is applied first and remains the program against which certificates check.
-//! Flattening only introduces local query bindings. Its lifter uses the retained
-//! tree edges, independently of congruence maintenance and proof recording.
+#![doc = include_str!("flatten.md")]
 
 use crate::ResolvedCall;
 use crate::ast::{
     ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule, ResolvedVar,
 };
-use crate::flatten::flatten_pattern;
+use crate::flatten::{PatternAtom, flatten_pattern};
 use crate::util::{FreshGen, HashSet, SymbolGen};
 
 use super::congruence_lifting::ProofBuilder;
 use super::proof_format::ProofId;
-use super::proof_head::{ProofAlgebra, congr, sym};
+use super::proof_head::{congr, sym};
 
 #[derive(Clone, Default)]
 struct Premise {
@@ -125,9 +120,7 @@ impl FlatQuery {
         );
         fn emit<'a>(
             query: &mut FlatQuery,
-            atoms: &mut impl Iterator<
-                Item = crate::flatten::PatternAtom<'a, ResolvedExpr, Option<ResolvedVar>>,
-            >,
+            atoms: &mut impl Iterator<Item = PatternAtom<'a, ResolvedExpr, Option<ResolvedVar>>>,
         ) -> (ResolvedExpr, Vec<(usize, usize)>, Option<usize>) {
             let atom = atoms.next().expect("one atom per source application");
             let mut right = Vec::with_capacity(atom.children.len());
@@ -158,8 +151,8 @@ impl FlatQuery {
         (flat, children)
     }
 
-    /// Compose flat premise proofs into proofs of the original query. A repeated
-    /// dependency uses the same proof ID; no source term is assumed to exist.
+    /// Lift one proof per flat fact to proofs of the original premises, in order.
+    /// Panics if the number of proofs differs from the number of flat facts.
     pub(super) fn lift(&self, store: &mut ProofBuilder<'_>, flat: &[ProofId]) -> Vec<ProofId> {
         assert_eq!(flat.len(), self.facts.len());
         let mut lifted = Vec::with_capacity(flat.len());
@@ -188,6 +181,7 @@ impl FlatQuery {
     }
 }
 
+/// Flatten queries in a resolved program already in proof normal form.
 pub(crate) fn flatten_program(program: Vec<ResolvedNCommand>) -> Vec<ResolvedNCommand> {
     program
         .into_iter()
@@ -209,11 +203,12 @@ pub(crate) fn flatten_program(program: Vec<ResolvedNCommand>) -> Vec<ResolvedNCo
 #[cfg(test)]
 mod tests {
     use super::super::congruence_lifting::Synthesis;
+    use super::super::proof_checker::ProofCheckError;
     use super::super::proof_format::{Justification, Proof, ProofStore, Proposition};
     use super::*;
     use crate::{EGraph, TermDag};
 
-    fn check_lift(reverse_child: bool) -> Result<(), super::super::proof_checker::ProofCheckError> {
+    fn check_lift(reverse_child: bool) -> Result<(), ProofCheckError> {
         let mut graph = EGraph::new_with_proofs();
         graph
             .parse_and_run_program(
