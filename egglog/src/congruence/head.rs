@@ -62,12 +62,12 @@ pub(crate) fn visit_normalized_action(
 ) {
     match action {
         ResolvedAction::Union(span, lhs, rhs) => {
-            // Global reads are already available before either operand is built.
-            // Bind them first so construct-into sees the same target before and
-            // after globals have been lowered to tables.
+            // A function's value is available before either operand is built.
+            // Bind it first, so construct-into sees a variable target whether
+            // the operand was written as a variable or as a read.
             let mut operands = [lhs.clone(), rhs.clone()];
             for (index, operand) in operands.iter_mut().enumerate() {
-                if matches!(operand, ResolvedExpr::Call(_, ResolvedCall::Func(function), _) if function.role.is_global())
+                if matches!(operand, ResolvedExpr::Call(_, ResolvedCall::Func(function), _) if function.subtype == FunctionSubtype::Custom)
                 {
                     let var = ResolvedVar {
                         name: fresh(),

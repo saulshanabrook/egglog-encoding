@@ -39,10 +39,12 @@ representatives used during execution. Multiple conclusions of the same firing
 share this replay. Primitive validators recover source values, including
 container term forms whose element order differs from their runtime layout.
 
-Global table reads connect a binding's representative to the term originally
-assigned to it. The source checker still sees the original binding. Source
-positions survive through lifting so extensions such as the slotted encoding
-can translate the resulting proof again.
+A lowered rule reads each global it mentions with one query fact. That row
+proves the global's class equals the term the global was defined as. The
+lifter states the rule's facts and head over the definition, and uses the row
+to connect it to the class the firing matched. The source checker still sees
+the original binding. Source positions survive through lifting so extensions
+such as the slotted encoding can translate the resulting proof again.
 
 The result is a proof about the flattened program: each rule step has one
 premise for each flat fact. [`flatten::lift`](super::flatten::lift) then

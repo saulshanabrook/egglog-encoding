@@ -426,10 +426,8 @@ fn bind_vars(expr: &ResolvedExpr, bound: &mut HashSet<String>) {
 /// give. Answered per fact, in body order, since a fact is only recomputable
 /// once one of its sides reads nothing but variables the body has already bound.
 ///
-/// Source-premise reconstruction and lifting must describe globals consistently. `remove_globals`
-/// rewrites a global reference into a lookup call, which is not a base value, so
-/// lifting — which sees the rule from before that pass — reports a global's
-/// variable through `is_global` to reach the same answer.
+/// `is_global` says which variables name globals. A fact that reads one is
+/// not recomputable: its premise comes from the global's row.
 pub(crate) fn recomputable_premises(
     body: &[ResolvedFact],
     is_global: &dyn Fn(&str) -> bool,
@@ -1201,40 +1199,4 @@ impl crate::constraint::TypeConstraint for DropReflexiveStepTypeConstraint {
         }
         constraints
     }
-}
-
-/// Every expression node of a rule body, in a canonical pre-order: the facts in
-/// written order, each `Eq` fact's two sides left to right, and each call's
-/// arguments after the call itself.
-///
-/// Raw primitive projections identify their source call by this index.
-pub(crate) fn body_exprs(body: &[ResolvedFact]) -> Vec<&ResolvedExpr> {
-    fn walk<'a>(expr: &'a ResolvedExpr, out: &mut Vec<&'a ResolvedExpr>) {
-        out.push(expr);
-        if let ResolvedExpr::Call(_, head, args) = expr
-            && !matches!(head, ResolvedCall::Func(func) if func.role.is_global())
-        {
-            for arg in args {
-                walk(arg, out);
-            }
-        }
-    }
-    let mut out = vec![];
-    for fact in body {
-        match fact {
-            ResolvedFact::Fact(expr) => walk(expr, &mut out),
-            ResolvedFact::Eq(_, lhs, rhs) => {
-                walk(lhs, &mut out);
-                walk(rhs, &mut out);
-            }
-        }
-    }
-    out
-}
-
-/// The index `expr` has in [`body_exprs`], by node identity.
-pub(crate) fn body_expr_index(body: &[ResolvedFact], expr: &ResolvedExpr) -> Option<usize> {
-    body_exprs(body)
-        .into_iter()
-        .position(|candidate| std::ptr::eq(candidate, expr))
 }

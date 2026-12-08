@@ -1491,7 +1491,7 @@ pub(crate) type ResolvedFunctionDecl = GenericFunctionDecl<ResolvedCall, Resolve
 pub enum FunctionRole {
     #[default]
     Ordinary,
-    /// A global lowered to a zero-argument function.
+    /// A table of the global bindings of one sort, keyed by name.
     Global,
     /// An encoded constructor or relation.
     ConstructorView,

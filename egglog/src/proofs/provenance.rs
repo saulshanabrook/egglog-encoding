@@ -828,9 +828,6 @@ impl Instrument<'_> {
                     .outputs
                     .extend([self.state.sort.clone(), "i64".to_owned()]);
                 *identity_vals = Some(noutputs);
-                if role.is_global() {
-                    *role = FunctionRole::GlobalView;
-                }
                 if let Some(merge) = merge {
                     self.merge(name, noutputs, merge, index);
                 }

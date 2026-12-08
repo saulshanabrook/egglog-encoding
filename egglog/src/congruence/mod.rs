@@ -411,9 +411,7 @@ impl<'a> Pass<'a> {
     ) -> Vec<LoweredCommand> {
         let merge = match &source {
             ResolvedNCommand::Sort { .. } => Some(Origin::ParentCollision),
-            ResolvedNCommand::Function(decl)
-                if decl.subtype == FunctionSubtype::Constructor || decl.role.is_global() =>
-            {
+            ResolvedNCommand::Function(decl) if decl.subtype == FunctionSubtype::Constructor => {
                 Some(Origin::ViewCollision)
             }
             ResolvedNCommand::Function(decl) => Some(Origin::Merge(decl.name.clone())),
@@ -517,9 +515,7 @@ impl<'a> Pass<'a> {
                 let mut actions = Vec::new();
                 let value = match expr {
                     ResolvedExpr::Call(_, ResolvedCall::Func(func), args)
-                        if func.subtype == FunctionSubtype::Custom
-                            && !func.role.is_global()
-                            && args.is_empty() =>
+                        if func.subtype == FunctionSubtype::Custom && args.is_empty() =>
                     {
                         let value = self.fresh();
                         actions.push(format!("(let {value} (view-root-{}))", func.name));

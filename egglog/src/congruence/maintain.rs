@@ -1,5 +1,5 @@
 use super::{LoweredCommand, Origin, Pass, View};
-use crate::ast::{Command, FunctionRole, FunctionSubtype, ResolvedFunctionDecl, ResolvedNCommand};
+use crate::ast::{Command, FunctionRole, FunctionSubtype, ResolvedFunctionDecl};
 use crate::typechecking::FuncType;
 use crate::util::FreshGen;
 
@@ -21,15 +21,7 @@ impl Pass<'_> {
 
     pub(super) fn function(&mut self, decl: &ResolvedFunctionDecl) -> Vec<Command> {
         let output = decl.schema.output();
-        let eclass = decl.subtype == FunctionSubtype::Constructor
-            || (decl.role.is_global() && self.sort(output).is_eq_sort());
-        if decl.role.is_global() && !eclass {
-            return vec![
-                ResolvedNCommand::Function(decl.clone())
-                    .to_command()
-                    .make_unresolved(),
-            ];
-        }
+        let eclass = decl.subtype == FunctionSubtype::Constructor;
         let name = &decl.name;
         let inputs = decl.schema.input.join(" ");
         let columns: Vec<_> = decl

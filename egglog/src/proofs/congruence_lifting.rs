@@ -8,7 +8,7 @@ use super::{
         ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
         is_container_side_condition,
     },
-    proof_encoding_helpers::{body_expr_index, body_exprs, holds_sort, recomputable_premises},
+    proof_encoding_helpers::{holds_sort, recomputable_premises},
     proof_extractor::RootExtractor,
     proof_format::{Justification, Proof, ProofId, Proposition},
     proof_head::{Firing, HeadPlan, HeadWalk},
@@ -22,7 +22,9 @@ use crate::{
         ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
     },
     congruence::Origin,
-    util::{HashMap, IndexMap},
+    core::SpecializedPrimitive,
+    typechecking::FuncType,
+    util::{HEntry, HashMap, IndexMap},
 };
 use std::rc::Rc;
 use std::slice::from_ref;
@@ -288,6 +290,8 @@ impl<'a> Lifter<'a> {
                     .map(|(_, proof)| *proof)
                     .ok_or_else(|| fail("rebuilding has no equality for its column"))?
             };
+            // The proof of a constructor's or a global's row is an equality
+            // from its output; any other row's states the row.
             proof = if column == output && view.decl.role.is_constructor_view() {
                 let back = proofs.sym(step);
                 proofs.trans(back, proof)
@@ -576,22 +580,58 @@ impl<'a> Lifter<'a> {
     }
 
     /// The proof of each fact of `flat`, `rule`'s flat body, that lifting
-    /// does not recompute, from the rows a firing matched. `body` is the
-    /// query congruence lowering received for the rule: `flat` with its
-    /// global references lowered.
+    /// does not recompute, from the rows a firing matched.
+    ///
+    /// `body` is the query congruence lowering received for the rule: a read
+    /// of each global the rule mentions, then `flat` with each global
+    /// replaced by the variable its read binds.
     fn matched(
         &mut self,
         proofs: &mut ProofBuilder<'_>,
-        rule: &'a ResolvedRule,
+        rule: &ResolvedRule,
         flat: &FlatBody,
         body: &[ResolvedFact],
         node: &Derivation,
         list: &ActionList,
     ) -> Result<Vec<ProofId>, Error> {
-        let mut calls = HashMap::default();
-        let mut anchors: HashMap<String, ProofId> = HashMap::default();
+        let reads = body
+            .len()
+            .checked_sub(flat.facts.len())
+            .ok_or_else(|| fail(format!("rule {} lost a fact in lowering", rule.name)))?;
+        let (reads, body) = body.split_at(reads);
+        let mut matching = Matching::default();
         let mut consumed = 0;
-        let mut outputs = HashMap::default();
+        // The proof of the next row the firing matched, which is of `table`.
+        let mut next_row = |lifted: &[ProofId], table: &str| {
+            let row = &list.reads[consumed];
+            assert_eq!(row.table, table);
+            let proof = node.premises[consumed]
+                .map(|premise| lifted[premise.0])
+                .ok_or_else(|| fail("a matched row has no derivation"))?;
+            consumed += 1;
+            Ok::<_, Error>((row, proof))
+        };
+        for read in reads {
+            let ResolvedFact::Eq(
+                _,
+                ResolvedExpr::Call(_, ResolvedCall::Func(table), _),
+                ResolvedExpr::Var(_, var),
+            ) = read
+            else {
+                return Err(fail(format!("rule {} reads a global oddly", rule.name)));
+            };
+            let (row, proof) = next_row(&self.lifted, &table.name)?;
+            let value =
+                self.value_witness(proofs, node, list, row.row.last().unwrap(), table.output());
+            if value.is_none() {
+                matching.globals.insert(var.name.clone(), proof);
+            }
+            // The row proves the global's class equals its definition, the
+            // term the rule's facts mean by it.
+            matching
+                .anchors
+                .insert(var.name.clone(), value.unwrap_or(proof));
+        }
         fn collect<'e>(expr: &'e ResolvedExpr, calls: &mut Vec<&'e ResolvedExpr>) {
             if let ResolvedExpr::Call(_, call, args) = expr {
                 for arg in args {
@@ -611,70 +651,51 @@ impl<'a> Lifter<'a> {
                 }
                 ResolvedFact::Fact(expr) => collect(expr, &mut expressions),
             }
+            let mut output = None;
             for expr in expressions {
                 let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
                     unreachable!()
                 };
-                let read = &list.reads[consumed];
-                assert_eq!(read.table, function.name);
-                let proof = node.premises[consumed]
-                    .map(|premise| self.lifted[premise.0])
-                    .ok_or_else(|| fail("a matched row has no derivation"))?;
-                consumed += 1;
-                calls.insert(expr.to_string(), proof);
-                outputs.insert(expr.to_string(), read.row.last().unwrap());
-                if !function.role.is_global() {
-                    for (index, arg) in args.iter().enumerate() {
-                        let projected = self
-                            .value_witness(
-                                proofs,
-                                node,
-                                list,
-                                &read.row[index],
-                                &function.input[index],
-                            )
-                            .unwrap_or_else(|| proofs.push_projection(proof, index));
-                        anchors.entry(arg.to_string()).or_insert(projected);
-                        if let ResolvedExpr::Var(_, var) = arg {
-                            anchors.entry(var.name.clone()).or_insert(projected);
-                        }
+                let (row, proof) = next_row(&self.lifted, &function.name)?;
+                matching.calls.insert(expr.to_string(), proof);
+                output = row.row.last();
+                for (index, arg) in args.iter().enumerate() {
+                    if let HEntry::Vacant(anchor) = matching.anchors.entry(arg.to_string()) {
+                        let sort = &function.input[index];
+                        anchor.insert(
+                            self.value_witness(proofs, node, list, &row.row[index], sort)
+                                .unwrap_or_else(|| proofs.push_projection(proof, index)),
+                        );
                     }
                 }
             }
-            let (expr, output) = match fact {
+            let (expr, bound) = match fact {
                 ResolvedFact::Eq(
                     _,
                     call @ ResolvedExpr::Call(_, ResolvedCall::Func(_), _),
-                    ResolvedExpr::Var(_, output),
-                ) => (call, output),
+                    ResolvedExpr::Var(_, bound),
+                ) => (call, bound),
                 ResolvedFact::Eq(
                     _,
-                    ResolvedExpr::Var(_, output),
+                    ResolvedExpr::Var(_, bound),
                     call @ ResolvedExpr::Call(_, ResolvedCall::Func(_), _),
-                ) => (call, output),
+                ) => (call, bound),
                 _ => continue,
             };
             let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
                 unreachable!()
             };
-            let proof = calls[&expr.to_string()];
-            let witness = if let Some(base) = self.value_witness(
-                proofs,
-                node,
-                list,
-                outputs[&expr.to_string()],
-                function.output(),
-            ) {
-                base
-            } else if function.subtype == FunctionSubtype::Constructor || function.role.is_global()
-            {
-                reflexive_at_lhs(proofs, proof)
-            } else {
-                proofs.push_projection(proof, args.len())
-            };
-            anchors.entry(output.name.clone()).or_insert(witness);
+            if let HEntry::Vacant(anchor) = matching.anchors.entry(bound.name.clone()) {
+                let proof = matching.calls[&expr.to_string()];
+                let output = output.expect("the fact's call matched a row");
+                anchor.insert(
+                    self.value_witness(proofs, node, list, output, function.output())
+                        .unwrap_or_else(|| matching_output(proofs, function, args.len(), proof)),
+                );
+            }
         }
         debug_assert_eq!(consumed, list.matches);
+        let Matching { calls, anchors, .. } = &mut matching;
         for _ in 0..body.len() {
             for fact in body {
                 if let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
@@ -701,15 +722,7 @@ impl<'a> Lifter<'a> {
                     } else if let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = other
                     {
                         let proof = calls[&other.to_string()];
-                        Some(
-                            if function.subtype == FunctionSubtype::Constructor
-                                || function.role.is_global()
-                            {
-                                reflexive_at_lhs(proofs, proof)
-                            } else {
-                                proofs.push_projection(proof, args.len())
-                            },
-                        )
+                        Some(matching_output(proofs, function, args.len(), proof))
                     } else {
                         None
                     };
@@ -719,16 +732,9 @@ impl<'a> Lifter<'a> {
                 }
             }
         }
-        // `body` ends with reads of the globals the head mentions, which
-        // `flat` predates. Their facts prove nothing the head replay needs.
-        let wanted = flat.recomputable.iter().filter(|skip| !**skip).count();
-        let recomputable = recomputable_premises(body, &|_| false);
-        let mut result = Vec::with_capacity(wanted);
-        for (fact, skip) in body.iter().zip(recomputable) {
-            if result.len() == wanted {
-                break;
-            }
-            if skip {
+        let mut result = Vec::new();
+        for (fact, &recomputable) in body.iter().zip(&flat.recomputable) {
+            if recomputable {
                 continue;
             }
             let binding = match fact {
@@ -739,12 +745,12 @@ impl<'a> Lifter<'a> {
                 _ => None,
             };
             if let Some((expression, variable)) = binding
-                && !anchors.contains_key(&variable.name)
+                && !matching.anchors.contains_key(&variable.name)
                 && !is_container_side_condition(fact)
             {
-                let proof = self.body_expr(proofs, rule, body, expression, &calls, &anchors)?;
+                let proof = body_expr(proofs, rule, body, &matching, expression)?;
                 let witness = reflexive_at_lhs(proofs, proof);
-                anchors.insert(variable.name.clone(), witness);
+                matching.anchors.insert(variable.name.clone(), witness);
             }
             let proof = if is_container_side_condition(fact) {
                 proofs.side_condition()
@@ -752,207 +758,215 @@ impl<'a> Lifter<'a> {
                 match fact {
                     ResolvedFact::Eq(
                         _,
-                        expr @ ResolvedExpr::Call(_, ResolvedCall::Func(function), _),
-                        _,
-                    ) if function.subtype == FunctionSubtype::Custom
-                        && !function.role.is_global() =>
-                    {
-                        self.body_expr(proofs, rule, body, expr, &calls, &anchors)?
+                        expr @ ResolvedExpr::Call(_, ResolvedCall::Func(function), args),
+                        value,
+                    ) if function.subtype == FunctionSubtype::Custom => {
+                        let mut row = body_expr(proofs, rule, body, &matching, expr)?;
+                        if let ResolvedExpr::Var(_, value) = value
+                            && let Some(&global) = matching.globals.get(&value.name)
+                        {
+                            row = proofs.congr(row, args.len(), global);
+                        }
+                        row
                     }
                     ResolvedFact::Eq(_, lhs, rhs) => {
-                        let lhs = self.body_expr(proofs, rule, body, lhs, &calls, &anchors)?;
-                        let rhs = self.body_expr(proofs, rule, body, rhs, &calls, &anchors)?;
+                        let lhs = body_expr(proofs, rule, body, &matching, lhs)?;
+                        let rhs = body_expr(proofs, rule, body, &matching, rhs)?;
                         let back = proofs.sym(lhs);
                         proofs.trans(back, rhs)
                     }
-                    ResolvedFact::Fact(expr) => {
-                        self.body_expr(proofs, rule, body, expr, &calls, &anchors)?
-                    }
+                    ResolvedFact::Fact(expr) => body_expr(proofs, rule, body, &matching, expr)?,
                 }
             };
             result.push(proof);
         }
         Ok(result)
     }
+}
 
-    /// A proof ending at the term `expr` matched. `calls` holds the row each
-    /// call of `body` matched, and `anchors` a proof ending at the term of
-    /// each variable and argument.
-    fn body_expr(
-        &mut self,
-        proofs: &mut ProofBuilder<'_>,
-        rule: &'a ResolvedRule,
-        body: &[ResolvedFact],
-        expr: &ResolvedExpr,
-        calls: &HashMap<String, ProofId>,
-        anchors: &HashMap<String, ProofId>,
-    ) -> Result<ProofId, Error> {
-        if matches!(expr, ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _))
-            && let Some(&anchor) = anchors.get(&expr.to_string())
+/// What the rows a firing matched prove about its rule's lowered query.
+#[derive(Default)]
+struct Matching {
+    /// The row each call matched, by the call's text.
+    calls: HashMap<String, ProofId>,
+    /// A proof ending at the term of each variable and argument, by its text.
+    anchors: HashMap<String, ProofId>,
+    /// The row a variable was read from, for each variable bound to a global
+    /// whose value is not a plain base value. It proves the global's class
+    /// equals its definition.
+    globals: HashMap<String, ProofId>,
+}
+
+/// A proof ending at the output of the row `proof` proves `function` has,
+/// whose output follows `inputs` arguments.
+fn matching_output(
+    proofs: &mut ProofBuilder<'_>,
+    function: &FuncType,
+    inputs: usize,
+    proof: ProofId,
+) -> ProofId {
+    if function.subtype == FunctionSubtype::Constructor {
+        reflexive_at_lhs(proofs, proof)
+    } else {
+        proofs.push_projection(proof, inputs)
+    }
+}
+
+/// A proof ending at the term `expr`, an expression of `rule`'s lowered query
+/// `body`, matched.
+fn body_expr(
+    proofs: &mut ProofBuilder<'_>,
+    rule: &ResolvedRule,
+    body: &[ResolvedFact],
+    matching: &Matching,
+    expr: &ResolvedExpr,
+) -> Result<ProofId, Error> {
+    if matches!(expr, ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _))
+        && let Some(&anchor) = matching.anchors.get(&expr.to_string())
+    {
+        return Ok(anchor);
+    }
+    Ok(match expr {
+        ResolvedExpr::Lit(_, value) => {
+            let term = proofs.store.term_dag.lit(value.clone());
+            proofs.fiat(term, term)
+        }
+        ResolvedExpr::Var(_, var) => *matching
+            .anchors
+            .get(&var.name)
+            .ok_or_else(|| fail(format!("no premise binds {}", var.name)))?,
+        ResolvedExpr::Call(_, ResolvedCall::Func(_), args) => {
+            let mut proof = matching.calls[&expr.to_string()];
+            // The row holds a global's class; the fact means its definition.
+            for (index, arg) in args.iter().enumerate() {
+                if let ResolvedExpr::Var(_, var) = arg
+                    && let Some(&global) = matching.globals.get(&var.name)
+                {
+                    proof = proofs.congr(proof, index, global);
+                }
+            }
+            proof
+        }
+        ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
+            if primitive.output().name() == "Unit" =>
         {
-            return Ok(anchor);
+            let term = proofs.store.term_dag.lit(Literal::Unit);
+            proofs.fiat(term, term)
         }
-        Ok(match expr {
-            ResolvedExpr::Lit(_, value) => {
-                let term = proofs.store.term_dag.lit(value.clone());
-                proofs.fiat(term, term)
-            }
-            ResolvedExpr::Var(_, var) => *anchors
-                .get(&var.name)
-                .ok_or_else(|| fail(format!("no premise binds {}", var.name)))?,
-            ResolvedExpr::Call(_, ResolvedCall::Func(function), args) => {
-                let mut proof = calls[&expr.to_string()];
-                if !function.role.is_global() {
-                    for (index, arg) in args.iter().enumerate() {
-                        if matches!(arg, ResolvedExpr::Call(_, ResolvedCall::Func(_), _)) {
-                            let child = self.body_expr(proofs, rule, body, arg, calls, anchors)?;
-                            proof = proofs.congr(proof, index, child);
-                        }
-                    }
-                }
-                proof
-            }
-            ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
-                if primitive.output().name() == "Unit" =>
-            {
-                let term = proofs.store.term_dag.lit(Literal::Unit);
-                proofs.fiat(term, term)
-            }
-            ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
-                if !primitive.output().is_eq_sort()
-                    && !primitive.output().is_eq_container_sort() =>
-            {
-                let index = body_expr_index(body, expr).unwrap();
-                let term = self.body_value(proofs, rule, index, anchors)?;
-                proofs.fiat(term, term)
-            }
-            ResolvedExpr::Call(_, ResolvedCall::Primitive(_), args) => {
-                let arguments = args
-                    .iter()
-                    .map(|arg| self.body_expr(proofs, rule, body, arg, calls, anchors))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let index = body_expr_index(body, expr).unwrap();
-                self.element_read(proofs, rule, index, &arguments)
-            }
-            ResolvedExpr::Call(_, ResolvedCall::Values(_), _) => {
-                return Err(fail("tuple source premise"));
-            }
-        })
-    }
+        ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
+            if !primitive.output().is_eq_sort() && !primitive.output().is_eq_container_sort() =>
+        {
+            let term = body_value(proofs, rule, body, matching, expr)?;
+            proofs.fiat(term, term)
+        }
+        ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), args) => {
+            let arguments = args
+                .iter()
+                .map(|arg| body_expr(proofs, rule, body, matching, arg))
+                .collect::<Result<Vec<_>, _>>()?;
+            element_read(proofs, rule, primitive, &arguments)
+        }
+        ResolvedExpr::Call(_, ResolvedCall::Values(_), _) => {
+            return Err(fail("tuple source premise"));
+        }
+    })
+}
 
-    /// The base value the expression at `index` of `rule`'s flat body
-    /// computes, from the terms `anchors` end at.
-    fn body_value(
-        &mut self,
-        proofs: &mut ProofBuilder<'_>,
-        rule: &'a ResolvedRule,
-        index: usize,
-        anchors: &HashMap<String, ProofId>,
-    ) -> Result<TermId, Error> {
-        let mut bindings = self.globals.clone();
-        for (name, &proof) in anchors {
-            bindings.insert(name.clone(), proofs.store.get(proof).rhs());
-        }
-        let flat = self.flat_body(rule);
-        for fact in &flat.facts {
-            let binding = match fact {
-                ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
-                | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
-                    Some((expression, variable))
-                }
-                _ => None,
-            };
-            if let Some((expression, variable)) = binding
-                && !bindings.contains_key(&variable.name)
-                && let Ok(term) = eval_expr(
-                    &rule.name,
-                    expression,
-                    &mut proofs.store.term_dag,
-                    &bindings,
-                )
-            {
-                bindings.insert(variable.name.clone(), term);
+/// The base value `expr`, a primitive computation in `rule`'s lowered query
+/// `body`, has in a firing.
+fn body_value(
+    proofs: &mut ProofBuilder<'_>,
+    rule: &ResolvedRule,
+    body: &[ResolvedFact],
+    matching: &Matching,
+    expr: &ResolvedExpr,
+) -> Result<TermId, Error> {
+    let mut bindings: HashMap<String, TermId> = matching
+        .anchors
+        .iter()
+        .map(|(name, &proof)| (name.clone(), proofs.store.get(proof).rhs()))
+        .collect();
+    // A fact lifting recomputes binds its variable to no row.
+    for fact in body {
+        let binding = match fact {
+            ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
+            | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
+                Some((expression, variable))
             }
-        }
-        let expression = body_exprs(&flat.facts)[index];
-        eval_expr(
-            &rule.name,
-            expression,
-            &mut proofs.store.term_dag,
-            &bindings,
-        )
-        .map_err(|error| {
-            fail(format!(
-                "cannot reconstruct body value {expression} in {}: {error}",
-                rule.name
-            ))
-        })
-    }
-
-    /// A rule body read an element out of a container with the primitive at
-    /// `index` of `rule`'s flat body. Proves the element exists, from the
-    /// proofs ending at the primitive's arguments.
-    ///
-    /// The call is named by where it sits rather than by the primitive's
-    /// name, which would not pin down a validator since primitives are
-    /// overloaded.
-    fn element_read(
-        &mut self,
-        proofs: &mut ProofBuilder<'_>,
-        rule: &'a ResolvedRule,
-        index: usize,
-        arguments: &[ProofId],
-    ) -> ProofId {
-        let terms: Vec<TermId> = arguments
-            .iter()
-            .map(|id| proofs.store.get(*id).rhs())
-            .collect();
-        let flat = self.flat_body(rule);
-        let name = &rule.name;
-        let ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), _) =
-            body_exprs(&flat.facts)[index]
-        else {
-            panic!("body node {index} of rule {name} is not a primitive call");
+            _ => None,
         };
-        let validator = prim.validator().unwrap_or_else(|| {
-            panic!(
-                "primitive {} has no validator; proof support gates this",
-                prim.name()
+        if let Some((expression, variable)) = binding
+            && !bindings.contains_key(&variable.name)
+            && let Ok(term) = eval_expr(
+                &rule.name,
+                expression,
+                &mut proofs.store.term_dag,
+                &bindings,
             )
-        });
-        let element = validator(&mut proofs.store.term_dag, &terms).unwrap_or_else(|| {
-            panic!(
-                "validator for {} rejected the argument terms of body node {index} in rule {name}",
-                prim.name()
-            )
-        });
-        if !prim.output().is_eq_sort() {
-            return proofs.fiat(element, element);
+        {
+            bindings.insert(variable.name.clone(), term);
         }
-        // The resolved signature identifies the one argument whose sort can
-        // hold the result. An unrelated argument term may contain the same
-        // child, so term occurrence alone is not provenance.
-        let container = prim
-            .input()
-            .iter()
-            .position(|sort| holds_sort(sort, prim.output().name()))
-            .expect("proof support should have found one container for a primitive projection");
-        let path = proofs
-            .store
-            .projection_path_to_descendant(terms[container], element)
-            .unwrap_or_else(|| {
-                panic!(
-                    "primitive projection: body node {index} of rule {name} read {} out of no \
-                     descendant of container argument {container}",
-                    proofs.store.term_dag.to_string(element)
-                )
-            });
-        let mut projected = arguments[container];
-        for child in path {
-            projected = proofs.push_projection(projected, child);
-        }
-        projected
     }
+    eval_expr(&rule.name, expr, &mut proofs.store.term_dag, &bindings).map_err(|error| {
+        fail(format!(
+            "cannot reconstruct body value {expr} in {}: {error}",
+            rule.name
+        ))
+    })
+}
+
+/// `rule`'s body read an element out of a container with `primitive`. Proves
+/// the element exists, from the proofs ending at the primitive's arguments.
+fn element_read(
+    proofs: &mut ProofBuilder<'_>,
+    rule: &ResolvedRule,
+    primitive: &SpecializedPrimitive,
+    arguments: &[ProofId],
+) -> ProofId {
+    let terms: Vec<TermId> = arguments
+        .iter()
+        .map(|id| proofs.store.get(*id).rhs())
+        .collect();
+    let name = &rule.name;
+    let validator = primitive.validator().unwrap_or_else(|| {
+        panic!(
+            "primitive {} has no validator; proof support gates this",
+            primitive.name()
+        )
+    });
+    let element = validator(&mut proofs.store.term_dag, &terms).unwrap_or_else(|| {
+        panic!(
+            "validator for {} rejected its argument terms in rule {name}",
+            primitive.name()
+        )
+    });
+    if !primitive.output().is_eq_sort() {
+        return proofs.fiat(element, element);
+    }
+    // The resolved signature identifies the one argument whose sort can
+    // hold the result. An unrelated argument term may contain the same
+    // child, so term occurrence alone is not provenance.
+    let container = primitive
+        .input()
+        .iter()
+        .position(|sort| holds_sort(sort, primitive.output().name()))
+        .expect("proof support should have found one container for a primitive projection");
+    let path = proofs
+        .store
+        .projection_path_to_descendant(terms[container], element)
+        .unwrap_or_else(|| {
+            panic!(
+                "primitive projection: {} in rule {name} read {} out of no descendant of \
+                 container argument {container}",
+                primitive.name(),
+                proofs.store.term_dag.to_string(element)
+            )
+        });
+    let mut projected = arguments[container];
+    for child in path {
+        projected = proofs.push_projection(projected, child);
+    }
+    projected
 }
 
 /// The column of `plan`'s head holding the proof of the row `node` derives.

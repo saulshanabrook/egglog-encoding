@@ -23,6 +23,9 @@ one for a missing key. A collision relates the two outputs through the parent
 table. When a constructor is unioned with an available value, constructing its
 row directly into that value can avoid allocating an intermediate value.
 
+A table of global bindings is lowered as the custom function it is declared
+as, keyed by the binding's name.
+
 Rebuilding replaces affected arguments and outputs by representatives and
 updates the corresponding rows. Indexes find occurrences of changed equality
 values. Container columns use a native traversal to rebuild their elements;

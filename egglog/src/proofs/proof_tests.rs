@@ -1452,9 +1452,10 @@ mod tests {
             .unwrap();
     }
 
-    /// The encoder records non-recomputable flat facts, plus trailing global
-    /// lookups. Congruence lifting recovers flat premises in order; flattening's
-    /// lifter then reconstructs the written facts for the source checker.
+    /// A lowered body is the reads of the globals its rule mentions, then the
+    /// flat facts in order. Congruence lifting pairs matched rows with the flat
+    /// facts by that position; flattening's lifter then reconstructs the
+    /// written facts for the source checker.
     #[test]
     fn globals_preserve_written_body_fact_order() {
         let source = r#"
@@ -1497,11 +1498,10 @@ mod tests {
             assert!(!facts.is_empty(), "{name} must have a body to reconstruct");
         }
 
-        // The extras being *trailing* is what makes pairing by position correct,
-        // and it rests entirely on `remove_globals` mapping the flat facts in
-        // place and appending the lookups after them. No written body here
-        // mentions a global, so the mapping is the identity and the prefix
-        // compares exactly.
+        // The reads *leading* is what makes pairing by position correct, and it
+        // rests entirely on `remove_globals` putting them first and mapping the
+        // flat facts in place after them. No written body here mentions a
+        // global, so the mapping is the identity and the suffix compares exactly.
         let removed = remove_globals(
             flatten_program(checker.proof_check_program.clone()),
             &mut SymbolGen::new("premise_order".to_string()),
@@ -1518,7 +1518,9 @@ mod tests {
                 "`remove_globals` dropped a body fact of rule '{}'",
                 rule.name
             );
-            for (at, (after, before)) in rule.body.iter().zip(before).enumerate() {
+            let reads = rule.body.len() - before.len();
+            assert_eq!(reads, usize::from(rule.name == "with_global"));
+            for (at, (after, before)) in rule.body[reads..].iter().zip(before).enumerate() {
                 assert_eq!(
                     after, before,
                     "rule '{}' fact {at} is not the written one after `remove_globals`",

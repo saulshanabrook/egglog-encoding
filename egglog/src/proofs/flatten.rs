@@ -15,9 +15,8 @@ use super::proof_format::{Justification, ProofId};
 /// Whether flattening replaces `child`, an argument of `parent`, by a variable.
 fn binds(parent: &ResolvedExpr, child: &ResolvedExpr) -> bool {
     // Primitive expressions are already normalized by proof_normal_form.
-    // Globals are leaves even after remove_globals replaces them by reads.
     matches!(parent, ResolvedExpr::Call(_, ResolvedCall::Func(_), _))
-        && matches!(child, ResolvedExpr::Call(_, ResolvedCall::Func(f), _) if !f.role.is_global())
+        && matches!(child, ResolvedExpr::Call(_, ResolvedCall::Func(_), _))
 }
 
 /// The arguments of `expr` that flattening replaces, with their positions.
