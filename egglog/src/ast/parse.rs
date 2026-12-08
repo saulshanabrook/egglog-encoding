@@ -202,31 +202,24 @@ fn parse_container_rebuild_spec(sexp: &Sexp<'_>) -> Result<ContainerRebuildSpec,
     if head != "container-rebuild-spec" {
         return error!(span, "expected (container-rebuild-spec ...)");
     }
-    let (prim, proof_prim, trace) = match items {
-        [prim] => (prim, None, None),
+    let (prim, trace) = match items {
+        [prim] => (prim, None),
         [prim, flag, trace, sort] if flag.expect_atom("read trace flag")? == ":reads" => (
             prim,
-            None,
             Some((
                 trace.expect_atom("trace primitive")?,
                 sort.expect_atom("trace sort")?,
             )),
         ),
-        [prim, proof_prim] => (
-            prim,
-            Some(proof_prim.expect_atom("container rebuild proof primitive name")?),
-            None,
-        ),
         _ => {
             return error!(
                 span,
-                "container-rebuild-spec needs a primitive name and an optional proof primitive name"
+                "container-rebuild-spec needs a primitive name and an optional read trace"
             );
         }
     };
     Ok(ContainerRebuildSpec {
         internal_rebuild_prim: prim.expect_atom("container rebuild primitive name")?,
-        internal_rebuild_proof_prim: proof_prim,
         internal_read_trace: trace.map(Box::new),
     })
 }
@@ -480,7 +473,6 @@ impl Parser {
                 // Parse sort - the :internal-* annotations and container sorts are mutually exclusive
                 // (sort <name>)
                 // (sort <name> :internal-uf <uf-function>)
-                // (sort <name> :internal-proof-names <congr> <congr-all> <trans> <sym> <normalize> <fiat> <proj> <proj-prim>)
                 // (sort <name> (<container sort> <argument sort>*))
                 match tail {
                     [name] => vec![Command::Sort {
@@ -489,7 +481,6 @@ impl Parser {
                         presort_and_args: None,
                         uf: None,
                         container_rebuild: None,
-                        proof_constructors: None,
                         unionable: true,
                     }],
                     [name, call @ Sexp::List(..), rest @ ..] => {
@@ -519,15 +510,12 @@ impl Parser {
                             )),
                             uf: None,
                             container_rebuild,
-                            proof_constructors: None,
                             unionable: true,
                         }]
                     }
                     [name, rest @ ..] => {
-                        // Parse :internal-uf and the :internal-proof-names global
-                        // proof-constructor record.
+                        // Parse :internal-uf.
                         let mut uf: Option<(String, Option<String>)> = None;
-                        let mut proof_constructors = None;
                         for (key, val) in self.parse_options(rest)? {
                             match (key, val) {
                                 (":internal-uf", [uf_ctor]) => {
@@ -539,37 +527,10 @@ impl Parser {
                                         Some(uf_index.expect_atom("uf index function name")?),
                                     ));
                                 }
-                                (
-                                    ":internal-proof-names",
-                                    [
-                                        congr,
-                                        congr_all,
-                                        trans,
-                                        sym,
-                                        normalize,
-                                        fiat,
-                                        proj,
-                                        proj_prim,
-                                    ],
-                                ) => {
-                                    proof_constructors = Some(ProofConstructorNames {
-                                        congr: congr.expect_atom("congr constructor")?,
-                                        congr_all: congr_all
-                                            .expect_atom("congr-all constructor")?,
-                                        trans: trans.expect_atom("trans constructor")?,
-                                        sym: sym.expect_atom("sym constructor")?,
-                                        normalize: normalize
-                                            .expect_atom("container-normalize constructor")?,
-                                        fiat: fiat.expect_atom("fiat constructor")?,
-                                        proj: proj.expect_atom("proj constructor")?,
-                                        proj_prim: proj_prim
-                                            .expect_atom("proj-prim constructor")?,
-                                    });
-                                }
                                 _ => {
                                     return error!(
                                         span,
-                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-index>])\n(sort <name> :internal-proof-names <congr> <congr-all> <trans> <sym> <normalize> <fiat> <proj> <proj-prim>)\n(sort <name> (<container sort> <argument sort>*))"
+                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-index>])\n(sort <name> (<container sort> <argument sort>*))"
                                     );
                                 }
                             }
@@ -580,7 +541,6 @@ impl Parser {
                             presort_and_args: None,
                             uf,
                             container_rebuild: None,
-                            proof_constructors,
                             unionable: true,
                         }]
                     }
@@ -1111,21 +1071,7 @@ impl Parser {
                     span,
                     name: name.expect_atom("table name")?,
                     file: file.expect_string("file name")?,
-                    proof_base: None,
                 }],
-                // `:internal-proof-base` survives a re-parse of the encoded
-                // program, which is where the loader reads it (see
-                // `EGraph::native_input`).
-                [name, file, base_kw, base]
-                    if base_kw.expect_atom("keyword")? == ":internal-proof-base" =>
-                {
-                    vec![Command::Input {
-                        span,
-                        name: name.expect_atom("table name")?,
-                        file: file.expect_string("file name")?,
-                        proof_base: Some(base.expect_uint("proof base")?),
-                    }]
-                }
                 _ => return error!(span, "usage: (input <table name> \"<file name>\")"),
             },
             "output" => match tail {
@@ -2251,7 +2197,6 @@ mod tests {
                 span: Span::Panic,
                 name: "f".into(),
                 file: file.into(),
-                proof_base: None,
             },
             Command::Output {
                 span: Span::Panic,

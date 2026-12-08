@@ -10,10 +10,7 @@ pub(crate) fn lower_inputs(
 ) -> Result<Vec<ResolvedNCommand>, Error> {
     let mut lowered = Vec::with_capacity(program.len());
     for command in program {
-        if let ResolvedNCommand::Input {
-            span, name, file, ..
-        } = &command
-        {
+        if let ResolvedNCommand::Input { span, name, file } = &command {
             lowered.extend(
                 input_actions(egraph, span, name, file)?
                     .into_iter()

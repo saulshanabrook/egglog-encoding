@@ -502,13 +502,7 @@ fn canonical(egraph: &EGraph, value: Value, sort: &ArcSort) -> Result<Value, Err
     if sort.is_eq_container_sort() {
         egraph
             .read(|mut state| {
-                rebuild_container_value_rec(
-                    &mut state,
-                    sort,
-                    value,
-                    &egraph.proof_state.uf_parent,
-                    true,
-                )
+                rebuild_container_value_rec(&mut state, sort, value, &egraph.proof_state.uf_parent)
             })
             .ok_or_else(|| fail("could not canonicalize container value"))
     } else {

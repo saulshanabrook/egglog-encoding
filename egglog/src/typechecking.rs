@@ -1,7 +1,9 @@
 use std::hash::Hasher;
 
 use crate::Context;
-use crate::proofs::proof_container_rebuild::register_container_rebuild_from_spec;
+use crate::proofs::proof_container_rebuild::{
+    register_container_rebuild_from_spec, register_uf_canon,
+};
 use crate::proofs::proof_fresh::{ExtractFunctionRoot, register_mint, register_view_primitives};
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
@@ -891,7 +893,6 @@ impl EGraph {
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => {
                 // Note this is bad since typechecking should be pure and idempotent
@@ -901,40 +902,16 @@ impl EGraph {
                 if !unionable {
                     self.type_info.non_unionable_sorts.insert(name.clone());
                 }
-                // Record this sort's UF table and the global proof-constructor
-                // names in proof_state (as run_command also does) so the
-                // container rebuild registration below can recover them.
+                // Record this sort's UF table in proof_state (as run_command
+                // also does) so the container rebuild registration below can
+                // recover it.
                 if let Some((uf_ctor, _uf_index)) = uf {
                     self.proof_state
                         .uf_parent
                         .insert(name.clone(), uf_ctor.clone());
                     // The rebuild rules canonicalize a term in their action
-                    // through these, derived from the sort's `@UF_<S>` table.
-                    // Proof mode is on exactly when the encoding's `Proof` sort
-                    // has been declared, which the proof header does before any
-                    // encoded sort.
-                    let proofs = self
-                        .type_info
-                        .sorts
-                        .contains_key(&self.proof_state.proof_names.proof_datatype);
-                    crate::proofs::proof_container_rebuild::register_uf_canon(
-                        self, name, uf_ctor, proofs,
-                    );
-                }
-                // The Proof sort records the global proof constructors; restore
-                // them into proof_state so container rebuild can recover them
-                // (the `Proof` datatype name is this sort's own name).
-                if let Some(pc) = proof_constructors {
-                    let names = &mut self.proof_state.proof_names;
-                    names.proof_datatype = name.clone();
-                    names.congr_constructor = pc.congr.clone();
-                    names.congr_all_constructor = pc.congr_all.clone();
-                    names.eq_trans_constructor = pc.trans.clone();
-                    names.eq_sym_constructor = pc.sym.clone();
-                    names.container_normalize_constructor = pc.normalize.clone();
-                    names.fiat_prefix = pc.fiat.clone();
-                    names.proj_constructor = pc.proj.clone();
-                    names.proj_prim_prefix = pc.proj_prim.clone();
+                    // through this, derived from the sort's `@UF_<S>` table.
+                    register_uf_canon(self, name, uf_ctor);
                 }
                 // A container sort under the term/proof encoding carries a spec
                 // for its rebuild primitives; register them here so they are
@@ -949,7 +926,6 @@ impl EGraph {
                     presort_and_args: presort_and_args.clone(),
                     uf: uf.clone(),
                     container_rebuild: container_rebuild.clone(),
-                    proof_constructors: proof_constructors.clone(),
                     unionable: *unionable,
                 }
             }
@@ -1166,16 +1142,10 @@ impl EGraph {
                     exprs,
                 }
             }
-            NCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => ResolvedNCommand::Input {
+            NCommand::Input { span, name, file } => ResolvedNCommand::Input {
                 span: span.clone(),
                 name: name.clone(),
                 file: file.clone(),
-                proof_base: *proof_base,
             },
             NCommand::UserDefined(span, name, exprs) => {
                 ResolvedNCommand::UserDefined(span.clone(), name.clone(), exprs.clone())

@@ -710,13 +710,6 @@ impl EGraph {
             proofs::proof_encoding_helpers::SelectEqProof,
             Some(select_eq_validator),
         );
-        // `drop-reflexive-step` narrows a view rebuild's packed-row spelling to
-        // the steps that moved; see
-        // [`crate::proofs::proof_encoding_helpers::DropReflexiveStep`].
-        eg.add_pure_primitive(
-            proofs::proof_encoding_helpers::DropReflexiveStep::default(),
-            None,
-        );
 
         eg.rulesets.insert(
             "".into(),
@@ -2464,36 +2457,22 @@ impl EGraph {
     }
 
     /// Load `(input …)` facts natively into the encoding's tables. Each row gets
-    /// a fresh e-class and goes straight into the function's view, with the fiat
-    /// justifying it when the encoding carries proofs. Rows are plain-inserted
-    /// (no get-or-insert): a duplicate view key is left to the view's
-    /// merge/no-merge handling.
+    /// a fresh e-class and goes straight into the function's view. Rows are
+    /// plain-inserted (no get-or-insert): a duplicate view key is left to the
+    /// view's merge/no-merge handling.
     ///
     /// The row shape is read off the view, so this also works when a desugared
-    /// program is replayed in a fresh e-graph. `proof_base` is where
-    /// `lower_inputs` put this input's per-row actions in the program proof
-    /// checking reads: row `i` is justified by naming the action at
-    /// `proof_base + i`.
-    fn native_input(
-        &mut self,
-        span: Span,
-        func_name: &str,
-        file: String,
-        proof_base: Option<usize>,
-    ) -> Result<(), Error> {
+    /// program is replayed in a fresh e-graph.
+    fn native_input(&mut self, span: Span, func_name: &str, file: String) -> Result<(), Error> {
         let view = self
             .functions
             .get(func_name)
             .unwrap_or_else(|| panic!("Unrecognized function name {func_name}"));
         let view_id = view.backend_id;
-        // Proofs are on for this relation iff the view's proof column (its last
-        // output) is not `Unit`; term-encoding-only mode uses `Unit` there.
         let has_payload = view.func_type.outputs.len() > 1;
-        let proofs = has_payload && view.func_type.outputs.last().unwrap().name() != "Unit";
         // A constructor's and a relation's output is the e-class the load mints;
         // a function's is a value the rows carry. That is the split the view
-        // records, and it has to agree with the one `input_actions` made when it
-        // built the per-row actions a fiat now names.
+        // records.
         let output_is_minted = view.rows_are_enodes();
         // The CSV columns: the view's children, plus any output they carry.
         let mut csv_sorts: Vec<ArcSort> = view.func_type.input.clone();
@@ -2522,50 +2501,20 @@ impl EGraph {
             })
             .collect();
 
-        // Each row's existence is justified by the per-row action `lower_inputs`
-        // put in the program proof checking reads, named by position like every
-        // other fiat, so nothing here names the term the row built. The encoder
-        // stamped where those actions start onto the command.
-        let fiat_term = proofs.then(|| {
-            let relation = self.proof_state.proof_names.fiat_term_constructor.clone();
-            let table = self
-                .functions
-                .get(&relation)
-                .unwrap_or_else(|| panic!("no fiat-term relation"))
-                .backend_id;
-            let base = proof_base.expect("an encoded input carries where its rows start");
-            // A constructor row is the whole per-row action; a custom row is the
-            // `set`'s row node, which follows its argument and value nodes — one
-            // literal each, so one per CSV column.
-            let node = if output_is_minted { 0 } else { csv_sorts.len() };
-            (table, base, node)
-        });
-
         let num_facts = value_rows.len();
         let mut batch: Vec<(egglog_bridge::FunctionId, Vec<Value>)> = Vec::new();
-        for (row_index, value_row) in value_rows.into_iter().enumerate() {
+        for value_row in value_rows {
             let fv = self.backend.fresh_id();
 
-            let view_proof = if let Some((fiat_id, base, node)) = fiat_term {
-                // `(FiatTerm <this row's action> <node> pf)`.
-                let pf = self.backend.fresh_id();
-                let at = self.backend.base_values().get((base + row_index) as i64);
-                let node = self.backend.base_values().get(node as i64);
-                batch.push((fiat_id, vec![at, node, pf, unit_val]));
-                pf
-            } else {
-                unit_val
-            };
-
             // View row. A constructor's FD view value-0 is the minted term id; a
-            // custom view stores the base output (already in `value_row`). The
-            // proof column follows (`Unit` when the encoding carries no proofs).
+            // custom view stores the base output (already in `value_row`). A
+            // second output column, when the view declares one, holds `Unit`.
             let mut vrow = value_row;
             if output_is_minted {
                 vrow.push(fv);
             }
             if has_payload {
-                vrow.push(view_proof);
+                vrow.push(unit_val);
             }
             batch.push((view_id, vrow));
         }

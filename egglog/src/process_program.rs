@@ -332,33 +332,12 @@ impl EGraph {
     ) -> Result<Vec<CommandOutput>, Error> {
         match command {
             // Sorts are already declared during typechecking
-            ResolvedNCommand::Sort {
-                name,
-                uf,
-                proof_constructors,
-                ..
-            } => {
+            ResolvedNCommand::Sort { name, uf, .. } => {
                 // Restore the sort's UF metadata into proof_state.
                 if let Some((uf_ctor, _uf_index)) = uf {
                     self.proof_state
                         .uf_parent
                         .insert(name.clone(), uf_ctor.clone());
-                }
-                // The Proof sort's :internal-proof-names records the global proof
-                // constructors; restore them so container rebuild can recover them.
-                if let Some(pc) = proof_constructors {
-                    let names = &mut self.proof_state.proof_names;
-                    names.proof_datatype = name.clone();
-                    names.congr_constructor = pc.congr;
-                    names.congr_all_constructor = pc.congr_all;
-                    names.eq_trans_constructor = pc.trans;
-                    names.eq_sym_constructor = pc.sym;
-                    names.container_normalize_constructor = pc.normalize;
-                    // Recovered so `native_input` can build `(input …)` base-fact
-                    // proofs when replaying an encoded program in a fresh e-graph.
-                    names.fiat_prefix = pc.fiat;
-                    names.proj_constructor = pc.proj;
-                    names.proj_prim_prefix = pc.proj_prim;
                 }
                 log::info!("Declared sort {name}.")
             }
@@ -546,19 +525,14 @@ impl EGraph {
                     None => Err(Error::ExpectFail(span)),
                 };
             }
-            ResolvedNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => {
+            ResolvedNCommand::Input { span, name, file } => {
                 // An encoded program (term/proof mode, or a replayed desugared
                 // program) declares nothing under the function's own name, so the
                 // name resolving to a view is what says the rows go into the
                 // encoded tables; a plain program targets a user
                 // relation/constructor loaded by the relation loader.
                 if self.functions.get(&name).is_some_and(|f| f.is_fd_view()) {
-                    self.native_input(span, &name, file, proof_base)?;
+                    self.native_input(span, &name, file)?;
                 } else {
                     self.input_file(span, &name, file)?;
                 }

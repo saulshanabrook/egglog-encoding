@@ -3156,9 +3156,9 @@ pub(crate) struct InternPlan {
     pub(crate) counter: CounterId,
 }
 
-/// What a view-column read (`view-proof-<View>`, `@UF_<S>_canon`,
-/// `@UF_<S>_canon_proof`) would do, kept so the rule builder can lower a call
-/// site to the existing `LookupWithDefault` instruction.
+/// What a view-column read (`view-proof-<View>`, `@UF_<S>_canon`) would do,
+/// kept so the rule builder can lower a call site to the existing
+/// `LookupWithDefault` instruction.
 #[derive(Clone)]
 struct ViewColSpec {
     view_name: String,

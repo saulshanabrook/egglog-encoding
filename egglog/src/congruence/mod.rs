@@ -463,7 +463,6 @@ impl<'a> Pass<'a> {
                         None,
                         Some(ContainerRebuildSpec {
                             internal_rebuild_prim: primitive,
-                            internal_rebuild_proof_prim: None,
                             internal_read_trace: None,
                         }),
                     )
@@ -477,7 +476,6 @@ impl<'a> Pass<'a> {
                     uf,
                     unionable: *unionable,
                     container_rebuild,
-                    proof_constructors: None,
                 }];
                 if presort_and_args.is_none() {
                     commands.extend(self.declare_parent(name));

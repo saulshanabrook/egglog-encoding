@@ -27,8 +27,6 @@ pub use parse::*;
 pub struct ContainerRebuildSpec {
     /// The value-rebuild primitive.
     pub internal_rebuild_prim: String,
-    /// The proof-producing rebuild primitive; `None` in term-only mode.
-    pub internal_rebuild_proof_prim: Option<String>,
     /// Read trace primitive and its vector-of-evidence output sort.
     pub internal_read_trace: Option<Box<(String, String)>>,
 }
@@ -36,32 +34,11 @@ pub struct ContainerRebuildSpec {
 impl Display for ContainerRebuildSpec {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "(container-rebuild-spec {}", self.internal_rebuild_prim)?;
-        if let Some(proof_prim) = &self.internal_rebuild_proof_prim {
-            write!(f, " {proof_prim}")?;
-        }
         if let Some((primitive, sort)) = self.internal_read_trace.as_deref() {
             write!(f, " :reads {primitive} {sort}")?;
         }
         write!(f, ")")
     }
-}
-
-/// The program-global proof constructor names, recorded on the `Proof` sort as
-/// the `:internal-proof-names` annotation (the `Proof` datatype name is the
-/// sort's own name).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ProofConstructorNames {
-    pub congr: String,
-    pub congr_all: String,
-    pub trans: String,
-    pub sym: String,
-    pub normalize: String,
-    /// Prefix of the per-sort `Fiat` justification constructors.
-    pub fiat: String,
-    /// The `Proj` justification constructor.
-    pub proj: String,
-    /// Prefix of the per-arity primitive-projection `ProjPrim` constructors.
-    pub proj_prim: String,
 }
 
 /// A lowered rule plus the execution options needed to rebuild it for scheduling.
@@ -126,9 +103,6 @@ where
         /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
         /// as the `:internal-container-rebuild` annotation.
         container_rebuild: Option<ContainerRebuildSpec>,
-        /// The global proof constructor names (see [`ProofConstructorNames`]),
-        /// recorded once on the `Proof` sort as `:internal-proof-names`.
-        proof_constructors: Option<ProofConstructorNames>,
         /// Whether values of this sort can be unioned.
         /// Defaults to true for user-defined sorts.
         /// Set to false for relations and term tables that should not allow union.
@@ -185,11 +159,6 @@ where
         span: Span,
         name: String,
         file: String,
-        /// `:internal-proof-base`: where this input's per-row actions start in
-        /// the program proof checking reads. The rows are loaded at run time,
-        /// possibly by an e-graph that did no encoding, so the fiat justifying
-        /// each row gets its position from here rather than from encoder state.
-        proof_base: Option<usize>,
     },
     UserDefined(Span, String, Vec<Expr>),
 }
@@ -207,7 +176,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericCommand::Sort {
                 span: span.clone(),
@@ -215,7 +183,6 @@ where
                 presort_and_args: presort_and_args.clone(),
                 uf: uf.clone(),
                 container_rebuild: container_rebuild.clone(),
-                proof_constructors: proof_constructors.clone(),
                 unionable: *unionable,
             },
             GenericNCommand::Function(f) => match f.subtype {
@@ -296,16 +263,10 @@ where
                 span.clone(),
                 cmds.iter().map(|cmd| cmd.to_command()).collect(),
             ),
-            GenericNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericCommand::Input {
+            GenericNCommand::Input { span, name, file } => GenericCommand::Input {
                 span: span.clone(),
                 name: name.clone(),
                 file: file.clone(),
-                proof_base: *proof_base,
             },
             GenericNCommand::UserDefined(span, name, exprs) => {
                 GenericCommand::UserDefined(span.clone(), name.clone(), exprs.clone())
@@ -367,7 +328,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericNCommand::Sort {
                 span,
@@ -375,7 +335,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             },
             GenericNCommand::Function(func) => GenericNCommand::Function(func.visit_exprs(f)),
@@ -442,17 +401,9 @@ where
                     .map(|cmd| cmd.visit_exprs(&mut *f))
                     .collect(),
             ),
-            GenericNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            },
+            GenericNCommand::Input { span, name, file } => {
+                GenericNCommand::Input { span, name, file }
+            }
             GenericNCommand::UserDefined(span, name, exprs) => {
                 // We can't map `f` over UserDefined because UserDefined always assumes plain `Expr`s
                 GenericNCommand::UserDefined(span, name, exprs)
@@ -717,9 +668,6 @@ where
         /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
         /// as the `:internal-container-rebuild` annotation.
         container_rebuild: Option<ContainerRebuildSpec>,
-        /// The global proof constructor names (see [`ProofConstructorNames`]),
-        /// recorded once on the `Proof` sort as `:internal-proof-names`.
-        proof_constructors: Option<ProofConstructorNames>,
         /// Whether values of this sort can be unioned.
         /// Defaults to true for user-defined sorts.
         /// Set to false for relations and term tables that should not allow union.
@@ -1107,8 +1055,6 @@ where
         span: Span,
         name: String,
         file: String,
-        /// See [`GenericNCommand::Input`].
-        proof_base: Option<usize>,
     },
     /// Extract and output a set of expressions to a file.
     Output {
@@ -1176,7 +1122,6 @@ where
                 name,
                 presort_and_args: None,
                 uf,
-                proof_constructors,
                 ..
             } => {
                 write!(f, "(sort {name}")?;
@@ -1185,20 +1130,6 @@ where
                     if let Some(uf_index) = uf_index {
                         write!(f, " {uf_index}")?;
                     }
-                }
-                if let Some(pc) = proof_constructors {
-                    write!(
-                        f,
-                        " :internal-proof-names {} {} {} {} {} {} {} {}",
-                        pc.congr,
-                        pc.congr_all,
-                        pc.trans,
-                        pc.sym,
-                        pc.normalize,
-                        pc.fiat,
-                        pc.proj,
-                        pc.proj_prim
-                    )?;
                 }
                 write!(f, ")")
             }
@@ -1343,13 +1274,8 @@ where
                 span: _,
                 name,
                 file,
-                proof_base,
             } => {
-                write!(f, "(input {name} {}", Literal::String(file.clone()))?;
-                if let Some(base) = proof_base {
-                    write!(f, " :internal-proof-base {base}")?;
-                }
-                write!(f, ")")
+                write!(f, "(input {name} {})", Literal::String(file.clone()))
             }
             GenericCommand::Output {
                 span: _,
@@ -2047,7 +1973,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericCommand::Sort {
                 span,
@@ -2069,21 +1994,10 @@ where
                 uf: uf.map(|(ctor, index)| (fun(ctor), index.map(&mut *fun))),
                 container_rebuild: container_rebuild.map(|spec| ContainerRebuildSpec {
                     internal_rebuild_prim: fun(spec.internal_rebuild_prim),
-                    internal_rebuild_proof_prim: spec.internal_rebuild_proof_prim.map(&mut *fun),
                     internal_read_trace: spec.internal_read_trace.map(|trace| {
                         let (primitive, sort) = *trace;
                         Box::new((fun(primitive), fun(sort)))
                     }),
-                }),
-                proof_constructors: proof_constructors.map(|names| ProofConstructorNames {
-                    congr: fun(names.congr),
-                    congr_all: fun(names.congr_all),
-                    trans: fun(names.trans),
-                    sym: fun(names.sym),
-                    normalize: fun(names.normalize),
-                    fiat: fun(names.fiat),
-                    proj: fun(names.proj),
-                    proj_prim: fun(names.proj_prim),
                 }),
                 unionable,
             },
@@ -2251,16 +2165,10 @@ where
                 GenericCommand::PrintFunction(span, fun(name), n, file, mode)
             }
             GenericCommand::PrintSize(span, name) => GenericCommand::PrintSize(span, name.map(fun)),
-            GenericCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericCommand::Input {
+            GenericCommand::Input { span, name, file } => GenericCommand::Input {
                 span,
                 name: fun(name),
                 file,
-                proof_base,
             },
             GenericCommand::Output { span, file, exprs } => {
                 GenericCommand::Output { span, file, exprs }
@@ -2394,7 +2302,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericCommand::Sort {
                 span,
@@ -2402,7 +2309,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             },
             GenericCommand::Datatype {
@@ -2528,17 +2434,9 @@ where
                 GenericCommand::PrintFunction(span, name, n, file, mode)
             }
             GenericCommand::PrintSize(span, name) => GenericCommand::PrintSize(span, name),
-            GenericCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            },
+            GenericCommand::Input { span, name, file } => {
+                GenericCommand::Input { span, name, file }
+            }
             GenericCommand::Output { span, file, exprs } => GenericCommand::Output {
                 span,
                 file,
