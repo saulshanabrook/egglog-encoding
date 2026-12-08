@@ -5,7 +5,7 @@ use super::proof_format::HeadConclusion;
 use super::{
     flatten::{flat_body, lift as lift_flattening},
     proof_checker::{
-        ProofCheckError, eval_expr_with_subst, eval_merge_expr, gather_global_actions,
+        ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
         is_container_side_condition,
     },
     proof_encoding_helpers::{body_exprs, holds_sort, recomputable_premises},
@@ -119,7 +119,7 @@ pub(in crate::proofs) fn global_bindings(
     let mut bindings = HashMap::default();
     for command in program {
         if let ResolvedNCommand::CoreAction(GenericAction::Let(_, var, expr)) = command {
-            let (term, _) = eval_expr_with_subst("global_action", expr, dag, &bindings)?;
+            let term = eval_expr("global_action", expr, dag, &bindings)?;
             bindings.insert(var.name.clone(), term);
         }
     }
@@ -280,9 +280,7 @@ impl ProofBuilder<'_> {
             .map(|(var, term)| (var.clone(), *term))
             .collect();
         let eval = |store: &mut Self, expr: &ResolvedExpr| {
-            eval_expr_with_subst(rule_name, expr, &mut store.store.term_dag, &bindings)
-                .ok()
-                .map(|(term, _props)| term)
+            eval_expr(rule_name, expr, &mut store.store.term_dag, &bindings).ok()
         };
         let (lhs, rhs) = match fact {
             ResolvedFact::Fact(expr) => {
@@ -799,18 +797,14 @@ impl<'a> CongruenceLifter<'a> {
                     };
                     if let Some((expression, variable)) = binding
                         && !bindings.contains_key(&variable.name)
-                        && let Ok((term, _)) = eval_expr_with_subst(
-                            rule,
-                            expression,
-                            &mut store.store.term_dag,
-                            &bindings,
-                        )
+                        && let Ok(term) =
+                            eval_expr(rule, expression, &mut store.store.term_dag, &bindings)
                     {
                         bindings.insert(variable.name.clone(), term);
                     }
                 }
                 let expressions = body_exprs(&facts);
-                let (term, _) = eval_expr_with_subst(
+                let term = eval_expr(
                     rule,
                     expressions[*body_index],
                     &mut store.store.term_dag,

@@ -14,7 +14,7 @@ use crate::{
     core::ResolvedCall,
     proofs::{
         congruence_lifting::{ProofBuilder, RuleFiringId, SynthKey},
-        proof_checker::eval_expr_with_subst,
+        proof_checker::eval_expr,
         proof_format::{Justification, Proof, ProofId, Proposition},
     },
     util::{HashMap, HashSet, IndexMap},
@@ -822,14 +822,13 @@ impl<'a> Firing<'a> {
 
     /// The term `expr` evaluates to under the bindings in effect.
     fn eval(&mut self, store: &mut ProofBuilder<'_>, expr: &ResolvedExpr) -> TermId {
-        eval_expr_with_subst(
+        eval_expr(
             self.rule_name,
             expr,
             &mut store.store.term_dag,
             &self.walk.bindings,
         )
         .unwrap_or_else(|err| panic!("rule {}'s head did not replay: {err}", self.rule_name))
-        .0
     }
 
     /// The next bridge off the supply: the view-row proof the head recorded for
