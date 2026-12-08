@@ -20,8 +20,9 @@ runs independently when proofs are disabled.
   positions. Its tree traversal is shared with the slotted encoding.
 - [`crate::congruence`] replaces built-in equality maintenance with explicit
   parent tables, collisions, compression, and rebuilding. It emits no proofs.
-- [`provenance`] instruments the resulting tables and rules. It records which
-  lowered operation derived a row and which rows that operation read.
+- [`provenance`] instruments the resulting tables and rules. It records each
+  firing of a rule, command, or merge with the rows it read, and marks every
+  row with the firing that wrote it.
 - [`congruence_provenance`] interprets those derivations. Compression becomes
   transitivity, collisions become symmetry and transitivity, and rebuilding
   becomes congruence. Source actions and rules provide the remaining axioms.
@@ -36,10 +37,11 @@ fragment and normalizes queries. The checker uses that same normalized source
 program. This step remains necessary: unsupported primitive uses or mismatched
 normalization cannot be repaired by recording more provenance.
 
-The paper's core instrumentation logs query-variable substitutions and searches
-that log during reconstruction. This implementation also retains direct
-references to the derivations of the rows it reads. Those references avoid
-searching for an alternative firing during extraction; they are evidence about
-the lowered program, not encoded symmetry or congruence proofs. Native function
+The paper's core instrumentation logs each firing's query-variable substitution
+and searches that log during reconstruction. This implementation logs one row
+per firing as well, and adds to it the firings that wrote the rows it read.
+Those references avoid searching for an alternative firing during extraction;
+they are evidence about the lowered program, not encoded symmetry or congruence
+proofs. Native function
 merges, global bindings, containers, and command scopes require the additional
 correspondence described in the pass guides.

@@ -11,7 +11,6 @@ mod tests {
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
     use crate::proofs::proof_head::{Firing, HeadPlan};
-    use crate::sort::S;
     use crate::util::{HashMap, HashSet, IndexMap, SymbolGen};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
@@ -1133,24 +1132,30 @@ mod tests {
             "matched_union",
             "chained_union",
         ];
+        // Every row a firing of an expected rule wrote.
         let mut covered = HashSet::default();
         let mut roots = Vec::new();
-        for (name, record) in &registry.records {
-            let table = &graph.functions[name];
-            let id_column = 2
-                + record.columns
-                + record.dependencies
-                + record.traces
-                + usize::from(record.read_chain);
+        for table in graph.functions.values() {
+            let outputs = &table.func_type.outputs;
+            if outputs.len() < 3
+                || outputs[outputs.len() - 2].name() != graph.proof_state.proof_names.proof_datatype
+            {
+                continue;
+            }
+            let evidence = table.func_type.input.len() + outputs.len() - 2;
             graph.backend.for_each(table.backend_id, |row| {
-                let block = graph.backend.base_values().unwrap::<S>(row.vals[0]);
-                let origin = &registry.origins[registry.blocks[block.as_str()].command];
+                let index = graph
+                    .backend
+                    .base_values()
+                    .unwrap::<i64>(row.vals[evidence + 1]);
+                let block = &registry.sites[&(index as usize / 2)].block;
+                let origin = &registry.origins[registry.blocks[block].command];
                 if let Origin::Source(command, _) = origin
                     && let GenericNCommand::NormRule { rule } = command.as_ref()
                     && expected.contains(&rule.name.as_str())
                 {
                     covered.insert(rule.name.clone());
-                    roots.push(row.vals[id_column]);
+                    roots.push((row.vals[evidence], row.vals[evidence + 1]));
                 }
             });
         }

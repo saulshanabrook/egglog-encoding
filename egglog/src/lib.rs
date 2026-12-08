@@ -1036,6 +1036,7 @@ impl EGraph {
                     (&mut self.provenance_state, &mut e.provenance_state)
                 {
                     swap(&mut current.next_block, &mut saved.next_block);
+                    swap(&mut current.next_site, &mut saved.next_site);
                 }
                 *self = *e;
                 Ok(())

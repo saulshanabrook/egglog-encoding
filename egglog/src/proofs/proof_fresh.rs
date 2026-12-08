@@ -53,14 +53,16 @@ pub(crate) fn view_proof_prim_name(view_name: &str) -> String {
     format!("view-proof-{view_name}")
 }
 
+/// Deterministic name of the primitive reading which write of its firing a
+/// view's row is. See [`view_proof_prim_name`].
+pub(crate) fn view_index_prim_name(view_name: &str) -> String {
+    format!("view-index-{view_name}")
+}
+
 /// Deterministic name of a proof-node relation's mint primitive. See
 /// [`view_proof_prim_name`] for why the prefix carries no internal marker.
 pub(crate) fn mint_prim_name(relation: &str) -> String {
     format!("mint-{relation}!")
-}
-
-pub(crate) fn retained_mint_prim_name(relation: &str) -> String {
-    format!("retain-or-mint-{relation}!")
 }
 
 pub(crate) fn selected_row_prim_name(relation: &str) -> String {
@@ -89,25 +91,18 @@ pub(crate) fn register_mint(
         let unit = egraph.base_values().get(());
         egraph.register_mint_row(name.clone(), n_args, vec![unit])
     });
-    let retained = MintRow {
-        name: retained_mint_prim_name(relation),
+    let selected = MintRow {
+        name: selected_row_prim_name(relation),
         arg_sorts: [id_sort.clone(), id_sort.clone()]
             .into_iter()
             .chain(arg_sorts)
             .collect(),
         id_sort,
     };
-    let mut selected = retained.clone();
-    selected.name = selected_row_prim_name(relation);
     let name = relation.to_owned();
     eg.add_internal_primitive(selected, WriteState::valid_contexts(), move |egraph, _| {
         let unit = egraph.base_values().get(());
         egraph.register_selected_row(name.clone(), n_args, vec![unit])
-    });
-    let name = relation.to_owned();
-    eg.add_internal_primitive(retained, WriteState::valid_contexts(), move |egraph, _| {
-        let unit = egraph.base_values().get(());
-        egraph.register_retained_mint_row(name.clone(), n_args, vec![unit])
     });
 }
 
@@ -159,19 +154,23 @@ pub(crate) fn register_view_primitives(
         });
     }
 
-    // The proof column reader is only meaningful in proof mode (2-output view).
-    if out_sorts.len() >= 2 {
+    // Evidence columns follow the source value; the backend reads each as an
+    // ordinary column.
+    let readers = [
+        view_proof_prim_name(view_name),
+        view_index_prim_name(view_name),
+    ];
+    for (column, reader) in (1..out_sorts.len()).zip(readers) {
         let view_proof = ViewProof {
-            name: view_proof_prim_name(view_name),
-            key_sorts,
-            proof_sort: out_sorts[1].clone(),
+            name: reader,
+            key_sorts: key_sorts.clone(),
+            proof_sort: out_sorts[column].clone(),
         };
         let name = view_name.to_string();
         eg.add_internal_primitive(
             view_proof,
             WriteState::valid_contexts(),
-            // Evidence is output column 1; the backend reads an ordinary column.
-            move |egraph, _| egraph.register_view_column_read(name.clone(), n_keys, 1),
+            move |egraph, _| egraph.register_view_column_read(name.clone(), n_keys, column),
         );
     }
 }

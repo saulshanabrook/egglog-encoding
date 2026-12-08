@@ -5,37 +5,64 @@ use crate::ast::{
     RuleEvalMode, Schema,
 };
 use crate::span;
-use crate::util::{FreshGen, HashMap, SymbolGen};
-use std::iter::once;
+use crate::util::{FreshGen, HashMap, HashSet, SymbolGen};
 use std::mem::take;
 
-use super::proof_fresh::{
-    mint_prim_name, retained_mint_prim_name, selected_row_prim_name, view_proof_prim_name,
-};
+use super::proof_fresh::{selected_row_prim_name, view_index_prim_name, view_proof_prim_name};
 
-/// The compiled block whose effects a record names.
+/// One table row an action list depends on, as its lowered code names it.
+#[derive(Clone)]
+pub(crate) struct Read {
+    pub table: String,
+    /// The row's columns for a query match, or its key for a lookup. Each is
+    /// a variable or a literal.
+    pub row: Vec<Expr>,
+}
+
+/// An action list whose firings are recorded: a rule's, a top-level command's,
+/// or a merge function's.
 #[derive(Clone)]
 pub(crate) struct Block {
-    pub query: Vec<Fact>,
-    pub actions: Vec<Action>,
+    /// The lowered command this block belongs to.
     pub command: usize,
+    /// The rows a firing depends on in recorded order: the query's matches,
+    /// then the lookups its actions make.
+    pub reads: Vec<Read>,
+    /// How many of `reads` are query matches.
+    pub premises: usize,
+    /// The query variables whose values a firing records.
+    pub vars: Vec<String>,
+    /// The relation holding the block's firings, if it writes any row.
+    pub relation: Option<String>,
+}
+
+/// One write in the program. Rows name the write that produced them by its
+/// key in [`RecordedProgram::sites`].
+#[derive(Clone)]
+pub(crate) struct Site {
+    pub block: String,
+    /// The write's position among its block's writes.
+    pub site: usize,
+    pub table: String,
+    /// How many lookups the block's actions make before this write.
+    pub reads: usize,
 }
 
 pub(crate) struct RecordedProgram {
     pub commands: Vec<Command>,
     pub blocks: HashMap<String, Block>,
     pub records: HashMap<String, Record>,
-    pub sites: HashMap<(String, usize), String>,
+    pub sites: HashMap<usize, Site>,
 }
 
-/// The row and dependency columns of one record relation.
+/// The columns of one firing relation before the firing's ID: variable
+/// values, then a pair per query match, a pair per lookup, and the traces.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Record {
-    pub columns: usize,
-    pub dependencies: usize,
+    pub vars: usize,
+    pub premises: usize,
+    pub reads: usize,
     pub traces: usize,
-    pub read_chain: bool,
-    pub omits_keys: bool,
 }
 
 #[derive(Clone)]
@@ -48,15 +75,19 @@ struct Table {
 pub(crate) struct State {
     pub sort: String,
     pub missing: String,
-    pub read_dependency: String,
     trace_sort: String,
     trace_readers: HashMap<String, String>,
     tables: HashMap<String, Table>,
     indexes: HashMap<String, String>,
     readers: HashMap<String, String>,
+    /// Lookups that return their argument when the table has no row for it.
+    canonicalizers: HashSet<String>,
+    /// Sorts whose values are, or contain, table-assigned IDs.
+    id_sorts: HashSet<String>,
     schemas: HashMap<(Vec<String>, Record), String>,
     declared: bool,
     pub next_block: usize,
+    pub next_site: usize,
     pub force_naive: bool,
 }
 
@@ -65,24 +96,20 @@ impl State {
         Self {
             sort,
             missing: names.fresh("Missing"),
-            read_dependency: names.fresh("ReadDependency"),
             trace_sort: names.fresh("ReadTrace"),
             trace_readers: HashMap::default(),
             tables: HashMap::default(),
             indexes: HashMap::default(),
             readers: HashMap::default(),
+            canonicalizers: HashSet::default(),
+            id_sorts: HashSet::default(),
             schemas: HashMap::default(),
             declared: false,
             next_block: 0,
+            next_site: 0,
             force_naive: false,
         }
     }
-}
-
-enum RecordId {
-    Fresh,
-    Selected(Expr, Expr),
-    Retained(Expr),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -91,24 +118,36 @@ enum Atom {
     Literal(Literal),
 }
 
+/// A row's evidence: the firing that wrote it and which of its writes.
+type Evidence = (Expr, Expr);
+
 #[derive(Default)]
 struct Context {
     name: String,
-    dependencies: Vec<Expr>,
+    /// The variable holding this firing's ID.
+    firing: String,
+    vars: Vec<(String, String)>,
+    premises: Vec<Evidence>,
+    lookups: Vec<Evidence>,
+    reads: Vec<Read>,
     traces: Vec<Expr>,
-    next_site: i64,
+    next_site: usize,
     needs_read_context: bool,
-    read_chain: Option<Expr>,
     aliases: HashMap<String, Expr>,
-    interns: HashMap<(String, Vec<Atom>), (Expr, Expr)>,
+    interns: HashMap<(String, Vec<Atom>), (Expr, Evidence)>,
+    /// Whether an unconditional write stored this firing's ID.
+    wrote: bool,
+    /// For each conditional write, the firing ID its row ended up with.
+    selected: Vec<Expr>,
 }
 
 struct Instrument<'a> {
     parser: &'a mut Parser,
     state: &'a mut State,
     declarations: Vec<Command>,
+    blocks: HashMap<String, Block>,
     records: HashMap<String, Record>,
-    sites: HashMap<(String, usize), String>,
+    sites: HashMap<usize, Site>,
 }
 
 pub(crate) fn instrument(
@@ -120,39 +159,30 @@ pub(crate) fn instrument(
         parser,
         state,
         declarations: Vec::new(),
+        blocks: HashMap::default(),
         records: HashMap::default(),
         sites: HashMap::default(),
     };
     let mut commands = Vec::new();
-    let mut blocks = HashMap::default();
     if !pass.state.declared {
         let sort = pass.state.sort.clone();
         let missing = pass.state.missing.clone();
         let trace_sort = pass.state.trace_sort.clone();
-        let read_dependency = pass.state.read_dependency.clone();
         commands.extend(pass.parse(&format!(
-            "(sort {sort}) (constructor {missing} () {sort} :internal-hidden) (sort {trace_sort} (Vec {sort})) (function {read_dependency} ({sort} {sort} {sort}) Unit :no-merge :internal-hidden :internal-role term-node)"
+            "(sort {sort}) (constructor {missing} () {sort} :internal-hidden) (sort {trace_sort} (Vec {sort}))"
         )));
+        pass.state.id_sorts.insert(sort);
+        pass.state.id_sorts.insert(trace_sort);
         pass.state.declared = true;
     }
     for (index, source) in program.into_iter().enumerate() {
-        let (command, block) = pass.command(source);
+        let command = pass.command(source, index);
         commands.append(&mut pass.declarations);
         commands.push(command);
-        if let Some((name, query, actions)) = block {
-            blocks.insert(
-                name,
-                Block {
-                    query,
-                    actions,
-                    command: index,
-                },
-            );
-        }
     }
     RecordedProgram {
         commands,
-        blocks,
+        blocks: pass.blocks,
         records: pass.records,
         sites: pass.sites,
     }
@@ -163,6 +193,9 @@ fn variable(name: impl Into<String>) -> Expr {
 }
 fn call(name: impl Into<String>, args: Vec<Expr>) -> Expr {
     Expr::Call(span!(), name.into(), args)
+}
+fn int(value: i64) -> Expr {
+    Expr::Lit(span!(), Literal::Int(value))
 }
 fn tuple(mut fields: Vec<Expr>) -> Expr {
     if fields.len() == 1 {
@@ -176,6 +209,25 @@ fn fields(value: Expr) -> Vec<Expr> {
         Expr::Call(_, name, args) if name == "values" => args,
         other => vec![other],
     }
+}
+/// The two operands when `key` and `value` order the same pair.
+fn ordered_pair<'a>(key: &'a [Expr], value: &Expr) -> Option<(&'a Expr, &'a Expr)> {
+    let [Expr::Call(_, max, operands)] = key else {
+        return None;
+    };
+    let Expr::Call(_, min, others) = value else {
+        return None;
+    };
+    let [first, second] = operands.as_slice() else {
+        return None;
+    };
+    let same = |a: &[Expr], b: &[Expr]| {
+        a.iter()
+            .map(Expr::to_string)
+            .eq(b.iter().map(Expr::to_string))
+    };
+    (max == "ordering-max" && min == "ordering-min" && same(operands, others))
+        .then_some((first, second))
 }
 
 impl Instrument<'_> {
@@ -193,9 +245,17 @@ impl Instrument<'_> {
             .expect("generated provenance program must parse")
     }
 
-    fn query(&mut self, facts: &mut Vec<Fact>) -> (Vec<Expr>, Vec<Expr>) {
-        let mut dependencies = Vec::new();
-        let mut traces = Vec::new();
+    fn context(&mut self, name: String) -> Context {
+        Context {
+            name,
+            firing: self.parser.symbol_gen.fresh("firing"),
+            ..Default::default()
+        }
+    }
+
+    /// Bind the evidence of each row `facts` match, and note the variables
+    /// holding plain data.
+    fn query(&mut self, facts: &mut Vec<Fact>, context: &mut Context) {
         let mut trace_facts = Vec::new();
         for fact in facts.iter_mut() {
             if let Fact::Eq(_, _, Expr::Call(_, name, args)) = &*fact
@@ -203,76 +263,84 @@ impl Instrument<'_> {
             {
                 let trace = variable(self.fresh());
                 trace_facts.push(Fact::Eq(span!(), trace.clone(), call(reader, args.clone())));
-                traces.push(trace);
+                context.traces.push(trace);
             }
+            // Outputs the query did not name are bound here, and not recorded.
+            let mut unnamed = Vec::new();
             if let Fact::Fact(call @ Expr::Call(_, name, _)) = &*fact
                 && let Some(table) = self.state.tables.get(name)
             {
-                let count = table.schema.outputs.len();
-                let mut outputs: Vec<_> = (0..count).map(|_| variable(self.fresh())).collect();
-                let proof = variable(self.fresh());
-                outputs.push(proof.clone());
+                unnamed = (0..table.schema.outputs.len())
+                    .map(|_| self.fresh())
+                    .collect();
+                let outputs = unnamed.iter().cloned().map(variable).collect();
                 *fact = Fact::Eq(span!(), tuple(outputs), call.clone());
-                dependencies.push(proof);
-                continue;
             }
             match fact {
-                Fact::Eq(_, output, Expr::Call(_, name, _))
+                Fact::Eq(_, output, Expr::Call(_, name, args))
                     if self.state.tables.contains_key(name) =>
                 {
-                    let evidence = variable(self.fresh());
+                    let evidence = (variable(self.fresh()), variable(self.fresh()));
                     let mut values = fields(output.clone());
-                    values.push(evidence.clone());
+                    let row: Vec<_> = args.iter().chain(&values).cloned().collect();
+                    values.extend([evidence.0.clone(), evidence.1.clone()]);
                     *output = tuple(values);
-                    dependencies.push(evidence);
+                    self.matched(name.clone(), row, &unnamed, evidence, context);
                 }
                 Fact::Fact(Expr::Call(_, name, args)) if self.state.indexes.contains_key(name) => {
-                    let evidence = variable(self.fresh());
-                    args.push(evidence.clone());
-                    dependencies.push(evidence);
+                    let evidence = (variable(self.fresh()), variable(self.fresh()));
+                    let table = self.state.indexes[name].clone();
+                    let row = args[1..].to_vec();
+                    args.extend([evidence.0.clone(), evidence.1.clone()]);
+                    self.matched(table, row, &unnamed, evidence, context);
                 }
                 _ => {}
             }
         }
         facts.extend(trace_facts);
-        (dependencies, traces)
     }
 
-    fn schema(
+    fn matched(
         &mut self,
-        table: &str,
-        dependencies: usize,
-        traces: usize,
-        omits_keys: bool,
-        read_chain: bool,
-    ) -> String {
-        let table_schema = &self.state.tables[table].schema;
+        table: String,
+        row: Vec<Expr>,
+        unnamed: &[String],
+        evidence: Evidence,
+        context: &mut Context,
+    ) {
+        let schema = &self.state.tables[&table].schema;
+        for (column, sort) in row.iter().zip(schema.input.iter().chain(&schema.outputs)) {
+            if let Expr::Var(_, name) = column
+                && !self.state.id_sorts.contains(sort)
+                && !unnamed.contains(name)
+                && context.vars.iter().all(|(seen, _)| seen != name)
+            {
+                context.vars.push((name.clone(), sort.clone()));
+            }
+        }
+        context.premises.push(evidence);
+        context.reads.push(Read { table, row });
+    }
+
+    fn relation(&mut self, context: &Context) -> String {
         let record = Record {
-            columns: if omits_keys {
-                0
-            } else {
-                table_schema.input.len()
-            } + table_schema.outputs.len(),
-            dependencies,
-            traces,
-            omits_keys,
-            read_chain,
+            vars: context.vars.len(),
+            premises: context.premises.len(),
+            reads: context.lookups.len(),
+            traces: context.traces.len(),
         };
         let sort = self.state.sort.clone();
-        let mut input = vec!["String".to_owned(), "i64".to_owned()];
-        if !omits_keys {
-            input.extend(table_schema.input.iter().cloned());
+        let mut input: Vec<_> = context.vars.iter().map(|(_, sort)| sort.clone()).collect();
+        for _ in 0..record.premises + record.reads {
+            input.extend([sort.clone(), "i64".to_owned()]);
         }
-        input.extend(table_schema.outputs.iter().cloned());
-        input.extend((0..dependencies).map(|_| sort.clone()));
-        input.extend(read_chain.then(|| sort.clone()));
-        input.extend((0..traces).map(|_| self.state.trace_sort.clone()));
+        input.extend((0..record.traces).map(|_| self.state.trace_sort.clone()));
         input.push(sort);
         let key = (input.clone(), record.clone());
         if let Some(name) = self.state.schemas.get(&key) {
             return name.clone();
         }
-        let name = self.parser.symbol_gen.fresh("RecordedRow");
+        let name = self.parser.symbol_gen.fresh("Fired");
         self.declarations.push(Command::Function {
             span: span!(),
             name: name.clone(),
@@ -292,70 +360,47 @@ impl Instrument<'_> {
         name
     }
 
-    fn record(
-        &mut self,
-        context: &Context,
-        table: &str,
-        site: i64,
-        row: Vec<Expr>,
-        id: RecordId,
-        out: &mut Vec<Action>,
-    ) -> Expr {
-        self.sites
-            .insert((context.name.clone(), site as usize), table.to_owned());
-        let schema = &self.state.tables[table].schema;
-        let omits_keys = !schema.input.is_empty() && row.len() == schema.outputs.len();
-        let relation = self.schema(
-            table,
-            context.dependencies.len(),
-            context.traces.len(),
-            omits_keys,
-            context.read_chain.is_some(),
+    /// Number the next write of `table` and return the index its rows carry.
+    fn site(&mut self, table: &str, context: &mut Context) -> i64 {
+        let site = self.state.next_site;
+        self.state.next_site += 1;
+        self.sites.insert(
+            site,
+            Site {
+                block: context.name.clone(),
+                site: context.next_site,
+                table: table.to_owned(),
+                reads: context.lookups.len(),
+            },
         );
-        let mut fields = vec![
-            Expr::Lit(span!(), Literal::String(context.name.clone())),
-            Expr::Lit(span!(), Literal::Int(site)),
-        ];
-        fields.extend(row);
-        fields.extend(context.dependencies.iter().cloned());
-        fields.extend(context.read_chain.iter().cloned());
-        fields.extend(context.traces.iter().cloned());
-        if let RecordId::Selected(candidate, selected) = id {
-            fields.splice(0..0, [candidate, selected.clone()]);
-            out.push(Action::Let(
-                span!(),
-                self.fresh(),
-                call(selected_row_prim_name(&relation), fields),
-            ));
-            selected
-        } else {
-            let primitive = if let RecordId::Retained(retained) = id {
-                fields.splice(0..0, [retained, self.absent()]);
-                retained_mint_prim_name(&relation)
-            } else {
-                mint_prim_name(&relation)
-            };
-            let id = self.fresh();
-            out.push(Action::Let(span!(), id.clone(), call(primitive, fields)));
-            variable(id)
-        }
+        context.next_site += 1;
+        2 * site as i64
     }
 
-    fn read(&mut self, evidence: Expr, context: &mut Context, out: &mut Vec<Action>) {
-        if let Some(previous) = &context.read_chain {
-            let next = self.fresh();
-            out.push(Action::Let(
-                span!(),
-                next.clone(),
-                call(
-                    mint_prim_name(&self.state.read_dependency),
-                    vec![previous.clone(), evidence],
-                ),
-            ));
-            context.read_chain = Some(variable(next));
-        } else {
-            context.dependencies.push(evidence);
-        }
+    fn lookup(&mut self, table: String, key: Vec<Expr>, evidence: Evidence, context: &mut Context) {
+        context.lookups.push(evidence);
+        context.reads.push(Read { table, row: key });
+    }
+
+    /// The evidence of the row `table` holds for `key`, or `fallback`.
+    fn evidence_of(
+        &mut self,
+        table: &str,
+        key: &[Expr],
+        fallback: Evidence,
+        out: &mut Vec<Action>,
+    ) -> Evidence {
+        let mut read = |primitive: String, fallback: Expr, pass: &mut Self| {
+            let name = pass.fresh();
+            let mut args = key.to_vec();
+            args.push(fallback);
+            out.push(Action::Let(span!(), name.clone(), call(primitive, args)));
+            variable(name)
+        };
+        (
+            read(view_proof_prim_name(table), fallback.0, self),
+            read(view_index_prim_name(table), fallback.1, self),
+        )
     }
 
     fn expression(&mut self, expr: Expr, context: &mut Context, out: &mut Vec<Action>) -> Expr {
@@ -379,8 +424,7 @@ impl Instrument<'_> {
                 .is_some_and(|table| table.interner)
         {
             let table = table.to_owned();
-            let site = context.next_site;
-            context.next_site += 1;
+            let index = int(self.site(&table, context));
             let key = args
                 .iter()
                 .map(|arg| match arg {
@@ -393,52 +437,25 @@ impl Instrument<'_> {
             if let Some(key) = &key
                 && let Some((value, evidence)) = context.interns.get(key).cloned()
             {
-                self.read(evidence, context, out);
+                self.lookup(table, args, evidence, context);
                 return value;
             }
-            let id = self.fresh();
-            out.push(Action::Let(
-                span.clone(),
-                id.clone(),
-                call(
-                    "get-fresh!",
-                    vec![Expr::Lit(
-                        span.clone(),
-                        Literal::String(self.state.sort.clone()),
-                    )],
-                ),
-            ));
+            let own = (variable(context.firing.clone()), index);
             let mut inputs = args.clone();
-            inputs.push(variable(id.clone()));
+            inputs.extend([own.0.clone(), own.1.clone()]);
             let value = self.fresh();
             out.push(Action::Let(
                 span.clone(),
                 value.clone(),
                 Expr::Call(span.clone(), name, inputs),
             ));
-            let observed = self.fresh();
-            let mut read = args.clone();
-            read.push(variable(id.clone()));
-            out.push(Action::Let(
-                span.clone(),
-                observed.clone(),
-                call(view_proof_prim_name(&table), read),
-            ));
-            let mut row = args;
-            row.push(variable(value.clone()));
-            self.record(
-                context,
-                &table,
-                site,
-                row,
-                RecordId::Selected(variable(id), variable(observed.clone())),
-                out,
-            );
-            self.read(variable(observed.clone()), context, out);
+            let observed = self.evidence_of(&table, &args, own, out);
+            context.selected.push(observed.0.clone());
+            self.lookup(table, args, observed.clone(), context);
             if let Some(key) = key {
                 context
                     .interns
-                    .insert(key, (variable(value.clone()), variable(observed)));
+                    .insert(key, (variable(value.clone()), observed));
             }
             return variable(value);
         }
@@ -461,32 +478,48 @@ impl Instrument<'_> {
         } else {
             self.state.readers.get(&name).cloned()
         };
-        if let Some(table) = table {
-            let evidence = self.fresh();
-            let mut keys = args[..self.state.tables[&table].schema.input.len()].to_vec();
-            keys.push(self.absent());
-            out.push(Action::Let(
-                span.clone(),
-                evidence.clone(),
-                call(view_proof_prim_name(&table), keys),
-            ));
-            self.read(variable(evidence), context, out);
-        }
-        Expr::Call(
-            span,
+        let Some(table) = table else {
+            return Expr::Call(span, name, args);
+        };
+        let key = args[..self.state.tables[&table].schema.input.len()].to_vec();
+        let evidence = self.evidence_of(&table, &key, (self.absent(), int(0)), out);
+        let value = Expr::Call(
+            span.clone(),
             if direct_read {
                 format!("view-root-{name}")
             } else {
-                name
+                name.clone()
             },
             args,
-        )
+        );
+        if !self.state.canonicalizers.contains(&name) {
+            self.lookup(table, key, evidence, context);
+            return value;
+        }
+        // An unchanged value did not depend on the row found for it.
+        let result = self.fresh();
+        out.push(Action::Let(span, result.clone(), value));
+        let changed = self.fresh();
+        out.push(Action::Let(
+            span!(),
+            changed.clone(),
+            call(
+                "select-eq",
+                vec![
+                    variable(result.clone()),
+                    key[0].clone(),
+                    self.absent(),
+                    evidence.0,
+                ],
+            ),
+        ));
+        self.lookup(table, key, (variable(changed), evidence.1), context);
+        variable(result)
     }
 
+    /// Instrument the actions of one firing. The result still needs
+    /// [`Self::finish`].
     fn actions(&mut self, actions: Vec<Action>, context: &mut Context) -> Vec<Action> {
-        if actions.len() > 16 && context.read_chain.is_none() {
-            context.read_chain = Some(self.absent());
-        }
         let mut out = Vec::new();
         for action in actions {
             match action {
@@ -499,19 +532,29 @@ impl Instrument<'_> {
                     }
                 }
                 Action::Set(span, table, args, value) => {
-                    let args: Vec<_> = args
+                    let mut args: Vec<_> = args
                         .into_iter()
                         .map(|arg| self.expression(arg, context, &mut out))
                         .collect();
                     let value = self.expression(value, context, &mut out);
                     if self.state.tables.contains_key(&table) {
-                        let site = context.next_site;
-                        context.next_site += 1;
+                        let index = self.site(&table, context);
+                        // The write's index also says which operand was larger.
+                        let index = if let Some((first, _)) = ordered_pair(&args, &value) {
+                            let first = first.clone();
+                            let larger = self.fresh();
+                            out.push(Action::Let(span!(), larger.clone(), args.pop().unwrap()));
+                            args.push(variable(larger.clone()));
+                            call(
+                                "select-eq",
+                                vec![variable(larger), first, int(index), int(index + 1)],
+                            )
+                        } else {
+                            int(index)
+                        };
                         let mut values = fields(value);
-                        let row = args.iter().cloned().chain(values.iter().cloned()).collect();
-                        let proof =
-                            self.record(context, &table, site, row, RecordId::Fresh, &mut out);
-                        values.push(proof);
+                        values.extend([variable(context.firing.clone()), index]);
+                        context.wrote = true;
                         out.push(Action::Set(span, table, args, tuple(values)));
                     } else {
                         out.push(Action::Set(span, table, args, value));
@@ -537,29 +580,239 @@ impl Instrument<'_> {
         out
     }
 
-    fn command(
+    /// Allocate the firing's ID before `actions` and record the firing after
+    /// them, unless none of its writes could have been kept.
+    fn finish(
         &mut self,
-        mut command: Command,
-    ) -> (Command, Option<(String, Vec<Fact>, Vec<Action>)>) {
-        let mut block = None;
+        mut actions: Vec<Action>,
+        context: Context,
+        command: usize,
+    ) -> Vec<Action> {
+        let mut relation = None;
+        if context.next_site > 0 {
+            let relation = relation.insert(self.relation(&context)).clone();
+            let firing = variable(context.firing.clone());
+            let mut row: Vec<_> = context
+                .vars
+                .iter()
+                .map(|(name, _)| variable(name.clone()))
+                .collect();
+            for (firing, index) in context.premises.iter().chain(&context.lookups) {
+                row.extend([firing.clone(), index.clone()]);
+            }
+            row.extend(context.traces.iter().cloned());
+            if context.wrote {
+                row.push(firing);
+                actions.push(Action::Set(
+                    span!(),
+                    relation,
+                    row,
+                    Expr::Lit(span!(), Literal::Unit),
+                ));
+            } else if !context.selected.is_empty() {
+                // This firing's ID if any conditional write kept it.
+                let mut kept = self.absent();
+                for selected in &context.selected {
+                    let next = self.fresh();
+                    actions.push(Action::Let(
+                        span!(),
+                        next.clone(),
+                        call(
+                            "select-eq",
+                            vec![selected.clone(), firing.clone(), firing.clone(), kept],
+                        ),
+                    ));
+                    kept = variable(next);
+                }
+                let mut args = vec![firing.clone(), kept];
+                args.extend(row);
+                actions.push(Action::Let(
+                    span!(),
+                    self.fresh(),
+                    call(selected_row_prim_name(&relation), args),
+                ));
+            }
+            actions.insert(
+                0,
+                Action::Let(
+                    span!(),
+                    context.firing.clone(),
+                    call(
+                        "get-fresh!",
+                        vec![Expr::Lit(span!(), Literal::String(self.state.sort.clone()))],
+                    ),
+                ),
+            );
+        }
+        self.blocks.insert(
+            context.name,
+            Block {
+                command,
+                premises: context.premises.len(),
+                reads: context.reads,
+                vars: context.vars.into_iter().map(|(name, _)| name).collect(),
+                relation,
+            },
+        );
+        actions
+    }
+
+    /// Instrument the merge of `name`, which had `noutputs` outputs before its
+    /// evidence columns were added.
+    fn merge(
+        &mut self,
+        name: &str,
+        noutputs: usize,
+        merge: &mut GenericMerge<String, String>,
+        command: usize,
+    ) {
+        let mut context = self.context(format!("merge:{name}"));
+        let evidence = |row: &str| -> Evidence {
+            (
+                variable(format!("{row}{noutputs}")),
+                variable(format!("{row}{}", noutputs + 1)),
+            )
+        };
+        let (old, new) = (evidence("old"), evidence("new"));
+        for row in [&old, &new] {
+            context.premises.push(row.clone());
+            context.reads.push(Read {
+                table: name.to_owned(),
+                row: Vec::new(),
+            });
+        }
+        let rename = |name: String| match name.as_str() {
+            "old" if noutputs == 1 => "old0".to_owned(),
+            "new" if noutputs == 1 => "new0".to_owned(),
+            _ => name,
+        };
+        let mut actions = self.actions(
+            take(&mut merge.actions.0)
+                .into_iter()
+                .map(|action| action.map_symbols(&mut |name| name, &mut |name| rename(name)))
+                .collect(),
+            &mut context,
+        );
+        let result = merge
+            .result
+            .clone()
+            .map_symbols(&mut |name| name, &mut |name| rename(name));
+        let result = self.expression(result, &mut context, &mut actions);
+        let mut outputs = fields(result);
+        // A result equal to one of the colliding rows keeps that row's
+        // evidence, so deriving a row again does not change it.
+        let kept = match outputs.as_slice() {
+            [Expr::Var(_, name)] if name == "old0" => old,
+            [Expr::Var(_, name)] if name == "new0" => new,
+            [Expr::Call(_, name, args)]
+                if matches!(name.as_str(), "ordering-min" | "ordering-max")
+                    && matches!(args.as_slice(), [Expr::Var(_, left), Expr::Var(_, right)]
+                        if (left == "old0" && right == "new0") || (left == "new0" && right == "old0")) =>
+            {
+                let select = |old: Expr, new: Expr| {
+                    call(
+                        "select-eq",
+                        vec![outputs[0].clone(), variable("old0"), old, new],
+                    )
+                };
+                (select(old.0, new.0), select(old.1, new.1))
+            }
+            _ => {
+                // Either row's evidence when every output equals that row's.
+                let either = |old: Expr, new: Expr, neither: Expr| {
+                    let mut kept = neither;
+                    for (row, evidence) in [("new", new), ("old", old)] {
+                        let mut selected = evidence;
+                        for (column, value) in outputs.iter().enumerate().rev() {
+                            selected = call(
+                                "select-eq",
+                                vec![
+                                    value.clone(),
+                                    variable(format!("{row}{column}")),
+                                    selected,
+                                    kept.clone(),
+                                ],
+                            );
+                        }
+                        kept = selected;
+                    }
+                    kept
+                };
+                let firing = self.fresh();
+                actions.push(Action::Let(
+                    span!(),
+                    firing.clone(),
+                    either(old.0, new.0, self.absent()),
+                ));
+                let index = self.fresh();
+                actions.push(Action::Let(
+                    span!(),
+                    index.clone(),
+                    either(old.1, new.1, int(0)),
+                ));
+                // Otherwise the row is this firing's own write.
+                let own = int(self.site(name, &mut context));
+                let otherwise = |own: Expr, kept: String, pass: &Self| {
+                    call(
+                        "select-eq",
+                        vec![variable(firing.clone()), pass.absent(), own, variable(kept)],
+                    )
+                };
+                let selected = self.fresh();
+                actions.push(Action::Let(
+                    span!(),
+                    selected.clone(),
+                    otherwise(variable(context.firing.clone()), firing.clone(), self),
+                ));
+                context.selected.push(variable(selected.clone()));
+                (variable(selected), otherwise(own, index, self))
+            }
+        };
+        outputs.extend([kept.0, kept.1]);
+        let actions = self.finish(actions, context, command);
+        *merge = GenericMerge {
+            actions: GenericActions(actions),
+            result: tuple(outputs),
+        };
+    }
+
+    fn command(&mut self, mut command: Command, index: usize) -> Command {
         match &mut command {
             Command::Sort {
-                uf: Some((parent, _)),
+                name,
+                presort_and_args,
+                uf,
+                container_rebuild,
                 ..
             } => {
-                self.state
-                    .readers
-                    .insert(format!("{parent}_canon"), parent.clone());
-            }
-            Command::Sort {
-                container_rebuild: Some(spec),
-                ..
-            } => {
-                let trace = self.parser.symbol_gen.fresh("read_trace");
-                self.state
-                    .trace_readers
-                    .insert(spec.internal_rebuild_prim.clone(), trace.clone());
-                spec.internal_read_trace = Some(Box::new((trace, self.state.trace_sort.clone())));
+                if let Some((parent, _)) = uf {
+                    let reader = format!("{parent}_canon");
+                    self.state.readers.insert(reader.clone(), parent.clone());
+                    self.state.canonicalizers.insert(reader);
+                    self.state.id_sorts.insert(name.clone());
+                }
+                if let Some(spec) = container_rebuild {
+                    let trace = self.parser.symbol_gen.fresh("read_trace");
+                    self.state
+                        .trace_readers
+                        .insert(spec.internal_rebuild_prim.clone(), trace.clone());
+                    spec.internal_read_trace =
+                        Some(Box::new((trace, self.state.trace_sort.clone())));
+                }
+                fn mentions(expr: &Expr, sorts: &HashSet<String>) -> bool {
+                    match expr {
+                        Expr::Var(_, name) => sorts.contains(name),
+                        Expr::Call(_, head, args) => {
+                            sorts.contains(head) || args.iter().any(|arg| mentions(arg, sorts))
+                        }
+                        Expr::Lit(..) => false,
+                    }
+                }
+                if let Some((_, args)) = presort_and_args
+                    && args.iter().any(|arg| mentions(arg, &self.state.id_sorts))
+                {
+                    self.state.id_sorts.insert(name.clone());
+                }
             }
             Command::Function {
                 name,
@@ -578,176 +831,72 @@ impl Instrument<'_> {
                     .readers
                     .insert(format!("view-root-{name}"), name.clone());
                 let noutputs = schema.outputs.len();
-                schema.outputs.push(self.state.sort.clone());
+                schema
+                    .outputs
+                    .extend([self.state.sort.clone(), "i64".to_owned()]);
                 *identity_vals = Some(noutputs);
                 if role.is_global() {
                     *role = FunctionRole::GlobalView;
                 }
                 if let Some(merge) = merge {
-                    block = Some((
-                        format!("merge:{name}"),
-                        Vec::new(),
-                        merge
-                            .actions
-                            .0
-                            .iter()
-                            .cloned()
-                            .chain(once(Action::Expr(span!(), merge.result.clone())))
-                            .collect(),
-                    ));
-                    let mut context = Context {
-                        name: format!("merge:{name}"),
-                        dependencies: vec![
-                            variable(format!("old{noutputs}")),
-                            variable(format!("new{noutputs}")),
-                        ],
-                        ..Default::default()
-                    };
-                    let rename = |name: String| match name.as_str() {
-                        "old" if noutputs == 1 => "old0".to_owned(),
-                        "new" if noutputs == 1 => "new0".to_owned(),
-                        _ => name,
-                    };
-                    let mut actions = self.actions(
-                        take(&mut merge.actions.0)
-                            .into_iter()
-                            .map(|action| {
-                                action.map_symbols(&mut |name| name, &mut |name| rename(name))
-                            })
-                            .collect(),
-                        &mut context,
-                    );
-                    let result = merge
-                        .result
-                        .clone()
-                        .map_symbols(&mut |name| name, &mut |name| rename(name));
-                    let result = self.expression(result, &mut context, &mut actions);
-                    // Merge records omit the unchanged key, recovered from either premise.
-                    let site = context.next_site;
-                    let values = fields(result.clone());
-                    let mut outputs = fields(result);
-                    let selected = match outputs.as_slice() {
-                        [Expr::Var(_, name)] if name == "old0" => Some(variable("old1")),
-                        [Expr::Var(_, name)] if name == "new0" => Some(variable("new1")),
-                        [Expr::Call(_, name, args)]
-                            if matches!(name.as_str(), "ordering-min" | "ordering-max")
-                                && args.len() == 2
-                                && matches!((&args[0], &args[1]), (Expr::Var(_, left), Expr::Var(_, right))
-                                if (left == "old0" && right == "new0") || (left == "new0" && right == "old0")) =>
-                        {
-                            Some(call(
-                                "select-eq",
-                                vec![
-                                    outputs[0].clone(),
-                                    variable("old0"),
-                                    variable("old1"),
-                                    variable("new1"),
-                                ],
-                            ))
-                        }
-                        _ => None,
-                    };
-                    let proof = if let Some(selected) = selected {
-                        selected
-                    } else {
-                        // A selected input already proves the result. Reuse it
-                        // to avoid proof-only changes in recursive rules.
-                        let mut retained = self.absent();
-                        for prefix in ["new", "old"] {
-                            let mut selected = variable(format!("{prefix}{noutputs}"));
-                            for (index, value) in outputs.iter().enumerate().rev() {
-                                selected = call(
-                                    "select-eq",
-                                    vec![
-                                        value.clone(),
-                                        variable(format!("{prefix}{index}")),
-                                        selected,
-                                        retained.clone(),
-                                    ],
-                                );
-                            }
-                            retained = selected;
-                        }
-                        self.record(
-                            &context,
-                            name,
-                            site,
-                            values,
-                            RecordId::Retained(retained),
-                            &mut actions,
-                        )
-                    };
-                    outputs.push(proof);
-                    *merge = GenericMerge {
-                        actions: GenericActions(actions),
-                        result: tuple(outputs),
-                    };
+                    self.merge(name, noutputs, merge, index);
                 }
             }
             Command::Index { name, function, .. } => {
                 self.state.indexes.insert(name.clone(), function.clone());
             }
             Command::Rule { rule } => {
-                let name = format!("rule:{}", self.state.next_block);
+                let mut context = self.context(format!("rule:{}", self.state.next_block));
                 self.state.next_block += 1;
-                block = Some((name.clone(), rule.body.clone(), rule.head.0.clone()));
-                let (dependencies, traces) = self.query(&mut rule.body);
-                let mut context = Context {
-                    name,
-                    dependencies,
-                    traces,
-                    ..Default::default()
-                };
-                rule.head.0 = self.actions(take(&mut rule.head.0), &mut context);
+                self.query(&mut rule.body, &mut context);
+                let actions = self.actions(take(&mut rule.head.0), &mut context);
+                let reads = context.needs_read_context || !context.traces.is_empty();
+                rule.head.0 = self.finish(actions, context, index);
                 if !rule.eval_mode.is_naive() {
                     if self.state.force_naive {
                         rule.eval_mode = RuleEvalMode::Naive;
-                    } else if context.needs_read_context || !context.traces.is_empty() {
+                    } else if reads {
                         rule.eval_mode = RuleEvalMode::UnsafeSeminaive;
                     }
                 }
             }
             Command::Actions(actions) => {
-                let name = format!("action:{}", self.state.next_block);
+                let mut context = self.context(format!("action:{}", self.state.next_block));
                 self.state.next_block += 1;
-                block = Some((name.clone(), Vec::new(), actions.0.clone()));
-                let mut context = Context {
-                    name,
-                    ..Default::default()
-                };
-                actions.0 = self.actions(take(&mut actions.0), &mut context);
+                // A command fires once, so skipping its record saves nothing.
+                context.wrote = true;
+                let instrumented = self.actions(take(&mut actions.0), &mut context);
+                actions.0 = self.finish(instrumented, context, index);
             }
             Command::Action(action) => {
                 if let Action::Let(span, name, expr) = action {
-                    let block_name = format!("action:{}", self.state.next_block);
+                    let mut context = self.context(format!("action:{}", self.state.next_block));
                     self.state.next_block += 1;
-                    let mut context = Context {
-                        name: block_name.clone(),
-                        ..Default::default()
-                    };
+                    context.wrote = true;
                     let mut actions = Vec::new();
                     let value = self.expression(expr.clone(), &mut context, &mut actions);
+                    let mut actions = self.finish(actions, context, index);
                     actions.push(Action::Expr(span.clone(), value));
-                    return (
-                        Command::LetBegin(span.clone(), name.clone(), GenericActions(actions)),
-                        Some((block_name, Vec::new(), vec![action.clone()])),
-                    );
+                    return Command::LetBegin(span.clone(), name.clone(), GenericActions(actions));
                 }
-                return self.command(Command::Actions(GenericActions(vec![action.clone()])));
+                return self.command(
+                    Command::Actions(GenericActions(vec![action.clone()])),
+                    index,
+                );
             }
             Command::Check(_, facts) => {
-                self.query(facts);
+                self.query(facts, &mut Context::default());
             }
             Command::RunSchedule(schedule) => {
                 *schedule = schedule.clone().visit_queries(&mut |mut facts| {
-                    self.query(&mut facts);
+                    self.query(&mut facts, &mut Context::default());
                     facts
                 });
             }
             Command::Fail(_, nested) => {
                 *nested = nested
                     .drain(..)
-                    .flat_map(|command| match self.command(command).0 {
+                    .flat_map(|command| match self.command(command, index) {
                         Command::LetBegin(span, name, mut actions) => {
                             let Some(Action::Expr(_, value)) = actions.0.pop() else {
                                 unreachable!()
@@ -761,7 +910,7 @@ impl Instrument<'_> {
             }
             _ => {}
         }
-        (command, block)
+        command
     }
 }
 
@@ -812,12 +961,13 @@ mod tests {
             assert!(!graph.functions[&name].can_subsume());
         }
         for function in graph.functions.values().filter(|function| {
-            function.func_type.outputs.len() == 2
+            function.func_type.outputs.len() == 3
                 && function.func_type.outputs[1].name() == state.sort
         }) {
             let mut roots = Vec::new();
             graph.backend.for_each(function.backend_id, |row| {
-                roots.push(row.vals[function.func_type.input.len() + 1]);
+                let evidence = function.func_type.input.len() + 1;
+                roots.push((row.vals[evidence], row.vals[evidence + 1]));
             });
             let (derivations, imported) = Derivations::extract(
                 &graph,
@@ -825,7 +975,6 @@ mod tests {
                 &program.records,
                 &program.sites,
                 &state.missing,
-                &state.read_dependency,
                 &roots,
             )
             .unwrap();
@@ -858,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn long_heads_share_read_dependencies() {
+    fn a_long_head_records_one_firing() {
         let mut term = "(A)".to_owned();
         for _ in 0..40 {
             term = format!("(F {term})");
@@ -871,14 +1020,16 @@ mod tests {
             )
             .unwrap();
         let registry = graph.provenance_registry.as_ref().unwrap();
-        assert!(registry.records.values().any(|record| record.read_chain));
-        assert!(
-            registry
-                .records
-                .values()
-                .filter(|record| record.read_chain)
-                .all(|record| record.dependencies < 16)
-        );
+        let (name, record) = registry
+            .records
+            .iter()
+            .find(|(_, record)| record.reads == 41)
+            .expect("the firing records each term it interned");
+        let mut firings = 0;
+        graph
+            .backend
+            .for_each(graph.functions[name].backend_id, |_| firings += 1);
+        assert_eq!((record.premises, firings), (0, 1));
     }
 
     #[test]

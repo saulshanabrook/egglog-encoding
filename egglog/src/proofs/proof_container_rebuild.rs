@@ -258,7 +258,7 @@ pub(super) fn rebuild_container_value_rec(
 }
 
 /// Look up an eq-sort element's single-UF row. The first value column is the
-/// leader; proof mode has a second value column containing `key = leader`.
+/// leader; proof mode also returns the row's evidence.
 /// A missing row means the element is already a root.
 fn lookup_uf_row<'a, 'db: 'a, S>(
     state: &S,
@@ -266,14 +266,14 @@ fn lookup_uf_row<'a, 'db: 'a, S>(
     esort: &ArcSort,
     eval: Value,
     proof_mode: bool,
-) -> Option<(Value, Option<Value>)>
+) -> Option<(Value, Option<(Value, Value)>)>
 where
     S: RegistrySealed<'a, 'db>,
 {
     let uf_name = uf_names.get(esort.name())?;
     let action = state.registry().lookup_table(uf_name)?;
     let values = action.lookup_values(state.es(), &[eval])?;
-    Some((values[0], proof_mode.then(|| values[1])))
+    Some((values[0], proof_mode.then(|| (values[1], values[2]))))
 }
 
 /// A term-encoding primitive that canonicalizes a container value's elements to
@@ -430,7 +430,7 @@ fn rebuild_leaves_with_proofs(
             continue;
         }
         if esort.is_eq_sort() {
-            if let Some((leader, Some(proof))) =
+            if let Some((leader, Some((proof, _)))) =
                 lookup_uf_row(state, &prim.uf_names, esort, *eval, true)
                 && leader != *eval
             {
@@ -453,8 +453,9 @@ fn rebuild_leaves_with_proofs(
     Some(rebuild_with_leaders(cvs, es, sort, value, &leaders))
 }
 
-/// Dependencies read by a container traversal. This records table evidence IDs;
-/// interpreting those rows as equalities belongs to the congruence lifter.
+/// Dependencies read by a container traversal: each row's firing ID followed by
+/// its write index. Interpreting those rows as equalities belongs to the
+/// congruence lifter.
 #[derive(Clone)]
 struct ContainerReadTrace {
     name: String,
@@ -490,11 +491,11 @@ impl ReadPrim for ContainerReadTrace {
             for (element_sort, element) in sort.inner_values(state.container_values(), value) {
                 if element_sort.is_eq_sort() {
                     if seen.insert(element)
-                        && let Some((leader, Some(proof))) =
+                        && let Some((leader, Some((firing, index)))) =
                             lookup_uf_row(state, tables, &element_sort, element, true)
                         && leader != element
                     {
-                        reads.push(proof);
+                        reads.extend([firing, index]);
                     }
                 } else if element_sort.is_eq_container_sort() {
                     collect(state, tables, &element_sort, element, seen, reads);

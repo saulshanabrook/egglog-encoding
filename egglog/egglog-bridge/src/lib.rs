@@ -613,41 +613,6 @@ impl EGraph {
         id
     }
 
-    /// Return a retained ID unless it equals the absent marker; otherwise mint
-    /// an ID and insert the remaining arguments, that ID, and `vals`.
-    pub fn register_retained_mint_row(
-        &mut self,
-        table_name: String,
-        n_args: usize,
-        vals: Vec<Value>,
-    ) -> ExternalFunctionId {
-        let registry = self.action_registry.clone();
-        let counter = self.id_counter;
-        let dependency = table_name.clone();
-        let id = self.register_external_func(Box::new(make_external_func(
-            move |state: &mut ExecutionState, args: &[Value]| {
-                debug_assert_eq!(args.len(), n_args + 2);
-                if args[0] != args[1] {
-                    return Some(args[0]);
-                }
-                let registry = registry.read();
-                let action = registry.lookup_table(&table_name)?;
-                let fresh = Value::from_usize(state.inc_counter(counter));
-                action.insert(
-                    state,
-                    args[2..]
-                        .iter()
-                        .copied()
-                        .chain([fresh])
-                        .chain(vals.iter().copied()),
-                );
-                Some(fresh)
-            },
-        )));
-        self.external_write_deps.insert(id, dependency);
-        id
-    }
-
     /// Insert the supplied row with its candidate ID only when that ID was
     /// selected by an interner. Return the selected ID in either case.
     pub fn register_selected_row(

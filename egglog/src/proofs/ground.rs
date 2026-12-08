@@ -13,6 +13,7 @@ use super::proof_container_rebuild::rebuild_container_value_rec;
 use super::proof_format::{
     ProofId, ProofStore, RawProof, RawProofId, RawProofStore, RecordedProofs,
 };
+use super::provenance_extraction::Evidence;
 use crate::extract::find_canonical;
 use crate::*;
 
@@ -27,9 +28,9 @@ pub(super) enum RowKind {
 }
 
 /// Existing row evidence and its optional connection to the current leader.
-/// `P` is a stored proof value before import and a raw equality afterwards.
+/// `P` is a row's stored evidence before import and a raw equality afterwards.
 #[derive(Clone, Copy)]
-pub(super) struct Row<P = Value> {
+pub(super) struct Row<P = Evidence> {
     pub(super) kind: RowKind,
     /// Proof of this view row's equality.
     pub(super) proof: P,
@@ -39,7 +40,7 @@ pub(super) struct Row<P = Value> {
 
 /// The lookup result for one node of the input typed DAG.
 /// Its position in the returned vector is that node's `TermId`.
-pub(super) struct Node<P = Value> {
+pub(super) struct Node<P = Evidence> {
     /// Canonical at the input node's sort, including nested container elements.
     pub(super) value: Value,
     /// Absent for literals, primitives, and globals without a proof-bearing view.
@@ -427,7 +428,7 @@ fn lookup(egraph: &EGraph, terms: &TypedTermDag) -> Result<Vec<Node>, Error> {
                     })?;
                 let raw = row[key.len()];
                 let value = canonical(egraph, raw, &sort)?;
-                let proof_row = if table.decl.role.is_view() && table.func_type.outputs.len() == 2 {
+                let proof_row = if table.decl.role.is_view() && table.func_type.outputs.len() == 3 {
                     let kind = if function.role.is_global() {
                         RowKind::Global
                     } else if table.decl.role == FunctionRole::FunctionView {
@@ -435,7 +436,7 @@ fn lookup(egraph: &EGraph, terms: &TypedTermDag) -> Result<Vec<Node>, Error> {
                     } else {
                         RowKind::Constructor
                     };
-                    let proof = row[key.len() + 1];
+                    let proof = (row[key.len() + 1], row[key.len() + 2]);
                     let to_leader = to_leader(egraph, raw, value, &sort)?;
                     Some(Row {
                         kind,
@@ -524,7 +525,7 @@ fn to_leader(
     raw: Value,
     leader: Value,
     sort: &ArcSort,
-) -> Result<Option<Value>, Error> {
+) -> Result<Option<Evidence>, Error> {
     if raw == leader || !sort.is_eq_sort() {
         return Ok(None);
     }
@@ -541,7 +542,7 @@ fn to_leader(
     if row[1] != leader {
         return Err(fail("union proof does not reach the leader"));
     }
-    Ok(Some(row[2]))
+    Ok(Some((row[2], row[3])))
 }
 
 /// Evidence for a typed node. Only containers may wait for a parent's witness.

@@ -1,48 +1,67 @@
-//! Reconstruct derivations of a lowered program from recorded dependencies.
+//! Reconstruct derivations of a lowered program from recorded firings.
 
 use super::ground::fail;
-use super::provenance::{Block, Record};
-use crate::sort::{S, VecContainer};
+use super::provenance::{Block, Record, Site};
+use crate::sort::VecContainer;
 use crate::util::{HashMap, HashSet};
 use crate::{EGraph, Error, Value};
 use egglog_bridge::TableAction;
 use egglog_core_relations::ExecutionState;
+use std::rc::Rc;
 
 /// An index in a [`Derivations`] arena. Dependencies precede their users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DerivationId(pub usize);
 
+/// A row's evidence: the firing that wrote it and the index of that write.
+pub(super) type Evidence = (Value, Value);
+
+/// The derivation of one row a firing wrote.
 pub(super) struct Derivation {
     pub block: String,
     pub site: usize,
+    /// For a write that orders two operands, whether the second was larger.
+    pub swapped: bool,
     pub table: String,
-    pub row: Vec<Value>,
-    /// Missing reads and an interner's read of its own insertion have no premise.
+    /// The values of the block's recorded variables in this firing.
+    pub vars: Rc<[Value]>,
+    /// The rows the write depends on. The first `reads` align with the
+    /// block's reads: its query matches, then the lookups made before the
+    /// write. Traced reads follow. A lookup that found no row has no premise.
     pub premises: Vec<Option<DerivationId>>,
+    pub reads: usize,
 }
 
 pub(super) struct Derivations {
     pub nodes: Vec<Derivation>,
 }
 
+struct Firing {
+    vars: Rc<[Value]>,
+    premises: Vec<Evidence>,
+    lookups: Vec<Evidence>,
+    traced: Vec<Evidence>,
+}
+
 struct Pending {
-    value: Value,
+    evidence: Evidence,
     block: String,
     site: usize,
+    swapped: bool,
     table: String,
-    record: Record,
-    row: Vec<Value>,
-    dependencies: Vec<Value>,
+    vars: Rc<[Value]>,
+    dependencies: Vec<Evidence>,
+    reads: usize,
     next_dependency: usize,
 }
 
 struct Reader<'a> {
     graph: &'a EGraph,
-    records: Vec<(&'a Record, TableAction)>,
-    sites: &'a HashMap<(String, usize), String>,
-    read_dependency: Option<TableAction>,
-    absent: Option<Value>,
-    read_links: HashMap<Value, (Value, Value)>,
+    blocks: &'a HashMap<String, Block>,
+    records: &'a HashMap<String, Record>,
+    sites: &'a HashMap<usize, Site>,
+    tables: HashMap<&'a str, TableAction>,
+    firings: HashMap<Value, Rc<Firing>>,
 }
 
 impl Derivations {
@@ -52,10 +71,9 @@ impl Derivations {
         graph: &EGraph,
         blocks: &HashMap<String, Block>,
         records: &HashMap<String, Record>,
-        sites: &HashMap<(String, usize), String>,
+        sites: &HashMap<usize, Site>,
         missing: &str,
-        read_dependency: &str,
-        roots: &[Value],
+        roots: &[Evidence],
     ) -> Result<(Self, Vec<DerivationId>), Error> {
         let absent = graph.functions.get(missing).and_then(|table| {
             graph
@@ -65,26 +83,15 @@ impl Derivations {
         });
         let mut reader = Reader {
             graph,
-            records: records
-                .iter()
-                .filter_map(|(name, record)| {
-                    graph
-                        .functions
-                        .get(name)
-                        .map(|table| (record, TableAction::new(&graph.backend, table.backend_id)))
-                })
-                .collect(),
+            blocks,
+            records,
             sites,
-            read_dependency: graph
-                .functions
-                .get(read_dependency)
-                .map(|table| TableAction::new(&graph.backend, table.backend_id)),
-            absent,
-            read_links: HashMap::default(),
+            tables: HashMap::default(),
+            firings: HashMap::default(),
         };
         graph.backend.with_execution_state(None, |state| {
             let mut nodes: Vec<Derivation> = Vec::new();
-            let mut imported: HashMap<Value, DerivationId> = HashMap::default();
+            let mut imported: HashMap<Evidence, DerivationId> = HashMap::default();
             let mut active = HashSet::default();
             for &root in roots {
                 if imported.contains_key(&root) {
@@ -93,13 +100,14 @@ impl Derivations {
                 let mut pending = vec![reader.read(state, root)?];
                 active.insert(root);
                 while let Some(top) = pending.last_mut() {
+                    let own = top.evidence;
                     let next = top.dependencies[top.next_dependency..]
                         .iter()
                         .copied()
                         .find(|dependency| {
                             top.next_dependency += 1;
-                            *dependency != top.value
-                                && Some(*dependency) != absent
+                            *dependency != own
+                                && Some(dependency.0) != absent
                                 && !imported.contains_key(dependency)
                         });
                     if let Some(next) = next {
@@ -109,117 +117,121 @@ impl Derivations {
                         pending.push(reader.read(state, next)?);
                         continue;
                     }
-                    let mut top = pending.pop().unwrap();
-                    if !blocks.contains_key(&top.block) {
-                        return Err(fail(format!("unknown recorded block {}", top.block)));
-                    }
-                    let premises: Vec<_> = top
+                    let top = pending.pop().unwrap();
+                    let premises = top
                         .dependencies
                         .iter()
                         .map(|dependency| {
-                            if *dependency == top.value || Some(*dependency) == absent {
-                                None
-                            } else {
-                                Some(imported[dependency])
-                            }
+                            (*dependency != top.evidence && Some(dependency.0) != absent)
+                                .then(|| imported[dependency])
                         })
                         .collect();
-                    if top.record.omits_keys {
-                        let premise = premises
-                            .first()
-                            .copied()
-                            .flatten()
-                            .ok_or_else(|| fail("a merge record has no old row"))?;
-                        let keys = graph.functions[&top.table].func_type.input.len();
-                        let mut row = nodes[premise.0].row[..keys].to_vec();
-                        row.append(&mut top.row);
-                        top.row = row;
-                    }
                     let id = DerivationId(nodes.len());
                     nodes.push(Derivation {
                         block: top.block,
                         site: top.site,
+                        swapped: top.swapped,
                         table: top.table,
-                        row: top.row,
+                        vars: top.vars,
                         premises,
+                        reads: top.reads,
                     });
-                    imported.insert(top.value, id);
-                    active.remove(&top.value);
+                    imported.insert(top.evidence, id);
+                    active.remove(&top.evidence);
                 }
             }
-            let roots = roots.iter().map(|value| imported[value]).collect();
+            let roots = roots.iter().map(|evidence| imported[evidence]).collect();
             Ok((Self { nodes }, roots))
         })
     }
 }
 
-impl Reader<'_> {
-    fn read(&mut self, state: &ExecutionState<'_>, value: Value) -> Result<Pending, Error> {
-        let graph = self.graph;
-        for &(record, ref table) in &self.records {
-            let dependency_end = 2 + record.columns + record.dependencies;
-            let trace_start = dependency_end + usize::from(record.read_chain);
-            let id_column = trace_start + record.traces;
-            let mut found = None;
-            table.for_each_matching_col(state, id_column, value, |row| {
-                assert!(found.is_none(), "a record ID identifies one derivation");
-                found = Some(row.vals.to_vec());
-            });
-            if let Some(row) = found {
-                let block = graph.backend.base_values().unwrap::<S>(row[0]).to_string();
-                let site = graph.backend.base_values().unwrap::<i64>(row[1]);
-                let site = usize::try_from(site).map_err(|_| fail("negative recorded site"))?;
-                let table = self
-                    .sites
-                    .get(&(block.clone(), site))
-                    .ok_or_else(|| fail("unknown recorded effect"))?
-                    .clone();
-                let mut dependencies = row[2 + record.columns..dependency_end].to_vec();
-                if record.read_chain {
-                    let table = self
-                        .read_dependency
-                        .as_ref()
-                        .ok_or_else(|| fail("missing recorded read dependency table"))?;
-                    let mut next = row[dependency_end];
-                    let mut reads = Vec::new();
-                    while Some(next) != self.absent {
-                        let (previous, evidence) = if let Some(&link) = self.read_links.get(&next) {
-                            link
-                        } else {
-                            let mut link = None;
-                            table.for_each_matching_col(state, 2, next, |row| {
-                                link = Some((row.vals[0], row.vals[1]));
-                            });
-                            let link =
-                                link.ok_or_else(|| fail("missing recorded read dependency"))?;
-                            self.read_links.insert(next, link);
-                            link
-                        };
-                        reads.push(evidence);
-                        next = previous;
-                    }
-                    dependencies.extend(reads.into_iter().rev());
-                }
-                for &trace in &row[trace_start..id_column] {
-                    let values = graph
-                        .backend
-                        .container_values()
-                        .get_val::<VecContainer>(trace)
-                        .ok_or_else(|| fail("missing recorded read trace"))?;
-                    dependencies.extend(values.data.iter().copied());
-                }
-                return Ok(Pending {
-                    value,
-                    block,
-                    site,
-                    table,
-                    record: record.clone(),
-                    row: row[2..2 + record.columns].to_vec(),
-                    dependencies,
-                    next_dependency: 0,
-                });
-            }
+impl<'a> Reader<'a> {
+    fn read(&mut self, state: &ExecutionState<'_>, evidence: Evidence) -> Result<Pending, Error> {
+        let index = self.graph.backend.base_values().unwrap::<i64>(evidence.1);
+        let index = usize::try_from(index).map_err(|_| fail("negative recorded write"))?;
+        let sites = self.sites;
+        let site = sites
+            .get(&(index / 2))
+            .ok_or_else(|| fail("unknown recorded write"))?;
+        let firing = self.firing(state, &site.block, evidence.0)?;
+        let dependencies = firing
+            .premises
+            .iter()
+            .chain(&firing.lookups[..site.reads])
+            .chain(&firing.traced)
+            .copied()
+            .collect();
+        Ok(Pending {
+            evidence,
+            block: site.block.clone(),
+            site: site.site,
+            swapped: index % 2 == 1,
+            table: site.table.clone(),
+            vars: firing.vars.clone(),
+            dependencies,
+            reads: firing.premises.len() + site.reads,
+            next_dependency: 0,
+        })
+    }
+
+    /// The firing of `block` with this ID.
+    fn firing(
+        &mut self,
+        state: &ExecutionState<'_>,
+        block: &str,
+        id: Value,
+    ) -> Result<Rc<Firing>, Error> {
+        if let Some(firing) = self.firings.get(&id) {
+            return Ok(firing.clone());
         }
-        Err(fail("missing recorded derivation"))
+        let graph = self.graph;
+        let blocks = self.blocks;
+        let (relation, record) = blocks
+            .get(block)
+            .and_then(|block| block.relation.as_deref())
+            .and_then(|relation| self.records.get_key_value(relation))
+            .ok_or_else(|| fail(format!("unknown recorded block {block}")))?;
+        let table = match self.tables.get(relation.as_str()) {
+            Some(table) => table,
+            None => {
+                let table = graph
+                    .functions
+                    .get(relation)
+                    .ok_or_else(|| fail("missing recorded firing"))?;
+                self.tables
+                    .entry(relation)
+                    .or_insert(TableAction::new(&graph.backend, table.backend_id))
+            }
+        };
+        let traces = record.vars + 2 * (record.premises + record.reads);
+        let id_column = traces + record.traces;
+        let mut found = None;
+        table.for_each_matching_col(state, id_column, id, |row| {
+            assert!(found.is_none(), "a firing ID identifies one firing");
+            found = Some(row.vals.to_vec());
+        });
+        let row = found.ok_or_else(|| fail("missing recorded firing"))?;
+        let evidence = |columns: &[Value]| -> Vec<Evidence> {
+            columns.chunks(2).map(|pair| (pair[0], pair[1])).collect()
+        };
+        let lookups = record.vars + 2 * record.premises;
+        let mut traced = Vec::new();
+        for &trace in &row[traces..id_column] {
+            let values = graph
+                .backend
+                .container_values()
+                .get_val::<VecContainer>(trace)
+                .ok_or_else(|| fail("missing recorded read trace"))?;
+            traced.extend(evidence(&values.data));
+        }
+        let firing = Rc::new(Firing {
+            vars: row[..record.vars].into(),
+            premises: evidence(&row[record.vars..lookups]),
+            lookups: evidence(&row[lookups..traces]),
+            traced,
+        });
+        self.firings.insert(id, firing.clone());
+        Ok(firing)
     }
 }

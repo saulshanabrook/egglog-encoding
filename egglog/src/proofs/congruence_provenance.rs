@@ -6,27 +6,25 @@ use super::proof_encoding_helpers::{body_expr_index, recomputable_premises};
 use super::proof_extractor::RootExtractor;
 use super::proof_format::{HeadConclusion, HeadEvidence, RawProof, RawProofId, RawProofStore};
 use super::proof_head::{HeadPlan, HeadPosition, HeadProof, HeadRun};
-use super::provenance::{Block, Record, State, instrument};
-use super::provenance_extraction::{Derivation, DerivationId, Derivations};
+use super::provenance::{Block, Record, Site, State, instrument};
+use super::provenance_extraction::{Derivation, DerivationId, Derivations, Evidence};
 use crate::ast::{
-    Action, Command, Expr, Fact, FunctionSubtype, Literal, Parser, ResolvedAction, ResolvedExpr,
-    ResolvedFact, ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
+    Command, Expr, FunctionSubtype, Literal, Parser, ResolvedAction, ResolvedExpr, ResolvedFact,
+    ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
 };
 use crate::congruence::{Origin, Program};
 use crate::core::ResolvedCall;
-use crate::sort::S;
 use crate::util::HashMap;
-use crate::{ArcSort, EGraph, Error, Value};
+use crate::{ArcSort, EGraph, Error};
 use std::slice::from_ref;
 
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
     pub blocks: HashMap<String, Block>,
     pub records: HashMap<String, Record>,
-    pub sites: HashMap<(String, usize), String>,
+    pub sites: HashMap<usize, Site>,
     pub origins: Vec<Origin>,
     pub missing: String,
-    pub read_dependency: String,
 }
 
 impl Registry {
@@ -52,14 +50,13 @@ impl Registry {
         self.records.extend(recorded.records);
         self.sites.extend(recorded.sites);
         self.missing.clone_from(&state.missing);
-        self.read_dependency.clone_from(&state.read_dependency);
         recorded.commands
     }
 
     pub(super) fn extract(
         &self,
         graph: &EGraph,
-        roots: &[Value],
+        roots: &[Evidence],
     ) -> Result<(RawProofStore, Vec<RawProofId>), Error> {
         let (derivations, roots) = Derivations::extract(
             graph,
@@ -67,7 +64,6 @@ impl Registry {
             &self.records,
             &self.sites,
             &self.missing,
-            &self.read_dependency,
             roots,
         )?;
         lift(graph, &self.blocks, &self.origins, &derivations, &roots)
@@ -163,21 +159,20 @@ impl Lifter<'_> {
         match &self.origins[block.command] {
             Origin::Compress => Ok(self.add(RawProof::Trans(dependencies[0].1, dependencies[1].1))),
             Origin::Rebuild { function, columns } => {
-                let (old, mut proof) = dependencies
+                let (_, mut proof) = dependencies
                     .iter()
                     .copied()
                     .find(|(row, _)| &row.table == function)
                     .ok_or_else(|| fail("rebuilding has no previous view row"))?;
-                let role = self.graph.functions[function].decl.role;
-                for &column in columns {
-                    if old.row[column] == node.row[column] {
-                        continue;
-                    }
-                    let ty = self.graph.functions[function]
+                let view = &self.graph.functions[function];
+                let output = view.func_type.input.len();
+                let canonicalized = block.reads.len() > block.premises;
+                for (position, &column) in columns.iter().enumerate() {
+                    let ty = view
                         .func_type
                         .input
                         .iter()
-                        .chain(&self.graph.functions[function].func_type.outputs)
+                        .chain(&view.func_type.outputs)
                         .nth(column)
                         .unwrap();
                     let step = if ty.is_eq_container_sort() {
@@ -194,20 +189,21 @@ impl Lifter<'_> {
                             }
                         }
                         self.add(RawProof::ContainerNormalize(step))
+                    } else if canonicalized {
+                        // The actions looked each column up; an unchanged one
+                        // has no premise.
+                        match node.premises[block.premises + position] {
+                            Some(parent) => self.lifted[parent.0],
+                            None => continue,
+                        }
                     } else {
+                        // The query matched the column's parent row.
                         dependencies
-                            .iter()
-                            .find(|(row, _)| {
-                                row.row.len() == 2
-                                    && row.row[0] == old.row[column]
-                                    && row.row[1] == node.row[column]
-                            })
+                            .get(1)
                             .map(|(_, proof)| *proof)
-                            .ok_or_else(|| {
-                                fail("rebuilding has no recorded equality for a changed column")
-                            })?
+                            .ok_or_else(|| fail("rebuilding has no equality for its column"))?
                     };
-                    proof = if column + 1 == old.row.len() && role.is_constructor_view() {
+                    proof = if column == output && view.decl.role.is_constructor_view() {
                         let back = self.sym(step);
                         self.add(RawProof::Trans(back, proof))
                     } else {
@@ -225,7 +221,7 @@ impl Lifter<'_> {
                     self.collision(node, &dependencies, false)
                 }
                 ResolvedNCommand::Function(function) => {
-                    let evidence = self.evidence(&dependencies, 2);
+                    let evidence = self.evidence(node, block, 2)?;
                     let column = if node.table == function.name {
                         None
                     } else {
@@ -236,7 +232,7 @@ impl Lifter<'_> {
                             .unwrap_or(function);
                         let expr = &original.merge.as_ref().unwrap().result;
                         let actions = [ResolvedAction::Expr(expr.span(), expr.clone())];
-                        Some(self.column(&actions, block, node, &dependencies)?)
+                        Some(self.column(&actions, block, node)?)
                     };
                     Ok(self.add(RawProof::MergeHead(
                         function.name.clone(),
@@ -247,10 +243,10 @@ impl Lifter<'_> {
                     )))
                 }
                 ResolvedNCommand::NormRule { rule } => {
-                    let (premises, count) = self.premises(rule, &dependencies)?;
-                    let bridges = self.evidence(&dependencies, count);
+                    let (premises, count) = self.premises(rule, node, block)?;
+                    let bridges = self.evidence(node, block, count)?;
                     let original = self.rules.get(rule.name.as_str()).copied().unwrap_or(rule);
-                    let column = self.column(&original.head.0, block, node, &dependencies)?;
+                    let column = self.column(&original.head.0, block, node)?;
                     Ok(self.add(RawProof::Rule(
                         rule.name.clone(),
                         premises,
@@ -263,19 +259,14 @@ impl Lifter<'_> {
                     let conclusion = if self.graph.functions[&node.table].decl.role.is_global() {
                         HeadConclusion::Binding
                     } else {
-                        HeadConclusion::Column(self.column(
-                            from_ref(original),
-                            block,
-                            node,
-                            &dependencies,
-                        )?)
+                        HeadConclusion::Column(self.column(from_ref(original), block, node)?)
                     };
-                    let bridges = self.evidence(&dependencies, 0);
+                    let bridges = self.evidence(node, block, 0)?;
                     Ok(self.add(RawProof::Action(*action, bridges, conclusion)))
                 }
                 ResolvedNCommand::CoreActions(actions) => {
-                    let column = self.column(&actions.0, block, node, &dependencies)?;
-                    let bridges = self.evidence(&dependencies, 0);
+                    let column = self.column(&actions.0, block, node)?;
+                    let bridges = self.evidence(node, block, 0)?;
                     Ok(self.add(RawProof::Action(
                         *action,
                         bridges,
@@ -290,22 +281,33 @@ impl Lifter<'_> {
         }
     }
 
-    fn evidence(&self, dependencies: &[(&Derivation, RawProofId)], count: usize) -> HeadEvidence {
+    /// The global bindings a firing read, and its other premises from
+    /// position `count` on.
+    fn evidence(
+        &self,
+        node: &Derivation,
+        block: &Block,
+        count: usize,
+    ) -> Result<HeadEvidence, Error> {
         let mut evidence = HeadEvidence::default();
-        for (index, &(row, proof)) in dependencies.iter().enumerate() {
-            if self.graph.functions[&row.table].decl.role.is_global() {
-                let name = self
-                    .graph
-                    .backend
-                    .base_values()
-                    .unwrap::<S>(row.row[0])
-                    .to_string();
-                evidence.globals.push((name, proof));
+        for (index, premise) in node.premises.iter().enumerate() {
+            let Some(premise) = premise else {
+                continue;
+            };
+            let proof = self.lifted[premise.0];
+            let read = block.reads.get(index).filter(|_| index < node.reads);
+            if let Some(read) = read
+                && self.graph.functions[&read.table].decl.role.is_global()
+            {
+                let Some(Expr::Lit(_, Literal::String(name))) = read.row.first() else {
+                    return Err(fail("a global is read by a computed name"));
+                };
+                evidence.globals.push((name.clone(), proof));
             } else if index >= count {
                 evidence.bridges.push(proof);
             }
         }
-        evidence
+        Ok(evidence)
     }
 
     fn collision(
@@ -314,26 +316,17 @@ impl Lifter<'_> {
         premises: &[(&Derivation, RawProofId)],
         parent: bool,
     ) -> Result<RawProofId, Error> {
-        let (old, old_proof) = premises[0];
-        let (new, new_proof) = premises[1];
-        let old_value = *old.row.last().unwrap();
-        let new_value = *new.row.last().unwrap();
-        let ((hi, hi_proof), (lo, lo_proof)) = if old_value > new_value {
-            ((old, old_proof), (new, new_proof))
-        } else {
-            ((new, new_proof), (old, old_proof))
-        };
-        if node.table == old.table && node.site > 0 {
-            return Ok(lo_proof);
+        if node.site > 0 {
+            return Err(fail("a collision keeps one of its rows"));
         }
-        assert_eq!(node.row[0], *hi.row.last().unwrap());
-        assert_eq!(node.row[1], *lo.row.last().unwrap());
+        let (old, new) = (premises[0].1, premises[1].1);
+        let (hi, lo) = if node.swapped { (new, old) } else { (old, new) };
         Ok(if parent {
-            let back = self.sym(hi_proof);
-            self.add(RawProof::Trans(back, lo_proof))
+            let back = self.sym(hi);
+            self.add(RawProof::Trans(back, lo))
         } else {
-            let back = self.sym(lo_proof);
-            self.add(RawProof::Trans(hi_proof, back))
+            let back = self.sym(lo);
+            self.add(RawProof::Trans(hi, back))
         })
     }
 
@@ -342,7 +335,6 @@ impl Lifter<'_> {
         actions: &[ResolvedAction],
         block: &Block,
         node: &Derivation,
-        dependencies: &[(&Derivation, RawProofId)],
     ) -> Result<usize, Error> {
         let sites = self.sites.entry(block.command).or_insert_with(|| {
             let mut next = 0;
@@ -363,33 +355,52 @@ impl Lifter<'_> {
             HeadPosition::Built => HeadProof::Canonical,
             HeadPosition::Guest => HeadProof::GuestView,
             HeadPosition::Set => HeadProof::Canonical,
-            HeadPosition::Union => {
-                let (lhs, rhs) = union_inputs(self.graph, block, node.site, dependencies)?;
-                if lhs >= rhs {
-                    HeadProof::EdgeFromLhs
-                } else {
-                    HeadProof::EdgeFromRhs
-                }
-            }
+            HeadPosition::Union if node.swapped => HeadProof::EdgeFromRhs,
+            HeadPosition::Union => HeadProof::EdgeFromLhs,
             HeadPosition::Call => unreachable!(),
         };
         Ok(run.column(proof))
     }
 
-    fn value_witness(&mut self, value: Value, sort: &ArcSort) -> Option<RawProofId> {
+    /// The plain value a firing matched in `column`, as a term that needs no
+    /// proof. `None` for sorts whose values are equality classes.
+    fn value_witness(
+        &mut self,
+        node: &Derivation,
+        block: &Block,
+        column: &Expr,
+        sort: &ArcSort,
+    ) -> Option<RawProofId> {
         if sort.is_eq_sort() || sort.is_eq_container_sort() {
             return None;
         }
-        let term = RootExtractor::new()
-            .extract(self.graph, &mut self.raw.term_dag, value, sort)
-            .expect("base values and base containers reconstruct without equality lookup");
+        let term = match column {
+            Expr::Lit(_, literal) => self.raw.term_dag.lit(literal.clone()),
+            Expr::Var(_, name) => {
+                let position = block
+                    .vars
+                    .iter()
+                    .position(|var| var == name)
+                    .expect("a firing records the plain values its query binds");
+                RootExtractor::new()
+                    .extract(
+                        self.graph,
+                        &mut self.raw.term_dag,
+                        node.vars[position],
+                        sort,
+                    )
+                    .expect("base values and base containers reconstruct without equality lookup")
+            }
+            Expr::Call(..) => unreachable!("lowered query atoms are flat"),
+        };
         Some(self.add(RawProof::Fiat(term, term)))
     }
 
     fn premises(
         &mut self,
         rule: &ResolvedRule,
-        dependencies: &[(&Derivation, RawProofId)],
+        node: &Derivation,
+        block: &Block,
     ) -> Result<(Vec<RawProofId>, usize), Error> {
         let mut calls = HashMap::default();
         let mut anchors: HashMap<String, RawProofId> = HashMap::default();
@@ -418,15 +429,18 @@ impl Lifter<'_> {
                 let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
                     unreachable!()
                 };
-                let (row, proof) = dependencies[consumed];
-                assert_eq!(row.table, function.name);
+                let read = &block.reads[consumed];
+                assert_eq!(read.table, function.name);
+                let proof = node.premises[consumed]
+                    .map(|premise| self.lifted[premise.0])
+                    .ok_or_else(|| fail("a matched row has no derivation"))?;
                 consumed += 1;
                 calls.insert(expr.to_string(), proof);
-                outputs.insert(expr.to_string(), *row.row.last().unwrap());
+                outputs.insert(expr.to_string(), read.row.last().unwrap());
                 if !function.role.is_global() {
                     for (index, arg) in args.iter().enumerate() {
                         let projected = self
-                            .value_witness(row.row[index], &function.input[index])
+                            .value_witness(node, block, &read.row[index], &function.input[index])
                             .unwrap_or_else(|| self.add(RawProof::Proj(proof, index)));
                         anchors.entry(arg.to_string()).or_insert(projected);
                         if let ResolvedExpr::Var(_, var) = arg {
@@ -453,7 +467,7 @@ impl Lifter<'_> {
             };
             let proof = calls[&expr.to_string()];
             let witness = if let Some(base) =
-                self.value_witness(outputs[&expr.to_string()], function.output())
+                self.value_witness(node, block, outputs[&expr.to_string()], function.output())
             {
                 base
             } else if function.subtype == FunctionSubtype::Constructor || function.role.is_global()
@@ -625,80 +639,4 @@ impl Lifter<'_> {
             }
         })
     }
-}
-
-fn bind(expr: &Expr, value: Value, values: &mut HashMap<String, Value>) {
-    if let Expr::Var(_, name) = expr {
-        values.insert(name.clone(), value);
-    }
-}
-
-fn union_inputs(
-    graph: &EGraph,
-    block: &Block,
-    site: usize,
-    dependencies: &[(&Derivation, RawProofId)],
-) -> Result<(Value, Value), Error> {
-    let mut values = HashMap::default();
-    let mut read = 0;
-    for fact in &block.query {
-        if let Fact::Eq(_, output, Expr::Call(_, table, args)) = fact
-            && graph.functions.contains_key(table)
-        {
-            let row = &dependencies[read].0.row;
-            read += 1;
-            for (arg, &value) in args.iter().zip(row) {
-                bind(arg, value, &mut values);
-            }
-            bind(output, *row.last().unwrap(), &mut values);
-        }
-    }
-    for _ in 0..block.query.len() {
-        for fact in &block.query {
-            if let Fact::Eq(_, left @ Expr::Var(_, l), right @ Expr::Var(_, r)) = fact
-                && let Some(value) = values.get(l).or_else(|| values.get(r)).copied()
-            {
-                bind(left, value, &mut values);
-                bind(right, value, &mut values);
-            }
-        }
-    }
-    let mut at = 0;
-    for action in &block.actions {
-        match action {
-            Action::Let(_, name, Expr::Call(_, function, _)) if function.starts_with("intern-") => {
-                values.insert(name.clone(), *dependencies[read].0.row.last().unwrap());
-                read += 1;
-                at += 1;
-            }
-            Action::Let(_, name, Expr::Call(_, function, _))
-                if graph
-                    .functions
-                    .get(function)
-                    .is_some_and(|function| function.decl.role.is_global()) =>
-            {
-                values.insert(name.clone(), *dependencies[read].0.row.last().unwrap());
-                read += 1;
-            }
-            Action::Let(_, name, Expr::Var(_, old)) => {
-                if let Some(value) = values.get(old).copied() {
-                    values.insert(name.clone(), value);
-                }
-            }
-            Action::Set(_, _, args, _) => {
-                if at == site {
-                    if let [Expr::Call(_, name, endpoints)] = args.as_slice()
-                        && name == "ordering-max"
-                        && let [Expr::Var(_, left), Expr::Var(_, right)] = endpoints.as_slice()
-                    {
-                        return Ok((values[left], values[right]));
-                    }
-                    return Err(fail("union record does not name ordered endpoints"));
-                }
-                at += 1;
-            }
-            _ => {}
-        }
-    }
-    Err(fail("union record is outside its lowered block"))
 }

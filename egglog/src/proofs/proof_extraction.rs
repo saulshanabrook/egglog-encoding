@@ -105,8 +105,8 @@ impl EGraph {
         if view.func_type.outputs.is_empty() {
             return Err(ProveExistsError::RequiresConstructor);
         }
-        // The view row is `[children…, value, proof]`; the proof is the last column.
-        let proof_index = view.func_type.input.len() + view.func_type.outputs.len() - 1;
+        // The view row is `[children…, value, firing, index]`.
+        let index = view.func_type.input.len() + view.func_type.outputs.len() - 1;
 
         // Pick the lexicographically-smallest row as the witness rather than the
         // first row in storage iteration order. This keeps extracted existence
@@ -117,11 +117,11 @@ impl EGraph {
                 best_row = Some(row.vals.to_vec());
             }
         });
-        let proof_value = best_row.map(|row| row[proof_index]).ok_or_else(|| {
-            ProveExistsError::QueryDidNotMatch {
+        let evidence = best_row
+            .map(|row| (row[index - 1], row[index]))
+            .ok_or_else(|| ProveExistsError::QueryDidNotMatch {
                 constructor: named.clone(),
-            }
-        })?;
+            })?;
 
         let container_normalizers = self
             .type_info
@@ -151,7 +151,7 @@ impl EGraph {
             .as_ref()
             .unwrap_or_else(|| panic!("no recorded provenance to prove {named} from"));
         let (raw, roots) = registry
-            .extract(self, &[proof_value])
+            .extract(self, &[evidence])
             .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"));
         let (mut proof_store, roots) = raw.lift_with(
             &self.proof_check_program,
