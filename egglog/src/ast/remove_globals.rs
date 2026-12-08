@@ -195,6 +195,9 @@ impl GlobalRemover<'_> {
                     }
                 }
                 rule.head.visit_vars(&mut |_, var| mention(var));
+                if bound.is_empty() {
+                    return vec![GenericNCommand::NormRule { rule }];
+                }
                 let reads: Vec<ResolvedFact> = bound
                     .values()
                     .map(|(global, local)| {
