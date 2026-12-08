@@ -1,18 +1,15 @@
-//! Construct raw extraction certificates from typed ground terms.
+//! Construct extraction certificates from typed ground terms.
 //!
-//! Lookup finds view and union-find evidence. The ordinary lifter decodes that
-//! evidence before construction, so container witnesses can be identified.
-//! A memoized traversal resolves deferred containers and produces raw proofs;
-//! the ordinary lifter then resumes its decoded arena for the completed proofs.
+//! Lookup finds view and union-find evidence, and lifting proves it. A
+//! memoized traversal then composes those proofs, resolving deferred
+//! containers once an enclosing witness identifies them.
 
 use std::iter::once;
 
-use super::ground_evidence::{Proofs, RawEquality};
+use super::ground_evidence::Proofs;
 use super::proof_checker::gather_global_actions;
 use super::proof_container_rebuild::rebuild_container_value_rec;
-use super::proof_format::{
-    ProofId, ProofStore, RawProof, RawProofId, RawProofStore, RecordedProofs,
-};
+use super::proof_format::{ProofId, ProofStore, RecordedProofs};
 use super::provenance_extraction::Evidence;
 use crate::extract::find_canonical;
 use crate::*;
@@ -28,7 +25,7 @@ pub(super) enum RowKind {
 }
 
 /// Existing row evidence and its optional connection to the current leader.
-/// `P` is a row's stored evidence before import and a raw equality afterwards.
+/// `P` is a row's stored evidence before import and its proof afterwards.
 #[derive(Clone, Copy)]
 pub(super) struct Row<P = Evidence> {
     pub(super) kind: RowKind,
@@ -50,6 +47,11 @@ pub(super) struct Node<P = Evidence> {
 
 pub(super) fn fail(message: impl Into<String>) -> Error {
     Error::ExtractError(message.into())
+}
+
+/// The proof store of a request that proves nothing.
+fn empty_store() -> ProofStore {
+    ProofStore::new(TermDag::default(), Default::default(), Default::default())
 }
 
 /// Reject container roots, including containers whose values have stored evidence.
@@ -217,15 +219,14 @@ impl EGraph {
             memo: vec![None; typed.size()],
         };
         let input = builder.finish(roots[0], None)?;
-        let mut raw_proofs = vec![input.proof];
+        let mut equalities = Vec::with_capacity(outputs.len());
         for &id in &roots[1..] {
             let right = builder.finish(id, None)?;
             let back = builder.proofs.sym(right);
-            raw_proofs.push(builder.proofs.trans(input, back).proof);
+            equalities.push(builder.proofs.trans(input, back));
         }
-        let (store, mut proof_ids) = builder.proofs.lift(&raw_proofs, None);
-        proof_ids.remove(0);
-        self.finish_ground_proofs(store, proof_ids)
+        let store = builder.proofs.finish(&equalities, None);
+        self.finish_ground_proofs(store, equalities)
     }
 
     /// Prove the existence of each supplied ground term, with shared evidence.
@@ -239,13 +240,11 @@ impl EGraph {
         terms: &TermDag,
         roots: &[(TermId, ArcSort)],
     ) -> Result<(ProofStore, Vec<ProofId>), Error> {
-        let (store, roots) = if roots.is_empty() {
-            // Keep the empty-request validation/lifting behavior unchanged.
-            self.record_existing_terms(terms, roots)?.lift(self, None)
-        } else {
-            let (proofs, roots) = self.compose_existing_terms(terms, roots)?;
-            proofs.lift(&roots, None)
-        };
+        if roots.is_empty() {
+            return Ok((empty_store(), Vec::new()));
+        }
+        let (proofs, roots) = self.compose_existing_terms(terms, roots)?;
+        let store = proofs.finish(&roots, None);
         self.finish_ground_proofs(store, roots)
     }
 
@@ -259,22 +258,22 @@ impl EGraph {
         if roots.is_empty() {
             return Ok(RecordedProofs {
                 program_len: self.proof_check_program.len(),
-                raw: RawProofStore::default(),
+                store: empty_store(),
                 roots: Vec::new(),
-                normalizers: Default::default(),
-                value_heads: Default::default(),
+                conclusions: Vec::new(),
             });
         }
         let (proofs, roots) = self.compose_existing_terms(terms, roots)?;
         Ok(proofs.record(roots))
     }
 
-    /// Compose raw roots within the same request that decoded their row evidence.
-    fn compose_existing_terms<'program>(
+    /// Prove the existence of each root, about the checking program with its
+    /// queries flattened.
+    pub(super) fn compose_existing_terms<'program>(
         &'program self,
         terms: &TermDag,
         roots: &[(TermId, ArcSort)],
-    ) -> Result<(Proofs<'program>, Vec<RawProofId>), Error> {
+    ) -> Result<(Proofs<'program>, Vec<ProofId>), Error> {
         for (_, sort) in roots {
             require_non_container_root(sort)?;
         }
@@ -293,13 +292,13 @@ impl EGraph {
             proofs,
             memo: vec![None; typed.size()],
         };
-        let mut raw_proofs = Vec::with_capacity(roots.len());
+        let mut reflexive = Vec::with_capacity(roots.len());
         for root in roots {
             let exists = builder.finish(root, None)?;
             let back = builder.proofs.sym(exists);
-            raw_proofs.push(builder.proofs.trans(exists, back).proof);
+            reflexive.push(builder.proofs.trans(exists, back));
         }
-        Ok((builder.proofs, raw_proofs))
+        Ok((builder.proofs, reflexive))
     }
 
     fn finish_ground_proofs(
@@ -548,28 +547,20 @@ fn to_leader(
 /// Evidence for a typed node. Only containers may wait for a parent's witness.
 #[derive(Clone)]
 enum GroundProof {
-    Proof(RawEquality),
+    Proof(ProofId),
     Container {
         lhs: TermId,
         rhs: TermId,
-        arguments: Vec<RawEquality>,
+        arguments: Vec<ProofId>,
         /// Retains a completed certificate when the DAG shares this container.
-        proof: Option<RawEquality>,
+        proof: Option<ProofId>,
     },
 }
 
 impl GroundProof {
-    /// The evaluated source term and its leader term.
-    fn endpoints(&self) -> (TermId, TermId) {
-        match self {
-            Self::Proof(proof) => (proof.lhs, proof.rhs),
-            Self::Container { lhs, rhs, .. } => (*lhs, *rhs),
-        }
-    }
-
     /// Ordinary certificates available to a primitive consuming this node.
     /// A temporary container contributes element evidence without claiming existence.
-    fn arguments(&self) -> &[RawEquality] {
+    fn arguments(&self) -> &[ProofId] {
         match self {
             Self::Proof(proof) => std::slice::from_ref(proof),
             Self::Container { arguments, .. } => arguments,
@@ -577,16 +568,24 @@ impl GroundProof {
     }
 }
 
-/// Memoized construction over the typed DAG and decoded row evidence.
+/// Memoized construction over the typed DAG and the proofs of its rows.
 struct GroundProofs<'terms, 'program> {
     terms: &'terms TypedTermDag,
-    nodes: &'terms [Node<RawEquality>],
+    nodes: &'terms [Node<ProofId>],
     proofs: Proofs<'program>,
     memo: Vec<Option<GroundProof>>,
 }
 
 impl GroundProofs<'_, '_> {
-    /// Return a node's raw proof or a container recipe awaiting enclosing evidence.
+    /// The evaluated source term of a node and its leader term.
+    fn endpoints(&self, proof: &GroundProof) -> (TermId, TermId) {
+        match proof {
+            GroundProof::Proof(proof) => (self.proofs.lhs(*proof), self.proofs.rhs(*proof)),
+            GroundProof::Container { lhs, rhs, .. } => (*lhs, *rhs),
+        }
+    }
+
+    /// Return a node's proof or a container recipe awaiting enclosing evidence.
     fn build(&mut self, id: TermId) -> Result<GroundProof, Error> {
         if let Some(proof) = &self.memo[id] {
             return Ok(proof.clone());
@@ -594,27 +593,21 @@ impl GroundProofs<'_, '_> {
         let term = self.terms.get(id).clone();
         let mut result = match term {
             TypedTerm::Lit(literal) => {
-                let term = self.proofs.term_dag.lit(literal);
-                GroundProof::Proof(self.proofs.add(RawProof::Fiat(term, term), term, term))
+                let term = self.proofs.store.term_dag.lit(literal);
+                GroundProof::Proof(self.proofs.fiat(term))
             }
             TypedTerm::App(ResolvedCall::Primitive(primitive), children) => {
                 let children = children
                     .into_iter()
                     .map(|id| self.build(id))
                     .collect::<Result<Vec<_>, _>>()?;
-                let left = children
-                    .iter()
-                    .map(|proof| proof.endpoints().0)
-                    .collect::<Vec<_>>();
-                let right = children
-                    .iter()
-                    .map(|proof| proof.endpoints().1)
-                    .collect::<Vec<_>>();
+                let (left, right): (Vec<_>, Vec<_>) =
+                    children.iter().map(|proof| self.endpoints(proof)).unzip();
                 let validate = primitive.validator().expect("lookup requires validators");
-                let lhs = validate(&mut self.proofs.term_dag, &left).ok_or_else(|| {
+                let lhs = validate(&mut self.proofs.store.term_dag, &left).ok_or_else(|| {
                     fail(format!("primitive {} failed validation", primitive.name()))
                 })?;
-                let rhs = validate(&mut self.proofs.term_dag, &right).ok_or_else(|| {
+                let rhs = validate(&mut self.proofs.store.term_dag, &right).ok_or_else(|| {
                     fail(format!(
                         "primitive {} failed validation at leaders",
                         primitive.name()
@@ -653,22 +646,24 @@ impl GroundProofs<'_, '_> {
                         RowKind::Output(column) => self.proofs.project(row.proof, column),
                         RowKind::Global => {
                             let source = self.proofs.globals[global_name(self.terms, &children)?];
-                            if row.proof.rhs == source {
+                            let (lhs, rhs) =
+                                (self.proofs.lhs(row.proof), self.proofs.rhs(row.proof));
+                            if rhs == source {
                                 self.proofs.sym(row.proof)
-                            } else if row.proof.lhs == source {
+                            } else if lhs == source {
                                 let back = self.proofs.sym(row.proof);
                                 self.proofs.trans(row.proof, back)
                             } else {
                                 let evidence = self.proofs.dependencies(&[row.proof]);
                                 self.proofs
-                                    .equality(source, row.proof.lhs, &evidence)
+                                    .equality(source, lhs, &evidence)
                                     .ok_or_else(|| fail("global view has no source connector"))?
                             }
                         }
                     }
                 } else {
                     let term = self.proofs.globals[global_name(self.terms, &children)?];
-                    self.proofs.add(RawProof::Fiat(term, term), term, term)
+                    self.proofs.fiat(term)
                 };
                 GroundProof::Proof(proof)
             }
@@ -686,7 +681,7 @@ impl GroundProofs<'_, '_> {
 
     /// Complete a node's certificate. Deferred containers require an enclosing
     /// witness; successful certificates are shared by later uses of that node.
-    fn finish(&mut self, id: TermId, witness: Option<RawEquality>) -> Result<RawEquality, Error> {
+    fn finish(&mut self, id: TermId, witness: Option<ProofId>) -> Result<ProofId, Error> {
         match self.build(id)? {
             GroundProof::Proof(proof)
             | GroundProof::Container {

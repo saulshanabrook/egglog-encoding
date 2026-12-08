@@ -93,6 +93,19 @@ impl HeadRun {
             .unwrap_or_else(|| panic!("a {:?} position holds no {proof:?}", self.position));
         self.first + offset
     }
+
+    /// The column holding the proof of the row this position writes.
+    /// `swapped` says a `union`'s right operand was the row's key.
+    pub(crate) fn row(self, swapped: bool) -> usize {
+        let proof = match self.position {
+            HeadPosition::Built | HeadPosition::Set => HeadProof::Canonical,
+            HeadPosition::Guest => HeadProof::GuestView,
+            HeadPosition::Union if swapped => HeadProof::EdgeFromRhs,
+            HeadPosition::Union => HeadProof::EdgeFromLhs,
+            HeadPosition::Call => panic!("a call writes no row"),
+        };
+        self.column(proof)
+    }
 }
 
 /// The ordered proof conclusions of a normalized source head.
@@ -244,12 +257,15 @@ impl HeadPlan {
         );
         HeadPlan { lowering, layout }
     }
-    pub(crate) fn sites(&self) -> Vec<(HeadRun, HeadPosition)> {
+
+    /// The columns of the head's `index`th position that writes a row.
+    pub(crate) fn write(&self, index: usize) -> Option<HeadRun> {
         self.layout
             .runs
             .iter()
-            .map(|run| (*run, run.position))
-            .collect()
+            .filter(|run| run.position != HeadPosition::Call)
+            .nth(index)
+            .copied()
     }
 
     pub(crate) fn source_position(
@@ -330,6 +346,7 @@ pub(crate) struct HeadWalk {
 
 impl HeadWalk {
     /// How far into the head this walk got.
+    #[cfg(test)]
     pub(crate) fn reaches(&self) -> usize {
         self.next_action
     }
@@ -469,13 +486,7 @@ impl<'a> Firing<'a> {
             return sym(store, connector);
         }
         let term = self.walk.bindings[&var.name];
-        store.push_shared_proof(
-            SynthKey::Fiat(term, term),
-            Proof {
-                proposition: Proposition::new(term, term),
-                justification: Justification::Fiat,
-            },
-        )
+        store.fiat(term, term)
     }
 
     /// Carry on from `walk`, which an earlier row of this firing left behind.
@@ -500,12 +511,9 @@ impl<'a> Firing<'a> {
         &self.walk.proofs
     }
 
-    /// The proof the e-graph stored in the column `raw` names.
-    pub(crate) fn column(&mut self, store: &mut ProofBuilder<'_>, raw: i64) -> ProofId {
+    /// The proof the head's lowering produces at `column`.
+    pub(crate) fn column(&mut self, store: &mut ProofBuilder<'_>, column: usize) -> ProofId {
         let rule_name = self.rule_name;
-        let column = usize::try_from(raw).unwrap_or_else(|_| {
-            panic!("rule {rule_name} proof was emitted without a column ({raw})")
-        });
         self.fill(store);
         self.walk
             .proofs
@@ -800,7 +808,7 @@ impl<'a> Firing<'a> {
             self.push(proof, Some(id));
             return id;
         }
-        let column = self.walk.proofs.len() as i64;
+        let column = self.walk.proofs.len();
         let firing = *self
             .walk
             .firing
@@ -980,7 +988,8 @@ pub(super) fn trans(store: &mut ProofBuilder<'_>, left: ProofId, right: ProofId)
 }
 
 /// `Congr(base, child_index, child_proof)`: `base`'s right-hand side with the
-/// child at `child_index` rewritten by `child_proof`.
+/// child at `child_index` rewritten by `child_proof`. Panics unless
+/// `child_proof` starts at that child.
 pub(super) fn congr(
     store: &mut ProofBuilder<'_>,
     base: ProofId,
@@ -990,6 +999,9 @@ pub(super) fn congr(
     let lhs = store.store.get(base).lhs();
     let base_rhs = store.store.get(base).rhs();
     let child_rhs = store.store.get(child_proof).rhs();
+    store
+        .store
+        .assert_congr_starts_at_child(base_rhs, child_index, child_proof);
     let rhs = store
         .store
         .replace_term_child(base_rhs, child_index, child_rhs);

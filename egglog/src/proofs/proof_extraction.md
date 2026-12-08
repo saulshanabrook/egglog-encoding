@@ -45,26 +45,26 @@ custom function, or global. The printed `:internal-role` annotation preserves
 this distinction during desugared replay. Sorts and primitives come from the same
 environment.
 
-### Looking up values and decoding evidence
+### Looking up values and proving evidence
 
 [ground lookup](super::ground) looks up each typed node's canonical value and any view or union-find
 proof. The returned vector has one entry per typed-DAG node, indexed by its
 `TermId`, including non-root children. Missing rows and roots with different
 values are errors. Lookup adds no e-graph rows.
 
-The ordinary lifter then decodes the imported proofs and their dependencies.
+The ordinary lifter then proves the imported rows and their dependencies.
 Their conclusions identify the evidence available for composition, including
 containers appearing before a row was rebuilt. A rule-derived container can
-have elements determined by the rule substitution, so its raw proof alone does
-not spell out that witness. This decoding uses the existing lifter; evidence
-search and ground-term construction remain in [ground lookup](super::ground) and [ground evidence](super::ground_evidence).
+have elements determined by the rule substitution, which only the lifted
+proof spells out. Evidence search and ground-term construction remain in
+[ground lookup](super::ground) and [ground evidence](super::ground_evidence).
 
-### Constructing raw proofs
+### Constructing proofs
 
-A memoized recursive traversal returns either an ordinary raw proof or a deferred
-container recipe. Constructor proofs combine existing row evidence and child
+A memoized recursive traversal returns either a proof or a deferred container
+recipe. Constructor proofs combine existing row evidence and child
 certificates using symmetry, transitivity, and congruence. Custom function
-results use raw projections. Globals recover their source connector from the
+results use projections. Globals recover their source connector from the
 imported evidence.
 
 For a constructor `F(b)`, suppose the child certificate is `b = a`, the view
@@ -74,7 +74,7 @@ the reverse of `t = leader` produce `e = t`.
 
 Resolved primitive validators compute the endpoint terms used during
 construction. For example, `vec-get(root(), 0)` selects an element from the
-decoded function output; its certificate comes from existing evidence and
+function's output; its certificate comes from existing evidence and
 projections. A temporary container can also be evaluated without asserting its
 existence: `vec-length(vec-of(a))` needs a proof of the resulting literal.
 Container-producing operations retain their argument certificates until an
@@ -90,11 +90,11 @@ available when another primitive consumes that same container.
 
 A witness may name either the requested container or its canonical form.
 Historical witnesses are sought in the supplied evidence's dependencies. With
-a witness of the requested container, construction uses the same raw operations
-as runtime rebuilding: `CongrAll` applies element equalities throughout nested
-containers, and `ContainerNormalize` canonicalizes the result. With a witness
-of the canonical container, positional congruence restores the requested
-elements. Equal vector elements retain their separate positions.
+a witness of the requested container, construction takes the same steps as
+runtime rebuilding: congruence applies element equalities throughout nested
+containers, and container normalization canonicalizes the result. With a
+witness of the canonical container, positional congruence restores the
+requested elements. Equal vector elements retain their separate positions.
 
 For example, rebuilding `set-of(A, B)` to `set-of(A)` retains the original
 container witness and its equality to the rebuilt value. That evidence can
@@ -103,7 +103,6 @@ supply the discarded occurrences. Missing evidence produces an extraction
 error; constructing an interned container value is not an existence proof.
 
 Container roots are rejected, including calls with an empty output list. Every
-accepted root therefore produces an ordinary raw proof. The completed roots
-are passed to the ordinary lifter, then checked before and after simplification.
-Neither the raw proof operations nor the public proof format gains a deferred
-container or primitive case.
+accepted root therefore produces an ordinary proof. The completed roots are
+lifted through flattening, then checked before and after simplification. The
+public proof format gains no deferred container or primitive case.

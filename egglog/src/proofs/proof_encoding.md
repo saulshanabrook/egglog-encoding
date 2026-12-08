@@ -23,12 +23,13 @@ runs independently when proofs are disabled.
 - [`provenance`] instruments the resulting tables and rules. It records each
   firing of a rule, command, or merge with the rows it read, and marks every
   row with the firing that wrote it.
-- [`congruence_provenance`] interprets those derivations. Compression becomes
-  transitivity, collisions become symmetry and transitivity, and rebuilding
-  becomes congruence. Source actions and rules provide the remaining axioms.
-- [`congruence_lifting`] reconstructs source terms and rule substitutions,
-  giving a proof about the flattened program. [`flatten::lift`] restores the
-  original nested premises.
+- [`congruence_provenance`] runs that instrumentation on the lowered program
+  and keeps what the congruence pass says a firing of each action list means.
+- [`congruence_lifting`] interprets the recorded derivations as proofs about
+  the flattened program. Compression becomes transitivity, collisions become
+  symmetry and transitivity, and rebuilding becomes congruence. Source actions
+  and rules provide the remaining axioms, with their terms and substitutions
+  reconstructed. [`flatten::lift`] restores the original nested premises.
 - [`proof_extraction`] and the ground-query APIs return proofs in the existing
   format. The independent [`proof_checker`] checks them against the source.
 

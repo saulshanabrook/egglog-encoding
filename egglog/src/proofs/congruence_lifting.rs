@@ -1,34 +1,34 @@
 #![doc = include_str!("congruence_lifting.md")]
 
-use super::proof_format::HeadConclusion;
-
 use super::{
-    flatten::{flat_body, lift as lift_flattening},
+    flatten::flat_body,
+    ground::fail,
     proof_checker::{
         ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
         is_container_side_condition,
     },
-    proof_encoding_helpers::{body_exprs, holds_sort, recomputable_premises},
+    proof_encoding_helpers::{body_expr_index, body_exprs, holds_sort, recomputable_premises},
+    proof_extractor::RootExtractor,
     proof_format::{
-        Justification, Proof, ProofId, ProofStore, Proposition, RawProof, RawProofId,
-        RawProofStore, RecordedProofs,
+        HeadConclusion, Justification, Proof, ProofId, ProofStore, Proposition, RecordedProofs,
     },
     proof_head::{Firing, HeadPlan, HeadWalk, sym},
+    provenance::ActionList,
+    provenance_extraction::{Derivation, Derivations},
 };
 use crate::{
-    EGraph, ResolvedCall, Term, TermDag, TermId,
+    ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId,
     ast::{
-        FunctionSubtype, GenericAction, ResolvedAction, ResolvedExpr, ResolvedFact,
-        ResolvedNCommand, ResolvedRule,
+        Expr, FunctionSubtype, GenericAction, Literal, ResolvedAction, ResolvedExpr, ResolvedFact,
+        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
     },
-    typechecking::PrimitiveValidator,
+    congruence::Origin,
     util::{HEntry, HashMap, HashSet, IEntry, IndexMap},
 };
-use egglog_numeric_id::DenseIdMap;
 use std::rc::Rc;
 use std::slice::from_ref;
 
-/// The recorded source position of a proof being lifted. All references are
+/// Where the source program states a head conclusion. All references are
 /// valid only during the visitor call; the proof store retains no positions.
 pub enum ProofOrigin<'a> {
     /// A term built by a global action. `path` starts with its original operand
@@ -53,49 +53,27 @@ pub enum ProofOrigin<'a> {
     },
 }
 
-/// Receives source positions after the proof DAG is complete, before temporary
-/// lifting state is discarded. Global inputs follow action order and precede rule heads;
-/// rule conclusions follow proof-ID order. IDs remain valid in the returned store.
+/// Receives the source position of each head conclusion a set of proofs
+/// depends on, once those proofs are complete. Global inputs follow action
+/// order and precede rule heads; rule conclusions follow proof-ID order.
 pub type ProofVisitor<'a> = dyn FnMut(&ProofStore, ProofId, ProofOrigin<'_>) + 'a;
 
-impl RawProofStore {
-    /// Decode raw roots in the supplied order, optionally visiting source origins.
-    /// Panics if a root or its proof is invalid for `program`.
-    pub(super) fn lift_with(
-        &self,
-        program: &[ResolvedNCommand],
-        roots: &[RawProofId],
-        normalizers: HashMap<String, PrimitiveValidator>,
-        value_heads: HashSet<String>,
-        visit: Option<&mut ProofVisitor<'_>>,
-    ) -> (ProofStore, Vec<ProofId>) {
-        ProofStore::lift(program, self, roots, normalizers, value_heads, visit)
-    }
-}
-
 impl RecordedProofs {
-    /// Return unchecked, unsimplified proofs in root order, visiting their source positions.
-    /// The caller must check them; `graph` must preserve the command-history prefix at capture.
+    /// Return the unchecked, unsimplified proofs in root order, visiting the
+    /// source positions of their head conclusions. `graph` must preserve the
+    /// command-history prefix at capture.
     pub fn lift_with_visitor(
         &self,
         graph: &EGraph,
         visit: &mut ProofVisitor<'_>,
     ) -> (ProofStore, Vec<ProofId>) {
-        self.lift(graph, Some(visit))
-    }
-
-    pub(super) fn lift(
-        &self,
-        graph: &EGraph,
-        visit: Option<&mut ProofVisitor<'_>>,
-    ) -> (ProofStore, Vec<ProofId>) {
-        self.raw.lift_with(
-            &graph.proof_check_program[..self.program_len],
-            &self.roots,
-            self.normalizers.clone(),
-            self.value_heads.clone(),
+        visit_origins(
+            self.checking_program(graph),
+            &self.store,
+            &self.conclusions,
             visit,
-        )
+        );
+        (self.store.clone(), self.roots.clone())
     }
 }
 
@@ -126,7 +104,7 @@ pub(in crate::proofs) fn global_bindings(
     Ok(bindings)
 }
 
-/// Hash-consing state for one decoded proof arena, discarded after lifting.
+/// Hash-consing state for one proof arena, discarded after lifting.
 /// The maps travel together: firing IDs occur only in this synthesis memo.
 #[derive(Default)]
 pub(crate) struct Synthesis {
@@ -142,7 +120,7 @@ pub(crate) struct RuleFiringId(usize);
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum SynthKey {
     /// A rule head's own conclusion: its interned firing and proof column.
-    Rule(RuleFiringId, i64),
+    Rule(RuleFiringId, usize),
     Merge(String, ProofId, ProofId, usize),
     Action(usize, usize, Option<bool>),
     Sym(ProofId),
@@ -150,13 +128,16 @@ pub(crate) enum SynthKey {
     Congr(ProofId, usize, ProofId),
     /// A positional projection from an existing proof.
     Proj(ProofId, usize),
-    /// A premise the encoding stored no row for (see
-    /// [`recomputable_premises`]).
+    /// The canonicalization of a proof's container right-hand side.
+    Normalize(ProofId),
+    /// A fact that needs no premise.
     Fiat(TermId, TermId),
+    /// The marker standing for a container side condition's premise.
+    SideCondition,
 }
 
-/// Pair one proof arena with its temporary construction memo. Recursive bridge
-/// lifting receives this same pair; neither memo nor compact IDs enter proofs.
+/// Pair one proof arena with its temporary construction memo. Neither the
+/// memo nor its compact IDs enter proofs.
 pub(crate) struct ProofBuilder<'a> {
     pub(super) store: &'a mut ProofStore,
     pub(super) synthesis: &'a mut Synthesis,
@@ -225,10 +206,9 @@ impl ProofBuilder<'_> {
         self.store.normalize_step(result)
     }
 
-    /// Add a proof, sharing one node per distinct `key`. The e-graph
-    /// hash-conses its own proof rows, so proofs reconstructed during lifting
-    /// must be shared too — otherwise a subproof reached along several paths
-    /// becomes a fresh copy per path, and the proof unfolds into a tree.
+    /// Add a proof, sharing one node per distinct `key`. Otherwise a subproof
+    /// reached along several paths becomes a fresh copy per path, and the
+    /// proof unfolds into a tree.
     pub(super) fn push_shared_proof(&mut self, key: SynthKey, proof: Proof) -> ProofId {
         match self.synthesis.synthesized.entry(key) {
             HEntry::Occupied(entry) => *entry.get(),
@@ -299,6 +279,11 @@ impl ProofBuilder<'_> {
                 }
             },
         };
+        self.fiat(lhs, rhs)
+    }
+
+    /// `lhs = rhs` as a fact that needs no premise.
+    pub(super) fn fiat(&mut self, lhs: TermId, rhs: TermId) -> ProofId {
         self.push_shared_proof(
             SynthKey::Fiat(lhs, rhs),
             Proof {
@@ -306,6 +291,72 @@ impl ProofBuilder<'_> {
                 justification: Justification::Fiat,
             },
         )
+    }
+
+    /// `proof` followed by the canonicalization of its container right-hand
+    /// side, which a structural `Congr` chain cannot express.
+    pub(super) fn normalize(&mut self, proof: ProofId) -> ProofId {
+        let lhs = self.store.get(proof).lhs();
+        let rhs = self.store.get(proof).rhs();
+        let normalized = self.store.normalize_container(rhs);
+        self.push_shared_proof(
+            SynthKey::Normalize(proof),
+            Proof {
+                proposition: Proposition::new(lhs, normalized),
+                justification: Justification::ContainerNormalize { proof },
+            },
+        )
+    }
+
+    /// The premise of a container side condition. It proves nothing on its
+    /// own: `check_side_condition` re-evaluates the side condition against
+    /// the rule body, so its proposition is a placeholder.
+    pub(super) fn side_condition(&mut self) -> ProofId {
+        let placeholder = self
+            .store
+            .term_dag
+            .app("@side-condition".to_string(), vec![]);
+        self.push_shared_proof(
+            SynthKey::SideCondition,
+            Proof {
+                proposition: Proposition::new(placeholder, placeholder),
+                justification: Justification::Eval,
+            },
+        )
+    }
+
+    /// The head conclusions the proofs `roots` depend on: those of top-level
+    /// actions in action order, then those of rule heads in proof order.
+    pub(super) fn conclusions(&self, roots: &[ProofId]) -> Vec<(ProofId, HeadConclusion)> {
+        let mut reachable = HashSet::default();
+        let mut pending = roots.to_vec();
+        while let Some(proof) = pending.pop() {
+            if reachable.insert(proof) {
+                pending.extend(self.store.get(proof).justification().premises());
+            }
+        }
+        let mut conclusions: Vec<_> = self
+            .synthesis
+            .synthesized
+            .iter()
+            .filter_map(|(key, &proof)| {
+                let conclusion = match *key {
+                    SynthKey::Action(action, column, union) => HeadConclusion::Action {
+                        action,
+                        column,
+                        union,
+                    },
+                    SynthKey::Rule(_, column) => HeadConclusion::Rule { column },
+                    _ => return None,
+                };
+                reachable.contains(&proof).then_some((proof, conclusion))
+            })
+            .collect();
+        conclusions.sort_unstable_by_key(|&(proof, conclusion)| match conclusion {
+            HeadConclusion::Action { .. } => (false, Some(conclusion), proof),
+            HeadConclusion::Rule { .. } => (true, None, proof),
+        });
+        conclusions
     }
 }
 
@@ -315,790 +366,1076 @@ enum WalkKey {
     Action(usize),
 }
 
-pub(super) struct CongruenceLifter<'a> {
-    program: &'a [ResolvedNCommand],
-    globals: &'a HashMap<String, TermId>,
-    raw: &'a RawProofStore,
-    proof_id: &'a mut DenseIdMap<RawProofId, ProofId>,
-    rules: HashMap<&'a str, &'a ResolvedRule>,
-    actions: Vec<&'a ResolvedAction>,
-    head_plans: HashMap<String, Rc<HeadPlan>>,
-    flat_bodies: HashMap<String, Rc<[ResolvedFact]>>,
-    action_plans: HashMap<usize, Rc<HeadPlan>>,
-    /// The furthest replay of each firing, shared by all its proof columns.
-    head_walks: HashMap<WalkKey, HeadWalk>,
+/// The rows a head's actions looked up, which replaying the head needs.
+#[derive(Default)]
+struct HeadEvidence {
+    /// The view row each interned term found, in the order the head builds
+    /// the terms.
+    bridges: Vec<ProofId>,
+    /// The row binding each global the head reads, by the global's name.
+    globals: Vec<(String, ProofId)>,
 }
 
-impl<'a> CongruenceLifter<'a> {
-    fn keep_walk(&mut self, key: WalkKey, walk: HeadWalk) {
-        if self
-            .head_walks
-            .get(&key)
-            .is_none_or(|kept| kept.reaches() < walk.reaches())
-        {
-            self.head_walks.insert(key, walk);
-        }
+impl HeadEvidence {
+    /// A supply of the bridges after the first `taken`, for [`Firing::new`].
+    fn bridges_after<'e>(
+        &'e self,
+        taken: usize,
+    ) -> Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'e> {
+        let mut rest = self.bridges.iter().copied().skip(taken);
+        Box::new(move |_, _| rest.next())
     }
 
-    pub(super) fn new(
-        program: &'a [ResolvedNCommand],
-        globals: &'a HashMap<String, TermId>,
-        raw: &'a RawProofStore,
-        proof_id: &'a mut DenseIdMap<RawProofId, ProofId>,
-    ) -> Self {
-        let mut rules = HashMap::default();
-        for command in program {
-            if let ResolvedNCommand::NormRule { rule } = command {
-                rules.entry(rule.name.as_str()).or_insert(rule);
+    /// Each global's connector, from its term as written to the row binding it.
+    fn connectors(&self, proofs: &mut ProofBuilder<'_>) -> HashMap<String, ProofId> {
+        self.globals
+            .iter()
+            .map(|(name, proof)| (name.clone(), proofs.sym(*proof)))
+            .collect()
+    }
+}
+
+/// A rule's body after flattening, and which of its facts need no premise
+/// (see [`recomputable_premises`]).
+struct FlatBody {
+    facts: Vec<ResolvedFact>,
+    recomputable: Vec<bool>,
+}
+
+/// The rules of `program` by name.
+pub(super) fn rules_by_name(program: &[ResolvedNCommand]) -> HashMap<&str, &ResolvedRule> {
+    let mut rules = HashMap::default();
+    for command in program {
+        if let ResolvedNCommand::NormRule { rule } = command {
+            rules.entry(rule.name.as_str()).or_insert(rule);
+        }
+    }
+    rules
+}
+
+/// Lift derivations of a lowered program to proofs about `source` with its
+/// queries flattened. `source` is the program before flattening, global
+/// lowering, and congruence lowering.
+///
+/// `lists` are the lowered program's recorded action lists, `origins` says
+/// what a firing of each means, `globals` gives the term `source` binds each
+/// global to, and `graph` ran the lowered program. Returns the proof of each
+/// derivation, in order.
+pub(super) fn lift(
+    graph: &EGraph,
+    source: &[ResolvedNCommand],
+    lists: &[ActionList],
+    origins: &[Option<Origin>],
+    globals: &HashMap<String, TermId>,
+    derivations: &Derivations,
+    proofs: &mut ProofBuilder<'_>,
+) -> Result<Vec<ProofId>, Error> {
+    let mut lifter = Lifter {
+        graph,
+        lists,
+        origins,
+        globals,
+        derivations,
+        lifted: Vec::with_capacity(derivations.nodes.len()),
+        rules: rules_by_name(source),
+        functions: source
+            .iter()
+            .filter_map(|command| match command {
+                ResolvedNCommand::Function(function) => Some((function.name.as_str(), function)),
+                _ => None,
+            })
+            .collect(),
+        actions: gather_global_actions(source).collect(),
+        plans: HashMap::default(),
+        bodies: HashMap::default(),
+        walks: HashMap::default(),
+    };
+    for node in &derivations.nodes {
+        let proof = lifter.node(proofs, node)?;
+        lifter.lifted.push(proof);
+    }
+    Ok(lifter.lifted)
+}
+
+struct Lifter<'a> {
+    graph: &'a EGraph,
+    lists: &'a [ActionList],
+    origins: &'a [Option<Origin>],
+    globals: &'a HashMap<String, TermId>,
+    derivations: &'a Derivations,
+    /// The proof of each derivation lifted so far.
+    lifted: Vec<ProofId>,
+    rules: HashMap<&'a str, &'a ResolvedRule>,
+    functions: HashMap<&'a str, &'a ResolvedFunctionDecl>,
+    actions: Vec<&'a ResolvedAction>,
+    /// The plan of the source head each action list lowers, by the list's
+    /// number.
+    plans: HashMap<usize, Rc<HeadPlan>>,
+    bodies: HashMap<&'a str, Rc<FlatBody>>,
+    /// The furthest replay of each firing, shared by all its proof columns.
+    walks: HashMap<WalkKey, HeadWalk>,
+}
+
+impl<'a> Lifter<'a> {
+    /// The proof of the row `node` derives. Its premises are already lifted.
+    fn node(&mut self, proofs: &mut ProofBuilder<'_>, node: &Derivation) -> Result<ProofId, Error> {
+        let list = &self.lists[node.list];
+        let origins = self.origins;
+        let origin = origins[node.list]
+            .as_ref()
+            .ok_or_else(|| fail("a recorded write proves no equality"))?;
+        match origin {
+            Origin::Compress => {
+                let [first, second] = self.two_premises(node)?;
+                Ok(proofs.trans(first, second))
             }
-        }
-        Self {
-            program,
-            globals,
-            raw,
-            proof_id,
-            rules,
-            actions: gather_global_actions(program).collect(),
-            head_plans: HashMap::default(),
-            flat_bodies: HashMap::default(),
-            action_plans: HashMap::default(),
-            head_walks: HashMap::default(),
+            Origin::Rebuild { function, columns } => {
+                self.rebuild(proofs, node, list, function, columns)
+            }
+            Origin::ParentCollision => self.collision(proofs, node, true),
+            Origin::ViewCollision => self.collision(proofs, node, false),
+            Origin::Merge(function) => self.merge(proofs, node, list, function),
+            Origin::Rule { name, body } => self.rule(proofs, node, list, name, body),
+            Origin::Action(action) => self.action(proofs, node, list, *action),
         }
     }
 
-    /// The rules of the program before flattening, by name.
-    pub(super) fn rules(&self) -> &HashMap<&'a str, &'a ResolvedRule> {
-        &self.rules
+    /// The table holding the row `node` derives.
+    fn table(&self, node: &Derivation) -> &'a str {
+        &self.lists[node.list].writes[node.write].table
     }
 
-    fn action(&self, at: usize) -> &'a ResolvedAction {
-        self.actions.get(at).copied().unwrap_or_else(|| {
-            panic!(
-                "a fiat names global action {at}, but the program has {}",
-                self.actions.len()
-            )
+    /// The proofs of the first two rows `node` read.
+    fn two_premises(&self, node: &Derivation) -> Result<[ProofId; 2], Error> {
+        let mut premises = node.premises.iter().flatten().map(|id| self.lifted[id.0]);
+        match (premises.next(), premises.next()) {
+            (Some(first), Some(second)) => Ok([first, second]),
+            _ => Err(fail("a recorded write read fewer than two rows")),
+        }
+    }
+
+    /// One term's two rows were merged: `hi` was displaced and `lo` kept.
+    fn collision(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        node: &Derivation,
+        parent: bool,
+    ) -> Result<ProofId, Error> {
+        if node.write > 0 {
+            return Err(fail("a collision keeps one of its rows"));
+        }
+        let [old, new] = self.two_premises(node)?;
+        let (hi, lo) = if node.swapped { (new, old) } else { (old, new) };
+        Ok(if parent {
+            let back = proofs.sym(hi);
+            proofs.trans(back, lo)
+        } else {
+            let back = proofs.sym(lo);
+            proofs.trans(hi, back)
         })
     }
 
-    fn action_plan(&mut self, at: usize) -> Rc<HeadPlan> {
-        if let Some(plan) = self.action_plans.get(&at) {
+    /// A row of `function` was rewritten over the representatives of `columns`.
+    fn rebuild(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        node: &Derivation,
+        list: &ActionList,
+        function: &String,
+        columns: &[usize],
+    ) -> Result<ProofId, Error> {
+        let graph = self.graph;
+        let derivations = self.derivations;
+        let read: Vec<(&Derivation, ProofId)> = node
+            .premises
+            .iter()
+            .flatten()
+            .map(|id| (&derivations.nodes[id.0], self.lifted[id.0]))
+            .collect();
+        let (_, mut proof) = read
+            .iter()
+            .copied()
+            .find(|(row, _)| self.table(row) == function)
+            .ok_or_else(|| fail("rebuilding has no previous view row"))?;
+        let view = &graph.functions[function];
+        let output = view.func_type.input.len();
+        let canonicalized = list.reads.len() > list.matches;
+        for (position, &column) in columns.iter().enumerate() {
+            let ty = view
+                .func_type
+                .input
+                .iter()
+                .chain(&view.func_type.outputs)
+                .nth(column)
+                .unwrap();
+            let step = if ty.is_eq_container_sort() {
+                let mut step = proofs.push_projection(proof, column);
+                for &(row, leaf) in &read {
+                    if graph
+                        .proof_state
+                        .uf_parent
+                        .values()
+                        .any(|table| table == self.table(row))
+                    {
+                        step = proofs.store.expand_congr_all(step, leaf);
+                    }
+                }
+                proofs.normalize(step)
+            } else if canonicalized {
+                // The actions looked each column up; an unchanged one
+                // has no premise.
+                match node.premises[list.matches + position] {
+                    Some(parent) => self.lifted[parent.0],
+                    None => continue,
+                }
+            } else {
+                // The query matched the column's parent row.
+                read.get(1)
+                    .map(|(_, proof)| *proof)
+                    .ok_or_else(|| fail("rebuilding has no equality for its column"))?
+            };
+            proof = if column == output && view.decl.role.is_constructor_view() {
+                let back = proofs.sym(step);
+                proofs.trans(back, proof)
+            } else {
+                proofs.congr(proof, column, step)
+            };
+        }
+        Ok(proof)
+    }
+
+    /// The merge expression of `function` ran on two colliding rows.
+    fn merge(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        node: &Derivation,
+        list: &ActionList,
+        function: &String,
+    ) -> Result<ProofId, Error> {
+        let globals = self.globals;
+        let expression = &self
+            .functions
+            .get(function.as_str())
+            .and_then(|function| function.merge.as_ref())
+            .ok_or_else(|| fail(format!("no source merge for {function}")))?
+            .result;
+        let plan = self.plan(
+            node.list,
+            &[ResolvedAction::Expr(expression.span(), expression.clone())],
+        );
+        // The merge expression wrote the row unless it is the function's own.
+        let column = if self.table(node) == function {
+            None
+        } else {
+            Some(column(&plan, node)?)
+        };
+        let evidence = self.evidence(node, list, 2)?;
+        let [old, new] = self.two_premises(node)?;
+        let old = reflexive_at_rhs(proofs, old);
+        let new = reflexive_at_rhs(proofs, new);
+        let (head, mut inputs, old_value, new_value) = merge_premise_view(proofs, old, new);
+        let mut bindings = globals.clone();
+        bindings.insert("old".into(), old_value);
+        bindings.insert("new".into(), new_value);
+        let mut firing = Firing::new(
+            function,
+            &plan,
+            bindings,
+            Vec::new(),
+            IndexMap::default(),
+            evidence.bridges_after(0),
+        );
+        firing.merge(function.clone(), old, new);
+        firing.connectors(evidence.connectors(proofs));
+        if let Some(column) = column {
+            return Ok(firing.column(proofs, column));
+        }
+        let connector = firing.result(proofs);
+        let (value, _) = eval_merge_expr(
+            &mut proofs.store.term_dag,
+            expression,
+            globals,
+            old_value,
+            new_value,
+        )
+        .expect("a supported merge has a source interpretation");
+        let output = inputs.len();
+        inputs.push(value);
+        let term = proofs.store.term_dag.app(head, inputs);
+        let own = proofs.store.id_to_proof.push(Proof {
+            proposition: Proposition::new(term, term),
+            justification: Justification::MergeFn {
+                function: function.clone(),
+                old_proof: old,
+                new_proof: new,
+            },
+        });
+        Ok(match connector {
+            Some(connector) => proofs.congr(own, output, connector),
+            None => own,
+        })
+    }
+
+    /// The source rule `name` fired, matching `body`, its lowered query.
+    fn rule(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        node: &Derivation,
+        list: &ActionList,
+        name: &str,
+        body: &[ResolvedFact],
+    ) -> Result<ProofId, Error> {
+        let globals = self.globals;
+        let rule = self
+            .rules
+            .get(name)
+            .copied()
+            .ok_or_else(|| fail(format!("no source rule {name}")))?;
+        let plan = self.plan(node.list, &rule.head.0);
+        let column = column(&plan, node)?;
+        let flat = self.flat_body(rule);
+        let matched = self.matched(proofs, rule, &flat, body, node, list)?;
+        let (premises, substitution) = rule_premises(proofs, rule, &flat, &matched)?;
+        let evidence = self.evidence(node, list, list.matches)?;
+
+        // This row carries on the walk the last row of the same firing left
+        // off at, which brings the bindings that row seeded it with.
+        let key = WalkKey::Rule(name.to_owned(), premises.clone());
+        let carried = self.walks.remove(&key);
+        let bindings = match &carried {
+            Some(_) => HashMap::default(),
+            None => {
+                // Keep only the globals this head reads, rather than copying
+                // every program global into every firing.
+                let mut bindings = HashMap::default();
+                rule.head.visit_vars(&mut |_, var| {
+                    if let Some(&term) = globals.get(&var.name) {
+                        bindings.insert(var.name.clone(), term);
+                    }
+                });
+                bindings.extend(substitution.iter().map(|(var, term)| (var.clone(), *term)));
+                bindings
+            }
+        };
+        // A global's value is in every substitution, so recording it in the
+        // proof would only repeat the program.
+        let mut recorded = substitution;
+        recorded.retain(|var, _term| !globals.contains_key(var));
+        let taken = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
+        let mut firing = Firing::new(
+            &rule.name,
+            &plan,
+            bindings,
+            premises,
+            recorded,
+            evidence.bridges_after(taken),
+        );
+        if let Some(walk) = carried {
+            firing.carry_on(walk);
+        }
+        firing.connectors(evidence.connectors(proofs));
+        let proof = firing.column(proofs, column);
+        self.walks.insert(key, firing.into_walk());
+        Ok(proof)
+    }
+
+    /// The top-level action at index `action` ran.
+    fn action(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        node: &Derivation,
+        list: &ActionList,
+        action: usize,
+    ) -> Result<ProofId, Error> {
+        let globals = self.globals;
+        let source = self
+            .actions
+            .get(action)
+            .copied()
+            .ok_or_else(|| fail(format!("no source action {action}")))?;
+        let plan = self.plan(node.list, from_ref(source));
+        // A row of a global's table holds the value the action binds.
+        let column = if self.graph.functions[self.table(node)].decl.role.is_global() {
+            None
+        } else {
+            Some(column(&plan, node)?)
+        };
+        let evidence = self.evidence(node, list, 0)?;
+        let key = WalkKey::Action(action);
+        let carried = self.walks.remove(&key);
+        let mut bindings = HashMap::default();
+        if carried.is_none() {
+            for action in &plan.lowering.actions {
+                action.visit_vars(&mut |_, var| {
+                    if let Some(&term) = globals.get(&var.name) {
+                        bindings.insert(var.name.clone(), term);
+                    }
+                });
+            }
+        }
+        let taken = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
+        let mut firing = Firing::global(action, &plan, bindings, evidence.bridges_after(taken));
+        if let Some(walk) = carried {
+            firing.carry_on(walk);
+        }
+        firing.connectors(evidence.connectors(proofs));
+        let proof = match column {
+            Some(column) => firing.column(proofs, column),
+            None => firing.binding(proofs),
+        };
+        self.walks.insert(key, firing.into_walk());
+        Ok(proof)
+    }
+
+    /// The plan of `actions`, the source head the action list `list` lowers.
+    fn plan(&mut self, list: usize, actions: &[ResolvedAction]) -> Rc<HeadPlan> {
+        if let Some(plan) = self.plans.get(&list) {
             return plan.clone();
         }
-        // The encoder numbers the planned action. Reproduce that layout once;
-        // the generated local names affect only the plan, never the proof.
-        let mut next = 0usize;
-        let mut fresh = || {
-            next += 1;
-            format!("@plan{next}")
-        };
-        let plan = Rc::new(HeadPlan::new(from_ref(self.action(at)), &mut fresh));
-        self.action_plans.insert(at, plan.clone());
+        // The generated local names affect only the plan, never the proof.
+        let mut minted = 0usize;
+        let plan = Rc::new(HeadPlan::new(actions, &mut || {
+            minted += 1;
+            format!("@union-operand-{minted}")
+        }));
+        self.plans.insert(list, plan.clone());
         plan
     }
 
-    /// The term a rule body's element read produces and the resolved signature's
-    /// unique argument capable of holding it: the primitive at `body_index` of
-    /// `rule`'s body, run on `arg_terms` through the same validator the checker
-    /// uses when it re-evaluates a body.
-    fn run_body_primitive(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        rule: &str,
-        body_index: usize,
-        arg_terms: &[TermId],
-    ) -> (TermId, Option<usize>) {
-        let facts = self.flat_body(self.rule_named(rule));
-        let body = body_exprs(&facts);
-        let expr = body
-            .get(body_index)
-            .unwrap_or_else(|| panic!("rule {rule} has no body node {body_index}"));
-        let ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), _) = expr else {
-            panic!("body node {body_index} of rule {rule} is not a primitive call");
-        };
-        let typed_container_index = prim.output().is_eq_sort().then(|| {
-            prim.input()
-                .iter()
-                .position(|sort| holds_sort(sort, prim.output().name()))
-                .expect("proof support should have found one container for a primitive projection")
-        });
-        let validator = prim
-            .validator()
-            .unwrap_or_else(|| {
-                panic!(
-                    "primitive {} has no validator; proof support gates this",
-                    prim.name()
-                )
+    fn flat_body(&mut self, rule: &'a ResolvedRule) -> Rc<FlatBody> {
+        let globals = self.globals;
+        self.bodies
+            .entry(rule.name.as_str())
+            .or_insert_with(|| {
+                let facts = flat_body(rule);
+                let recomputable = recomputable_premises(&facts, &|var| globals.contains_key(var));
+                Rc::new(FlatBody {
+                    facts,
+                    recomputable,
+                })
             })
-            .clone();
-        let element = validator(&mut store.store.term_dag, arg_terms).unwrap_or_else(|| {
+            .clone()
+    }
+
+    /// The global bindings a firing read, and its other premises from
+    /// position `count` on.
+    fn evidence(
+        &self,
+        node: &Derivation,
+        list: &ActionList,
+        count: usize,
+    ) -> Result<HeadEvidence, Error> {
+        let mut evidence = HeadEvidence::default();
+        for (index, premise) in node.premises.iter().enumerate() {
+            let Some(premise) = premise else {
+                continue;
+            };
+            let proof = self.lifted[premise.0];
+            let read = list.reads.get(index).filter(|_| index < node.reads);
+            if let Some(read) = read
+                && self.graph.functions[&read.table].decl.role.is_global()
+            {
+                let Some(Expr::Lit(_, Literal::String(name))) = read.row.first() else {
+                    return Err(fail("a global is read by a computed name"));
+                };
+                evidence.globals.push((name.clone(), proof));
+            } else if index >= count {
+                evidence.bridges.push(proof);
+            }
+        }
+        Ok(evidence)
+    }
+
+    /// The plain value a firing matched in `column`, as a term that needs no
+    /// proof. `None` for sorts whose values are equality classes.
+    fn value_witness(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        node: &Derivation,
+        list: &ActionList,
+        column: &Expr,
+        sort: &ArcSort,
+    ) -> Option<ProofId> {
+        if sort.is_eq_sort() || sort.is_eq_container_sort() {
+            return None;
+        }
+        let term = match column {
+            Expr::Lit(_, literal) => proofs.store.term_dag.lit(literal.clone()),
+            Expr::Var(_, name) => {
+                let position = list
+                    .vars
+                    .iter()
+                    .position(|var| var == name)
+                    .expect("a firing records the plain values its query binds");
+                RootExtractor::new()
+                    .extract(
+                        self.graph,
+                        &mut proofs.store.term_dag,
+                        node.vars[position],
+                        sort,
+                    )
+                    .expect("base values and base containers reconstruct without equality lookup")
+            }
+            Expr::Call(..) => unreachable!("lowered query atoms are flat"),
+        };
+        Some(proofs.fiat(term, term))
+    }
+
+    /// The proof of each fact of `flat`, `rule`'s flat body, that lifting
+    /// does not recompute, from the rows a firing matched. `body` is the
+    /// query congruence lowering received for the rule: `flat` with its
+    /// global references lowered.
+    fn matched(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        rule: &'a ResolvedRule,
+        flat: &FlatBody,
+        body: &[ResolvedFact],
+        node: &Derivation,
+        list: &ActionList,
+    ) -> Result<Vec<ProofId>, Error> {
+        let mut calls = HashMap::default();
+        let mut anchors: HashMap<String, ProofId> = HashMap::default();
+        let mut consumed = 0;
+        let mut outputs = HashMap::default();
+        fn collect<'e>(expr: &'e ResolvedExpr, calls: &mut Vec<&'e ResolvedExpr>) {
+            if let ResolvedExpr::Call(_, call, args) = expr {
+                for arg in args {
+                    collect(arg, calls);
+                }
+                if matches!(call, ResolvedCall::Func(_)) {
+                    calls.push(expr);
+                }
+            }
+        }
+        for fact in body {
+            let mut expressions = Vec::new();
+            match fact {
+                ResolvedFact::Eq(_, lhs, rhs) => {
+                    collect(lhs, &mut expressions);
+                    collect(rhs, &mut expressions);
+                }
+                ResolvedFact::Fact(expr) => collect(expr, &mut expressions),
+            }
+            for expr in expressions {
+                let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
+                    unreachable!()
+                };
+                let read = &list.reads[consumed];
+                assert_eq!(read.table, function.name);
+                let proof = node.premises[consumed]
+                    .map(|premise| self.lifted[premise.0])
+                    .ok_or_else(|| fail("a matched row has no derivation"))?;
+                consumed += 1;
+                calls.insert(expr.to_string(), proof);
+                outputs.insert(expr.to_string(), read.row.last().unwrap());
+                if !function.role.is_global() {
+                    for (index, arg) in args.iter().enumerate() {
+                        let projected = self
+                            .value_witness(
+                                proofs,
+                                node,
+                                list,
+                                &read.row[index],
+                                &function.input[index],
+                            )
+                            .unwrap_or_else(|| proofs.push_projection(proof, index));
+                        anchors.entry(arg.to_string()).or_insert(projected);
+                        if let ResolvedExpr::Var(_, var) = arg {
+                            anchors.entry(var.name.clone()).or_insert(projected);
+                        }
+                    }
+                }
+            }
+            let (expr, output) = match fact {
+                ResolvedFact::Eq(
+                    _,
+                    call @ ResolvedExpr::Call(_, ResolvedCall::Func(_), _),
+                    ResolvedExpr::Var(_, output),
+                ) => (call, output),
+                ResolvedFact::Eq(
+                    _,
+                    ResolvedExpr::Var(_, output),
+                    call @ ResolvedExpr::Call(_, ResolvedCall::Func(_), _),
+                ) => (call, output),
+                _ => continue,
+            };
+            let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
+                unreachable!()
+            };
+            let proof = calls[&expr.to_string()];
+            let witness = if let Some(base) = self.value_witness(
+                proofs,
+                node,
+                list,
+                outputs[&expr.to_string()],
+                function.output(),
+            ) {
+                base
+            } else if function.subtype == FunctionSubtype::Constructor || function.role.is_global()
+            {
+                reflexive_at_lhs(proofs, proof)
+            } else {
+                proofs.push_projection(proof, args.len())
+            };
+            anchors.entry(output.name.clone()).or_insert(witness);
+        }
+        debug_assert_eq!(consumed, list.matches);
+        for _ in 0..body.len() {
+            for fact in body {
+                if let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
+                    fact
+                    && let Some(&proof) =
+                        anchors.get(&left.name).or_else(|| anchors.get(&right.name))
+                {
+                    anchors.entry(left.name.clone()).or_insert(proof);
+                    anchors.entry(right.name.clone()).or_insert(proof);
+                }
+            }
+        }
+        for fact in body {
+            if let ResolvedFact::Eq(_, left, right) = fact {
+                for (expression, other) in [(left, right), (right, left)] {
+                    if !matches!(
+                        expression,
+                        ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _)
+                    ) {
+                        continue;
+                    }
+                    let anchor = if let Some(&anchor) = anchors.get(&other.to_string()) {
+                        Some(anchor)
+                    } else if let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = other
+                    {
+                        let proof = calls[&other.to_string()];
+                        Some(
+                            if function.subtype == FunctionSubtype::Constructor
+                                || function.role.is_global()
+                            {
+                                reflexive_at_lhs(proofs, proof)
+                            } else {
+                                proofs.push_projection(proof, args.len())
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(anchor) = anchor {
+                        anchors.insert(expression.to_string(), anchor);
+                    }
+                }
+            }
+        }
+        // `body` ends with reads of the globals the head mentions, which
+        // `flat` predates. Their facts prove nothing the head replay needs.
+        let wanted = flat.recomputable.iter().filter(|skip| !**skip).count();
+        let recomputable = recomputable_premises(body, &|_| false);
+        let mut result = Vec::with_capacity(wanted);
+        for (fact, skip) in body.iter().zip(recomputable) {
+            if result.len() == wanted {
+                break;
+            }
+            if skip {
+                continue;
+            }
+            let binding = match fact {
+                ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
+                | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
+                    Some((expression, variable))
+                }
+                _ => None,
+            };
+            if let Some((expression, variable)) = binding
+                && !anchors.contains_key(&variable.name)
+                && !is_container_side_condition(fact)
+            {
+                let proof = self.body_expr(proofs, rule, body, expression, &calls, &anchors)?;
+                let witness = reflexive_at_lhs(proofs, proof);
+                anchors.insert(variable.name.clone(), witness);
+            }
+            let proof = if is_container_side_condition(fact) {
+                proofs.side_condition()
+            } else {
+                match fact {
+                    ResolvedFact::Eq(
+                        _,
+                        expr @ ResolvedExpr::Call(_, ResolvedCall::Func(function), _),
+                        _,
+                    ) if function.subtype == FunctionSubtype::Custom
+                        && !function.role.is_global() =>
+                    {
+                        self.body_expr(proofs, rule, body, expr, &calls, &anchors)?
+                    }
+                    ResolvedFact::Eq(_, lhs, rhs) => {
+                        let lhs = self.body_expr(proofs, rule, body, lhs, &calls, &anchors)?;
+                        let rhs = self.body_expr(proofs, rule, body, rhs, &calls, &anchors)?;
+                        let back = proofs.sym(lhs);
+                        proofs.trans(back, rhs)
+                    }
+                    ResolvedFact::Fact(expr) => {
+                        self.body_expr(proofs, rule, body, expr, &calls, &anchors)?
+                    }
+                }
+            };
+            result.push(proof);
+        }
+        Ok(result)
+    }
+
+    /// A proof ending at the term `expr` matched. `calls` holds the row each
+    /// call of `body` matched, and `anchors` a proof ending at the term of
+    /// each variable and argument.
+    fn body_expr(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        rule: &'a ResolvedRule,
+        body: &[ResolvedFact],
+        expr: &ResolvedExpr,
+        calls: &HashMap<String, ProofId>,
+        anchors: &HashMap<String, ProofId>,
+    ) -> Result<ProofId, Error> {
+        if matches!(expr, ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _))
+            && let Some(&anchor) = anchors.get(&expr.to_string())
+        {
+            return Ok(anchor);
+        }
+        Ok(match expr {
+            ResolvedExpr::Lit(_, value) => {
+                let term = proofs.store.term_dag.lit(value.clone());
+                proofs.fiat(term, term)
+            }
+            ResolvedExpr::Var(_, var) => *anchors
+                .get(&var.name)
+                .ok_or_else(|| fail(format!("no premise binds {}", var.name)))?,
+            ResolvedExpr::Call(_, ResolvedCall::Func(function), args) => {
+                let mut proof = calls[&expr.to_string()];
+                if !function.role.is_global() {
+                    for (index, arg) in args.iter().enumerate() {
+                        if matches!(arg, ResolvedExpr::Call(_, ResolvedCall::Func(_), _)) {
+                            let child = self.body_expr(proofs, rule, body, arg, calls, anchors)?;
+                            proof = proofs.congr(proof, index, child);
+                        }
+                    }
+                }
+                proof
+            }
+            ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
+                if primitive.output().name() == "Unit" =>
+            {
+                let term = proofs.store.term_dag.lit(Literal::Unit);
+                proofs.fiat(term, term)
+            }
+            ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
+                if !primitive.output().is_eq_sort()
+                    && !primitive.output().is_eq_container_sort() =>
+            {
+                let index = body_expr_index(body, expr).unwrap();
+                let term = self.body_value(proofs, rule, index, anchors)?;
+                proofs.fiat(term, term)
+            }
+            ResolvedExpr::Call(_, ResolvedCall::Primitive(_), args) => {
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.body_expr(proofs, rule, body, arg, calls, anchors))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let index = body_expr_index(body, expr).unwrap();
+                self.element_read(proofs, rule, index, &arguments)
+            }
+            ResolvedExpr::Call(_, ResolvedCall::Values(_), _) => {
+                return Err(fail("tuple source premise"));
+            }
+        })
+    }
+
+    /// The base value the expression at `index` of `rule`'s flat body
+    /// computes, from the terms `anchors` end at.
+    fn body_value(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        rule: &'a ResolvedRule,
+        index: usize,
+        anchors: &HashMap<String, ProofId>,
+    ) -> Result<TermId, Error> {
+        let mut bindings = self.globals.clone();
+        for (name, &proof) in anchors {
+            bindings.insert(name.clone(), proofs.store.get(proof).rhs());
+        }
+        let flat = self.flat_body(rule);
+        for fact in &flat.facts {
+            let binding = match fact {
+                ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
+                | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
+                    Some((expression, variable))
+                }
+                _ => None,
+            };
+            if let Some((expression, variable)) = binding
+                && !bindings.contains_key(&variable.name)
+                && let Ok(term) = eval_expr(
+                    &rule.name,
+                    expression,
+                    &mut proofs.store.term_dag,
+                    &bindings,
+                )
+            {
+                bindings.insert(variable.name.clone(), term);
+            }
+        }
+        let expression = body_exprs(&flat.facts)[index];
+        eval_expr(
+            &rule.name,
+            expression,
+            &mut proofs.store.term_dag,
+            &bindings,
+        )
+        .map_err(|error| {
+            fail(format!(
+                "cannot reconstruct body value {expression} in {}: {error}",
+                rule.name
+            ))
+        })
+    }
+
+    /// A rule body read an element out of a container with the primitive at
+    /// `index` of `rule`'s flat body. Proves the element exists, from the
+    /// proofs ending at the primitive's arguments.
+    ///
+    /// The call is named by where it sits rather than by the primitive's
+    /// name, which would not pin down a validator since primitives are
+    /// overloaded.
+    fn element_read(
+        &mut self,
+        proofs: &mut ProofBuilder<'_>,
+        rule: &'a ResolvedRule,
+        index: usize,
+        arguments: &[ProofId],
+    ) -> ProofId {
+        let terms: Vec<TermId> = arguments
+            .iter()
+            .map(|id| proofs.store.get(*id).rhs())
+            .collect();
+        let flat = self.flat_body(rule);
+        let name = &rule.name;
+        let ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), _) =
+            body_exprs(&flat.facts)[index]
+        else {
+            panic!("body node {index} of rule {name} is not a primitive call");
+        };
+        let validator = prim.validator().unwrap_or_else(|| {
             panic!(
-                "validator for {} rejected the argument terms of body node {body_index} in rule {rule}",
+                "primitive {} has no validator; proof support gates this",
                 prim.name()
             )
         });
-        (element, typed_container_index)
-    }
-
-    /// Reflexivize a (possibly non-reflexive) proof for use where the checker
-    /// requires a reflexive premise (`lhs == rhs`), e.g. a `MergeFn` premise. For
-    /// `p : A = B` returns a proof of `B = B` as `Trans(Sym(p), p)`; an already-
-    /// reflexive `p` is returned unchanged.
-    ///
-    /// This handles eq-sort inputs to FD custom functions: rebuild rewrites the
-    /// view row's proof into a congruence proof `f(orig) = f(canon)`, and
-    /// reflexivizing to its RHS lands both premises on the same canonical view row
-    /// so the checker's input-match succeeds.
-    fn reflexivize_premise(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        premise_id: ProofId,
-    ) -> ProofId {
-        let prop = &store.store.id_to_proof[premise_id].proposition;
-        if prop.lhs == prop.rhs {
-            return premise_id;
+        let element = validator(&mut proofs.store.term_dag, &terms).unwrap_or_else(|| {
+            panic!(
+                "validator for {} rejected the argument terms of body node {index} in rule {name}",
+                prim.name()
+            )
+        });
+        if !prim.output().is_eq_sort() {
+            return proofs.fiat(element, element);
         }
-        // Shared, so the two rows of one firing reflexivize a premise to the
-        // same id: the premise vector is both the walk memo's key and the
-        // rule proofs' sharing key.
-        store.reflexive(premise_id)
-    }
-
-    /// The two `MergeFn*` premise proofs end (rhs) at the colliding view terms
-    /// `f(inputs.., output)`. Extract the view head, the shared input args,
-    /// and the two output values from the premises' rhs (read before reflexivizing).
-    fn merge_premise_view(
-        &self,
-        store: &ProofBuilder<'_>,
-        old_proof_id: ProofId,
-        new_proof_id: ProofId,
-    ) -> (String, Vec<TermId>, TermId, TermId) {
-        let old_view = store.store.id_to_proof[old_proof_id].rhs();
-        let new_view = store.store.id_to_proof[new_proof_id].rhs();
-        match (
-            store.store.term_dag.get(old_view),
-            store.store.term_dag.get(new_view),
-        ) {
-            (Term::App(old_head, old_args), Term::App(_new_head, new_args)) => {
-                let head = old_head.clone();
-                let old_output = *old_args.last().expect("merge view term has no args");
-                let new_output = *new_args.last().expect("merge view term has no args");
-                let inputs = old_args[..old_args.len() - 1].to_vec();
-                (head, inputs, old_output, new_output)
-            }
-            _ => panic!(
-                "MergeFn premise proofs should prove function application terms, got {:?} and {:?}",
-                store.store.term_dag.get(old_view),
-                store.store.term_dag.get(new_view)
-            ),
-        }
-    }
-
-    /// Build a `MergeFn` proof of `to_prove = to_prove` from the two premises,
-    /// reflexivizing each ([`Self::reflexivize_premise`]).
-    fn merge_fn_proof(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        function: &str,
-        old_proof_id: ProofId,
-        new_proof_id: ProofId,
-        to_prove: TermId,
-    ) -> Proof {
-        let old_proof = self.reflexivize_premise(store, old_proof_id);
-        let new_proof = self.reflexivize_premise(store, new_proof_id);
-        Proof {
-            proposition: Proposition::new(to_prove, to_prove),
-            justification: Justification::MergeFn {
-                function: function.to_string(),
-                old_proof,
-                new_proof,
-            },
-        }
-    }
-
-    /// Lift a recorded proof to source statements with instantiated rule premises.
-    ///
-    /// Panics if the raw proof is invalid with respect to the program.
-    pub(super) fn proof(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        raw_proof_id: RawProofId,
-    ) -> ProofId {
-        let raw_store = self.raw;
-        let prog = self.program;
-        let globals = self.globals;
-        if let Some(&id) = self.proof_id.get(raw_proof_id) {
-            return id;
-        }
-        let raw_proof = raw_store.get(raw_proof_id);
-
-        let proof = match raw_proof {
-            RawProof::Fiat(lhs, rhs) => Proof {
-                proposition: Proposition::new(*lhs, *rhs),
-                justification: Justification::Fiat,
-            },
-            RawProof::Action(at, bridges, column) => {
-                let plan = self.action_plan(*at);
-                let key = WalkKey::Action(*at);
-                let carried = self.head_walks.remove(&key);
-                let mut bindings = HashMap::default();
-                if carried.is_none() {
-                    for action in &plan.lowering.actions {
-                        action.visit_vars(&mut |_, var| {
-                            if let Some(&term) = globals.get(&var.name) {
-                                bindings.insert(var.name.clone(), term);
-                            }
-                        });
-                    }
-                }
-                let connectors = bridges
-                    .globals
-                    .iter()
-                    .map(|(name, raw)| {
-                        let proof = self.proof(store, *raw);
-                        (name.clone(), sym(store, proof))
-                    })
-                    .collect();
-                let mut next = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
-                let mut firing = Firing::global(
-                    *at,
-                    &plan,
-                    bindings,
-                    Box::new(|store, _| {
-                        let raw = *bridges.bridges.get(next)?;
-                        next += 1;
-                        Some(self.proof(store, raw))
-                    }),
-                );
-                if let Some(walk) = carried {
-                    firing.carry_on(walk);
-                }
-                firing.connectors(connectors);
-                let proof = match column {
-                    HeadConclusion::Column(column) => firing.column(store, *column as i64),
-                    HeadConclusion::Binding => firing.binding(store),
-                };
-                let walked = firing.into_walk();
-                self.keep_walk(key, walked);
-                self.proof_id.insert(raw_proof_id, proof);
-                return proof;
-            }
-            RawProof::Rule(name, premise_proofs, bridge_proofs, raw_column) => {
-                let rule = self.rule_named(name);
-                let planned = self.head_plan(rule);
-                let (premises, substitution) =
-                    self.rule_premises(store, name, rule, premise_proofs);
-
-                // This row carries on the walk the last row of the same firing
-                // left off at. A row reached while this one walks starts its own,
-                // so the further of the two is the one kept.
-                let firing_key = WalkKey::Rule(name.clone(), premises.clone());
-                let carried = self.head_walks.remove(&firing_key);
-                // A carried walk brings the bindings the earlier row seeded it
-                // with, so only a walk starting from scratch needs them.
-                let bindings = match &carried {
-                    Some(_) => HashMap::default(),
-                    None => {
-                        // Each continuation retains its bindings while lifting.
-                        // Keep only the globals this head reads, rather than
-                        // copying every program global into every firing.
-                        let mut bindings = HashMap::default();
-                        rule.head.visit_vars(&mut |_, var| {
-                            if let Some(&term) = globals.get(&var.name) {
-                                bindings.insert(var.name.clone(), term);
-                            }
-                        });
-                        bindings
-                            .extend(substitution.iter().map(|(var, term)| (var.clone(), *term)));
-                        bindings
-                    }
-                };
-                // A global's value is in every substitution, so recording it in the
-                // proof would only repeat the program.
-                let mut recorded = substitution;
-                recorded.retain(|var, _term| globals.get(var).is_none());
-                // The bridges are in the order the head builds, which is the
-                // order the walk takes them in, so the supply picks up where the
-                // carried walk stopped.
-                let mut next = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
-                let connectors = bridge_proofs
-                    .globals
-                    .iter()
-                    .map(|(name, raw)| {
-                        let proof = self.proof(store, *raw);
-                        (name.clone(), sym(store, proof))
-                    })
-                    .collect();
-                let mut firing = Firing::new(
-                    name,
-                    &planned,
-                    bindings,
-                    premises,
-                    recorded,
-                    Box::new(|store: &mut ProofBuilder<'_>, _to_canonical| {
-                        let raw = *bridge_proofs.bridges.get(next)?;
-                        next += 1;
-                        Some(self.proof(store, raw))
-                    }),
-                );
-                if let Some(walk) = carried {
-                    firing.carry_on(walk);
-                }
-                firing.connectors(connectors);
-                let proof_id = firing.column(store, *raw_column);
-                let walked = firing.into_walk();
-                self.keep_walk(firing_key, walked);
-                self.proof_id.insert(raw_proof_id, proof_id);
-                return proof_id;
-            }
-            RawProof::MergeHead(function, old_raw, new_raw, evidence, column) => {
-                let old = self.proof(store, *old_raw);
-                let new = self.proof(store, *new_raw);
-                let old = self.reflexivize_premise(store, old);
-                let new = self.reflexivize_premise(store, new);
-                let (head, mut inputs, old_value, new_value) =
-                    self.merge_premise_view(store, old, new);
-                let expression = prog
-                    .iter()
-                    .find_map(|command| {
-                        if let ResolvedNCommand::Function(decl) = command {
-                            (decl.name == *function)
-                                .then(|| decl.merge.as_ref().unwrap().result.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .expect("a merge belongs to a source function");
-                let actions = [ResolvedAction::Expr(expression.span(), expression.clone())];
-                let mut next_name = 0;
-                let plan = HeadPlan::new(&actions, &mut || {
-                    next_name += 1;
-                    format!("@merge{next_name}")
-                });
-                let mut bindings = globals.clone();
-                bindings.insert("old".into(), old_value);
-                bindings.insert("new".into(), new_value);
-                let connectors = evidence
-                    .globals
-                    .iter()
-                    .map(|(name, raw)| {
-                        let proof = self.proof(store, *raw);
-                        (name.clone(), sym(store, proof))
-                    })
-                    .collect();
-                let mut next = 0;
-                let mut firing = Firing::new(
-                    function,
-                    &plan,
-                    bindings,
-                    Vec::new(),
-                    IndexMap::default(),
-                    Box::new(|store, _| {
-                        let proof = *evidence.bridges.get(next)?;
-                        next += 1;
-                        Some(self.proof(store, proof))
-                    }),
-                );
-                firing.merge(function.clone(), old, new);
-                firing.connectors(connectors);
-                let id = if let Some(column) = column {
-                    let id = firing.column(store, *column as i64);
-                    drop(firing);
-                    id
-                } else {
-                    let connector = firing.result(store);
-                    drop(firing);
-                    let (value, _) = eval_merge_expr(
-                        &mut store.store.term_dag,
-                        &expression,
-                        globals,
-                        old_value,
-                        new_value,
-                    )
-                    .expect("a supported merge has a source interpretation");
-                    let output = inputs.len();
-                    inputs.push(value);
-                    let term = store.store.term_dag.app(head, inputs);
-                    let proof = self.merge_fn_proof(store, function, old, new, term);
-                    let own = store.store.id_to_proof.push(proof);
-                    if let Some(connector) = connector {
-                        store.congr(own, output, connector)
-                    } else {
-                        own
-                    }
-                };
-                self.proof_id.insert(raw_proof_id, id);
-                return id;
-            }
-            RawProof::Trans(left_raw, right_raw) => {
-                let left_id = self.proof(store, *left_raw);
-                let right_id = self.proof(store, *right_raw);
-                let left = &store.store.id_to_proof[left_id];
-                let right = &store.store.id_to_proof[right_id];
-                assert_eq!(
-                    left.rhs(),
-                    right.lhs(),
-                    "transitivity requires matching middle terms"
-                );
-                Proof {
-                    proposition: Proposition::new(left.lhs(), right.rhs()),
-                    justification: Justification::Trans(left_id, right_id),
-                }
-            }
-            RawProof::Sym(inner_raw) => {
-                let inner_id = self.proof(store, *inner_raw);
-                let inner = &store.store.id_to_proof[inner_id];
-                Proof {
-                    proposition: Proposition::new(inner.rhs(), inner.lhs()),
-                    justification: Justification::Sym(inner_id),
-                }
-            }
-            RawProof::Congr(proof_raw, child_index, child_raw) => {
-                let base_id = self.proof(store, *proof_raw);
-                let child_id = self.proof(store, *child_raw);
-                let base_lhs = store.store.id_to_proof[base_id].lhs();
-                let base_rhs = store.store.id_to_proof[base_id].rhs();
-                let child_rhs = store.store.id_to_proof[child_id].rhs();
-                store
-                    .store
-                    .assert_congr_starts_at_child(base_rhs, *child_index, child_id);
-                let rhs = store
-                    .store
-                    .replace_term_child(base_rhs, *child_index, child_rhs);
-
-                Proof {
-                    proposition: Proposition::new(base_lhs, rhs),
-                    justification: Justification::Congr {
-                        proof: base_id,
-                        child_index: *child_index,
-                        child_proof: child_id,
-                    },
-                }
-            }
-            RawProof::Proj(inner_raw, child_index) => {
-                let inner_id = self.proof(store, *inner_raw);
-                let projected = store.push_projection(inner_id, *child_index);
-                self.proof_id.insert(raw_proof_id, projected);
-                return projected;
-            }
-            RawProof::BodyValue(rule, body_index, anchors) => {
-                let mut bindings = globals.clone();
-                for (name, raw) in anchors {
-                    let proof = self.proof(store, *raw);
-                    bindings.insert(name.clone(), store.store.get(proof).rhs());
-                }
-                let facts = self.flat_body(self.rule_named(rule));
-                for fact in facts.iter() {
-                    let binding = match fact {
-                        ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
-                        | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
-                            Some((expression, variable))
-                        }
-                        _ => None,
-                    };
-                    if let Some((expression, variable)) = binding
-                        && !bindings.contains_key(&variable.name)
-                        && let Ok(term) =
-                            eval_expr(rule, expression, &mut store.store.term_dag, &bindings)
-                    {
-                        bindings.insert(variable.name.clone(), term);
-                    }
-                }
-                let expressions = body_exprs(&facts);
-                let term = eval_expr(
-                    rule,
-                    expressions[*body_index],
-                    &mut store.store.term_dag,
-                    &bindings,
+        // The resolved signature identifies the one argument whose sort can
+        // hold the result. An unrelated argument term may contain the same
+        // child, so term occurrence alone is not provenance.
+        let container = prim
+            .input()
+            .iter()
+            .position(|sort| holds_sort(sort, prim.output().name()))
+            .expect("proof support should have found one container for a primitive projection");
+        let path = proofs
+            .store
+            .projection_path_to_descendant(terms[container], element)
+            .unwrap_or_else(|| {
+                panic!(
+                    "primitive projection: body node {index} of rule {name} read {} out of no \
+                     descendant of container argument {container}",
+                    proofs.store.term_dag.to_string(element)
                 )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "cannot reconstruct body value {} in {rule}: {error}",
-                        expressions[*body_index]
-                    )
-                });
-                Proof {
-                    proposition: Proposition::new(term, term),
-                    justification: Justification::Fiat,
-                }
-            }
-            RawProof::ProjPrim(rule, body_index, arg_raws) => {
-                let arg_ids: Vec<ProofId> =
-                    arg_raws.iter().map(|arg| self.proof(store, *arg)).collect();
-                let arg_terms: Vec<TermId> = arg_ids
-                    .iter()
-                    .map(|id| store.store.id_to_proof[*id].rhs())
-                    .collect();
-                // The resolved call, not just the primitive's name: egglog
-                // overloads names across sorts, and only the resolved call fixes
-                // which validator states what the read means on terms.
-                let (element, container_index) =
-                    self.run_body_primitive(store, rule, *body_index, &arg_terms);
-                // The resolved signature identifies the one argument whose sort
-                // can hold the result. An unrelated argument term may contain the
-                // same child, so term occurrence alone is not provenance.
-                let Some(container_index) = container_index else {
-                    let id = store.push_shared_proof(
-                        SynthKey::Fiat(element, element),
-                        Proof {
-                            proposition: Proposition::new(element, element),
-                            justification: Justification::Fiat,
-                        },
-                    );
-                    self.proof_id.insert(raw_proof_id, id);
-                    return id;
-                };
-                let container_id = arg_ids[container_index];
-                let container_term = arg_terms[container_index];
-                let path = store
-                    .store
-                    .projection_path_to_descendant(container_term, element)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "primitive projection: body node {body_index} of rule {rule} read \
-                             {} out of no descendant of container argument {container_index}",
-                            store.store.term_dag.to_string(element)
-                        )
-                    });
-                let mut projected = container_id;
-                for child_index in path {
-                    projected = store.push_projection(projected, child_index);
-                }
-                self.proof_id.insert(raw_proof_id, projected);
-                return projected;
-            }
-            RawProof::CongrAll(proof_raw, child_raw) => {
-                let base_id = self.proof(store, *proof_raw);
-                let child_id = self.proof(store, *child_raw);
-                let expanded_id = store.store.expand_congr_all(base_id, child_id);
-                self.proof_id.insert(raw_proof_id, expanded_id);
-                return expanded_id;
-            }
-            RawProof::ContainerNormalize(inner_raw) => {
-                let inner_id = self.proof(store, *inner_raw);
-                let inner_lhs = store.store.id_to_proof[inner_id].lhs();
-                let inner_rhs = store.store.id_to_proof[inner_id].rhs();
-                let normalized = store.store.normalize_container(inner_rhs);
-                Proof {
-                    proposition: Proposition::new(inner_lhs, normalized),
-                    justification: Justification::ContainerNormalize { proof: inner_id },
-                }
-            }
-            RawProof::Eval => {
-                // The marker proves nothing on its own; `check_side_condition`
-                // re-evaluates the side condition against the rule body. Give it
-                // a placeholder proposition (the `Proof` struct requires one).
-                let placeholder = store
-                    .store
-                    .term_dag
-                    .app("@side-condition".to_string(), vec![]);
-                Proof {
-                    proposition: Proposition::new(placeholder, placeholder),
-                    justification: Justification::Eval,
-                }
+            });
+        let mut projected = arguments[container];
+        for child in path {
+            projected = proofs.push_projection(projected, child);
+        }
+        projected
+    }
+}
+
+/// The column of `plan`'s head holding the proof of the row `node` derives.
+fn column(plan: &HeadPlan, node: &Derivation) -> Result<usize, Error> {
+    plan.write(node.write)
+        .map(|run| run.row(node.swapped))
+        .ok_or_else(|| fail("recorded write is outside its source head"))
+}
+
+/// `t = t` for the term `proof` starts at.
+fn reflexive_at_lhs(proofs: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
+    let back = proofs.sym(proof);
+    proofs.trans(proof, back)
+}
+
+/// `t = t` for the term `proof` ends at; `proof` itself when it is already
+/// reflexive.
+///
+/// Rebuilding rewrites a function row's proof into a congruence proof
+/// `f(orig) = f(canon)`. The checker wants a reflexive premise for a
+/// function fact and for a merge, at the canonical row.
+pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
+    let proposition = proofs.store.get(proof).proposition();
+    if proposition.lhs == proposition.rhs {
+        return proof;
+    }
+    proofs.reflexive(proof)
+}
+
+/// The two rows a merge collided on end at the view terms
+/// `f(inputs.., output)`: the view head, the shared inputs, and the two
+/// outputs.
+fn merge_premise_view(
+    proofs: &ProofBuilder<'_>,
+    old: ProofId,
+    new: ProofId,
+) -> (String, Vec<TermId>, TermId, TermId) {
+    let dag = &proofs.store.term_dag;
+    let old_view = dag.get(proofs.store.get(old).rhs());
+    let new_view = dag.get(proofs.store.get(new).rhs());
+    match (old_view, new_view) {
+        (Term::App(head, old_args), Term::App(_, new_args)) => {
+            let old_output = *old_args.last().expect("merge view term has no args");
+            let new_output = *new_args.last().expect("merge view term has no args");
+            let inputs = old_args[..old_args.len() - 1].to_vec();
+            (head.clone(), inputs, old_output, new_output)
+        }
+        _ => panic!(
+            "merge premises should prove function application terms, got {old_view:?} and {new_view:?}"
+        ),
+    }
+}
+
+/// A firing's premise per fact of `flat`, `rule`'s flat body, and the
+/// substitution they fix. Substitution entries come out in the order the
+/// variables first occur in that body.
+///
+/// `matched` holds the premises of the facts that are not recomputable, in
+/// body order. A recomputable fact's premise is rebuilt by evaluating the
+/// fact against the bindings the earlier facts gave.
+fn rule_premises(
+    proofs: &mut ProofBuilder<'_>,
+    rule: &ResolvedRule,
+    flat: &FlatBody,
+    matched: &[ProofId],
+) -> Result<(Vec<ProofId>, IndexMap<String, TermId>), Error> {
+    let mut matched = matched.iter();
+    let mut substitution = IndexMap::default();
+    let mut premises = Vec::with_capacity(flat.facts.len());
+    for (fact, &recomputable) in flat.facts.iter().zip(&flat.recomputable) {
+        let premise = if recomputable {
+            proofs.recomputed_premise(&rule.name, fact, &substitution)
+        } else {
+            let premise = *matched.next().ok_or_else(|| {
+                fail(format!(
+                    "rule {} matched fewer rows than its body has facts",
+                    rule.name
+                ))
+            })?;
+            // Equality-fact premises `(= a b)` must stay non-reflexive.
+            if is_custom_func_fact(fact) {
+                reflexive_at_rhs(proofs, premise)
+            } else {
+                premise
             }
         };
-
-        let proof_id = store.store.id_to_proof.push(proof);
-        self.proof_id.insert(raw_proof_id, proof_id);
-        proof_id
+        // Container side conditions carry only an `Eval` marker (no value);
+        // their bindings are generated by `check_side_condition` at check
+        // time, so there is nothing to unify here.
+        if !is_container_side_condition(fact) {
+            proofs.store.unify_fact(fact, premise, &mut substitution);
+        }
+        premises.push(premise);
     }
+    Ok((premises, substitution))
+}
 
-    pub(super) fn visit_origins(&self, store: &ProofBuilder<'_>, visit: &mut ProofVisitor<'_>) {
-        let mut action_conclusions: Vec<_> = store
-            .synthesis
-            .synthesized
-            .iter()
-            .filter_map(|(key, &proof)| {
-                if let SynthKey::Action(action, column, union) = key {
-                    Some((*action, *column, *union, proof))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        action_conclusions.sort_unstable();
-        for (action, column, union, proof) in action_conclusions {
-            if let Some(swapped) = union {
+/// Report where `program` states each of `conclusions`, a result of
+/// [`ProofBuilder::conclusions`] for proofs in `store`.
+pub(super) fn visit_origins(
+    program: &[ResolvedNCommand],
+    store: &ProofStore,
+    conclusions: &[(ProofId, HeadConclusion)],
+    visit: &mut ProofVisitor<'_>,
+) {
+    let actions: Vec<_> = gather_global_actions(program).collect();
+    let rules = rules_by_name(program);
+    // The generated local names affect only the plan, never the position.
+    let plan = |actions: &[ResolvedAction]| {
+        let mut minted = 0usize;
+        HeadPlan::new(actions, &mut || {
+            minted += 1;
+            format!("@union-operand-{minted}")
+        })
+    };
+    let mut action_plans: HashMap<usize, HeadPlan> = HashMap::default();
+    let mut rule_plans: HashMap<&str, HeadPlan> = HashMap::default();
+    for &(proof, conclusion) in conclusions {
+        match conclusion {
+            HeadConclusion::Action {
+                action,
+                union: Some(swapped),
+                ..
+            } => visit(
+                store,
+                proof,
+                ProofOrigin::GlobalUnion {
+                    program,
+                    action,
+                    swapped,
+                },
+            ),
+            HeadConclusion::Action {
+                action,
+                column,
+                union: None,
+            } => {
+                let source = from_ref(actions[action]);
+                let (_, path) = action_plans
+                    .entry(action)
+                    .or_insert_with(|| plan(source))
+                    .source_position(column, source);
                 visit(
-                    store.store,
-                    proof,
-                    ProofOrigin::GlobalUnion {
-                        program: self.program,
-                        action,
-                        swapped,
-                    },
-                );
-            } else {
-                let plan = &self.action_plans[&action];
-                let (_, path) = plan.source_position(column, from_ref(self.action(action)));
-                visit(
-                    store.store,
+                    store,
                     proof,
                     ProofOrigin::GlobalTerm {
-                        program: self.program,
+                        program,
+                        action,
+                        path: &path,
+                    },
+                );
+            }
+            HeadConclusion::Rule { column } => {
+                let Justification::Rule { name, .. } = store.get(proof).justification() else {
+                    unreachable!("a rule head's conclusion has a rule justification");
+                };
+                let rule = rules[name.as_str()];
+                let (action, path) = rule_plans
+                    .entry(rule.name.as_str())
+                    .or_insert_with(|| plan(&rule.head.0))
+                    .source_position(column, &rule.head.0);
+                visit(
+                    store,
+                    proof,
+                    ProofOrigin::Rule {
+                        program,
+                        rule,
                         action,
                         path: &path,
                     },
                 );
             }
         }
-        let mut conclusions = Vec::new();
-        // A recursive bridge may have completed a different continuation of a
-        // firing. The synthesis memo retains every own conclusion, including
-        // columns absent from the single continuation kept for further replay.
-        for (key, &proof) in &store.synthesis.synthesized {
-            if let SynthKey::Rule(_, column) = key {
-                let Justification::Rule { name, .. } = store.store.get(proof).justification()
-                else {
-                    unreachable!("an own rule conclusion has a rule justification");
-                };
-                conclusions.push((proof, self.rule_named(name), *column as usize));
-            }
-        }
-        conclusions.sort_unstable_by_key(|(proof, _, _)| *proof);
-        conclusions.dedup_by_key(|(proof, _, _)| *proof);
-        for (proof, rule, column) in conclusions {
-            let (action, path) = self.head_plans[&rule.name].source_position(column, &rule.head.0);
-            visit(
-                store.store,
-                proof,
-                ProofOrigin::Rule {
-                    program: self.program,
-                    rule,
-                    action,
-                    path: &path,
-                },
-            );
-        }
-    }
-
-    /// The rule the proof names, which the encoder guarantees is in the program.
-    fn rule_named(&self, rule_name: &str) -> &'a ResolvedRule {
-        self.rules
-            .get(rule_name)
-            .copied()
-            .unwrap_or_else(|| panic!("could not find rule with name {rule_name}"))
-    }
-
-    /// The lowering plan for `rule`'s head.
-    fn head_plan(&mut self, rule: &ResolvedRule) -> Rc<HeadPlan> {
-        if let Some(plan) = self.head_plans.get(&rule.name) {
-            return plan.clone();
-        }
-        let mut minted = 0usize;
-        let mut fresh = || {
-            minted += 1;
-            format!("@union-operand-{minted}")
-        };
-        let plan = Rc::new(HeadPlan::new(&rule.head.0, &mut fresh));
-        self.head_plans.insert(rule.name.clone(), plan.clone());
-        plan
-    }
-
-    /// The body congruence lowering received for `rule`.
-    fn flat_body(&mut self, rule: &ResolvedRule) -> Rc<[ResolvedFact]> {
-        self.flat_bodies
-            .entry(rule.name.clone())
-            .or_insert_with(|| flat_body(rule).into())
-            .clone()
-    }
-
-    /// A firing's premise proof per fact of the flat body, and the substitution
-    /// they fix. Substitution entries come out in the order the variables first
-    /// occur in that body.
-    ///
-    /// The encoding stores no row for a [`recomputable_premises`] fact, so that
-    /// premise is rebuilt by evaluating the fact against the bindings the earlier
-    /// facts gave. `premise_proofs` holds the stored rows only, in body order;
-    /// any trailing ones are the lookups `remove_globals` appended for the
-    /// globals the head mentions, which `prog`'s rule predates, so they are left
-    /// unread.
-    fn rule_premises(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        name: &str,
-        rule: &ResolvedRule,
-        premise_proofs: &[RawProofId],
-    ) -> (Vec<ProofId>, IndexMap<String, TermId>) {
-        let globals = self.globals;
-        let facts = self.flat_body(rule);
-        let recomputable = recomputable_premises(&facts, &|var| globals.contains_key(var));
-        let mut stored = premise_proofs.iter();
-        let mut substitution = IndexMap::default();
-        let mut premises = Vec::with_capacity(facts.len());
-        for (fact, recomputable) in facts.iter().zip(recomputable) {
-            let premise = if recomputable {
-                store.recomputed_premise(name, fact, &substitution)
-            } else {
-                let raw = *stored.next().unwrap_or_else(|| {
-                    panic!(
-                        "rule {name} recorded {} premises for a body of {} facts",
-                        premise_proofs.len(),
-                        facts.len()
-                    )
-                });
-                let premise = self.proof(store, raw);
-                // Rebuild/canonicalization can rewrite a matched custom-function-fact
-                // premise `(= (f args) v)` into a non-reflexive natural->canonical
-                // `Congr` proof `(f nat) = (f canon)` (e.g. when an argument's e-class
-                // has several equivalent shapes from commutativity/associativity
-                // rewrites). The checker's function-fact normal form expects a
-                // reflexive premise at the matched (canonical) shape, so reflexivize
-                // those. Equality-fact premises `(= a b)` must stay non-reflexive.
-                if is_custom_func_fact(fact) {
-                    self.reflexivize_premise(store, premise)
-                } else {
-                    premise
-                }
-            };
-            // Container side conditions carry only an `Eval` marker (no value);
-            // their bindings are generated by `check_side_condition` at check
-            // time, so there is nothing to unify here.
-            if !is_container_side_condition(fact) {
-                store.store.unify_fact(fact, premise, &mut substitution);
-            }
-            premises.push(premise);
-        }
-        (premises, substitution)
     }
 }
 
 impl ProofStore {
-    /// Lift recorded proof nodes, resolving globals from the source bindings.
-    fn lift(
-        prog: &[ResolvedNCommand],
-        raw_store: &RawProofStore,
-        raw_proof_ids: &[RawProofId],
-        container_normalizers: HashMap<String, PrimitiveValidator>,
-        prim_value_constructors: HashSet<String>,
-        visit: Option<&mut ProofVisitor<'_>>,
-    ) -> (ProofStore, Vec<ProofId>) {
-        let mut store = ProofStore::new(
-            raw_store.term_dag.clone(),
-            container_normalizers,
-            prim_value_constructors,
-        );
-        let globals = global_bindings(prog, &mut store.term_dag)
-            .unwrap_or_else(|_| panic!("failed to gather globals from program"));
-
-        let mut synthesis = Synthesis::default();
-        let mut builder = ProofBuilder {
-            store: &mut store,
-            synthesis: &mut synthesis,
-        };
-        let mut proof_ids = DenseIdMap::new();
-        let mut lifting = CongruenceLifter::new(prog, &globals, raw_store, &mut proof_ids);
-        let roots = raw_proof_ids
-            .iter()
-            .map(|&root| lifting.proof(&mut builder, root))
-            .collect();
-        lift_flattening(lifting.rules(), &mut builder);
-        if let Some(visit) = visit {
-            lifting.visit_origins(&builder, visit);
-        }
-        (store, roots)
-    }
-
     /// Bind the fact's variables from the term its premise proof proves. A
     /// primitive call contributes no bindings of its own — the value it computes
     /// is read off the proof instead.
@@ -1186,7 +1523,7 @@ impl ProofStore {
                 }
                 let Term::App(head, children) = self.term_dag.get(term_id) else {
                     panic!(
-                        "expected function application term for call {}, got {:?}. Lifting from raw proofs assumes valid proofs with respect to the program.",
+                        "expected function application term for call {}, got {:?}. Lifting assumes premises valid with respect to the program.",
                         call.name(),
                         self.term_dag.get(term_id)
                     );
@@ -1213,17 +1550,17 @@ impl ProofStore {
         }
     }
 
-    /// Expand an element-matching congruence ([`RawProof::CongrAll`]) into a
-    /// chain of positional [`Justification::Congr`] steps, one per child of
-    /// the base proof's rhs equal to the child proof's lhs, so the user-facing
-    /// proof needs no new justification kind.
+    /// Given a proof that `t1 = c` and a child proof `a = b`, prove `t1 = c'`
+    /// where every child of `c` equal to `a` is replaced by `b`, as a chain of
+    /// positional [`Justification::Congr`] steps. Container rebuilds need
+    /// this: they see elements in value order rather than the term form's
+    /// canonical child order.
     ///
-    /// A `CongrAll` may be the identity at the term level, expanding to zero
-    /// steps: distinct element *values* can share one term shape (a natural id
-    /// and its dedup id), so the child proof's endpoints may coincide, and a
-    /// prior `CongrAll` whose lhs is that shared term already rewrote every
-    /// occurrence.
-    fn expand_congr_all(&mut self, base_id: ProofId, child_id: ProofId) -> ProofId {
+    /// The chain may be empty: distinct element *values* can share one term
+    /// shape (a natural id and its dedup id), so the child proof's endpoints
+    /// may coincide, and a prior rewrite whose lhs is that shared term already
+    /// rewrote every occurrence.
+    pub(super) fn expand_congr_all(&mut self, base_id: ProofId, child_id: ProofId) -> ProofId {
         let child_lhs = self.id_to_proof[child_id].lhs();
         let child_rhs = self.id_to_proof[child_id].rhs();
         let mut current = base_id;
@@ -1325,7 +1662,7 @@ impl ProofStore {
 
     /// `proof` followed by the canonicalization of its right-hand side, or
     /// `proof` unchanged when that container is already canonical.
-    fn normalize_step(&mut self, proof: ProofId) -> ProofId {
+    pub(super) fn normalize_step(&mut self, proof: ProofId) -> ProofId {
         let lhs = self.id_to_proof[proof].lhs();
         let rhs = self.id_to_proof[proof].rhs();
         let normalized = self.normalize_container(rhs);
@@ -1341,7 +1678,12 @@ impl ProofStore {
     /// A congruence step's middle-term check, the counterpart of the one
     /// [`crate::proofs::proof_head::trans`] makes: the child the step rewrites
     /// has to be the child it starts at. Panics otherwise.
-    fn assert_congr_starts_at_child(&self, base: TermId, child_index: usize, child: ProofId) {
+    pub(super) fn assert_congr_starts_at_child(
+        &self,
+        base: TermId,
+        child_index: usize,
+        child: ProofId,
+    ) {
         let child_lhs = self.id_to_proof[child].lhs();
         let base_child = match self.term_dag.get(base) {
             Term::App(_, children) => children.get(child_index).copied(),

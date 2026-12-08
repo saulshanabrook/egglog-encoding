@@ -1,10 +1,14 @@
 # Lifting derivations to source proofs
 
 A provenance derivation explains a row in the program produced by congruence
-lowering. The congruence pass tags each action list it generates with the
-operation it performs, and lifting interprets a row by the tag of the action
-list that wrote it. Only this stage assigns source-equality meanings to
-generated operations:
+lowering. [`lift`] takes the program before flattening and lowering together
+with the derivations, and returns a proof of each derived row about the
+flattened program.
+
+The congruence pass tags each action list it generates with the operation it
+performs, and lifting interprets a row by the tag of the action list that
+wrote it. Only this stage assigns source-equality meanings to generated
+operations:
 
 | Lowered operation | Source proof |
 | --- | --- |
@@ -24,9 +28,10 @@ Provenance explains this as an ordinary rule firing with two premises. The
 lifter interprets those premises as `a = b` and `b = c`, then uses transitivity
 to prove `a = c`. Equality reasoning enters here, after reconstruction.
 
-Reconstruction first follows the recorded dependencies. It never repairs a
-missing dependency by consulting a newer row in a mutable table. The lifter then
-builds a shared equality-proof arena; repeated references reuse the same proof.
+Derivations arrive with dependencies before their users, so lifting is one
+pass: each row's proof is built from the proofs of the rows its firing read.
+It never repairs a missing dependency by consulting a newer row in a mutable
+table. Proofs are shared; repeated references reuse the same proof.
 
 A source rule's premises determine its substitution. The head is replayed in
 source order, using recorded constructor reads to connect written terms to the

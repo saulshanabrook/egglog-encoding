@@ -908,10 +908,12 @@ impl Instrument<'_> {
 mod tests {
     use super::*;
     use crate::EGraph;
+    use crate::TermDag;
     use crate::ast::{ResolvedNCommand, sanitize_internal_names};
     use crate::congruence::{Origin, Pass as CongruencePass, State as CongruenceState};
-    use crate::proofs::congruence_provenance::lift;
-    use crate::proofs::flatten::flatten_program;
+    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis, global_bindings, lift};
+    use crate::proofs::flatten::{flatten_program, lift as lift_flattening};
+    use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
     use crate::proofs::provenance_extraction::Derivations;
 
@@ -978,12 +980,27 @@ mod tests {
                     .iter()
                     .map(|command| origins[*command].clone())
                     .collect();
-                let (raw, roots) =
-                    lift(&graph, source, &lists, &origins, &derivations, &imported).unwrap();
-                let (mut store, proofs) =
-                    raw.lift_with(source, &roots, HashMap::default(), Default::default(), None);
-                for proof in proofs {
-                    store.check_proof(proof, source).unwrap();
+                let mut store =
+                    ProofStore::new(TermDag::default(), HashMap::default(), Default::default());
+                let globals = global_bindings(source, &mut store.term_dag).unwrap();
+                let mut synthesis = Synthesis::default();
+                let mut proofs = ProofBuilder {
+                    store: &mut store,
+                    synthesis: &mut synthesis,
+                };
+                let lifted = lift(
+                    &graph,
+                    source,
+                    &lists,
+                    &origins,
+                    &globals,
+                    &derivations,
+                    &mut proofs,
+                )
+                .unwrap();
+                lift_flattening(source, &mut proofs);
+                for root in &imported {
+                    store.check_proof(lifted[root.0], source).unwrap();
                 }
             }
         }

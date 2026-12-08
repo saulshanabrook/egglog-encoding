@@ -4,7 +4,7 @@ use crate::{
     Term, TermDag, TermId,
     ast::ResolvedNCommand,
     typechecking::PrimitiveValidator,
-    util::{HashMap, HashSet, IndexMap, IndexSet, SymbolGen},
+    util::{HashMap, HashSet, IndexMap, SymbolGen},
 };
 
 use egglog_ast::generic_ast::Literal;
@@ -14,11 +14,6 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-define_id!(
-    pub(super) RawProofId,
-    u32,
-    "An identifier for a proof in a RawProofStore"
-);
 define_id!(pub ProofId, u32, "An identifier for a proof in a ProofStore");
 
 impl fmt::Display for ProofId {
@@ -44,134 +39,44 @@ pub fn proof_term_to_string(dag: &TermDag, proof: TermId) -> String {
     buffer
 }
 
-/// Proofs about the lowered program's rows, assembled before lifting.
-#[derive(Default)]
-pub(super) struct RawProofStore {
-    pub(super) term_dag: TermDag,
-    /// The proofs added so far, hash-consed: a [`RawProofId`] is an index into
-    /// it, and equal ids mean equal trees.
-    store: IndexSet<RawProof>,
-}
-
-impl RawProofStore {
-    pub(super) fn get(&self, proof: RawProofId) -> &RawProof {
-        &self.store[proof.index()]
-    }
-
-    /// Stored raw operations, including Eval side conditions.
-    pub(super) fn proofs(&self) -> impl Iterator<Item = (RawProofId, &RawProof)> {
-        self.store
-            .iter()
-            .enumerate()
-            .map(|(i, proof)| (RawProofId::from_usize(i), proof))
-    }
-}
-
-/// Recorded evidence that can be lifted against the command history of the
-/// same e-graph. Later commands do not change its checking context.
+/// Proofs captured from an e-graph, with the source positions of the head
+/// conclusions they depend on. Later commands do not change what they prove.
 pub struct RecordedProofs {
     pub(super) program_len: usize,
-    pub(super) raw: RawProofStore,
-    pub(super) roots: Vec<RawProofId>,
-    pub(super) normalizers: HashMap<String, PrimitiveValidator>,
-    pub(super) value_heads: HashSet<String>,
+    pub(super) store: ProofStore,
+    pub(super) roots: Vec<ProofId>,
+    pub(super) conclusions: Vec<(ProofId, HeadConclusion)>,
 }
 
 impl fmt::Debug for RecordedProofs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordedProofs")
             .field("roots", &self.roots)
-            .field("steps", &self.raw.store.len())
+            .field("steps", &self.store.id_to_proof.n_ids())
             .finish_non_exhaustive()
     }
 }
 
 impl RecordedProofs {
-    /// The checking-program prefix against which these inputs were recorded.
+    /// The checking-program prefix against which these proofs were recorded.
     pub fn checking_program<'a>(&self, graph: &'a crate::EGraph) -> &'a [ResolvedNCommand] {
         &graph.proof_check_program[..self.program_len]
     }
 }
 
-/// The rows a head's actions looked up, which replaying the head needs.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
-pub(super) struct HeadEvidence {
-    /// The view row each interned term found, in the order the head builds
-    /// the terms.
-    pub bridges: Vec<RawProofId>,
-    /// The row binding each global the head reads, by the global's name.
-    pub globals: Vec<(String, RawProofId)>,
-}
-
-/// Which conclusion of a top-level action a proof is.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+/// Where a source head states a conclusion: a column of the head's replay
+/// (see [`crate::proofs::proof_head`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum HeadConclusion {
-    /// A column of the action's replay; see [`crate::proofs::proof_head`].
-    Column(usize),
-    /// The value the action binds a global to.
-    Binding,
-}
-
-/// Justifies a single grounded equality t1 = t2.
-/// Compared to [`Proof`], a [`RawProof`] leaves out the implicit [`Proposition`] being proven (in some cases) and
-/// leaves off the implicit rule substitution.
-/// Lifting to a [`Proof`] with [`ProofStore::lift`] fills in these details.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(super) enum RawProof {
-    /// Equalities added at the top level are justified by fiat.
-    Fiat(TermId, TermId),
-    /// Given a rule name and proofs for each premise, produces a proof of a
-    /// grounded equality from the head of the rule. The substitution is implicit —
-    /// in [`Justification::Rule`] it is explicit.
-    ///
-    /// The second list holds one *bridge* premise per subterm the head interned —
-    /// the view-row proof that says which e-class it landed in — in construction
-    /// order. The column names which proof of the head's lowering this is (see
-    /// [`crate::proofs::proof_head`]); lifting derives the equality from that
-    /// and the bridges, so the row stores no terms.
-    Rule(String, Vec<RawProofId>, HeadEvidence, i64),
-    /// A top-level action's conclusion and the view rows its constructors read.
-    Action(usize, HeadEvidence, HeadConclusion),
-    /// A lowered merge effect; no column denotes the function's resulting row.
-    MergeHead(String, RawProofId, RawProofId, HeadEvidence, Option<usize>),
-    Trans(RawProofId, RawProofId),
-    Sym(RawProofId),
-    /// given a proof that t1 = f(..., ci, ...)
-    /// and the child index i of ci in the term f(..., ci, ...)
-    /// and a proof that ci = c2,
-    /// produces a justification that t1 = f(..., c2, ...)
-    Congr(RawProofId, usize, RawProofId),
-    /// Given a proof that `t1 = c` and a child proof `a = b`, produces a
-    /// justification that `t1 = c'` where every child of `c` equal to `a` is
-    /// replaced by `b`. Minted by container rebuilds, which see elements in
-    /// value order rather than the term form's canonical child order.
-    /// Desugared by [`ProofStore::lift`] into positional
-    /// [`Justification::Congr`] steps computed against the actual term.
-    CongrAll(RawProofId, RawProofId),
-    /// given a proof that t1 = f(..., ci, ...) and the child index i,
-    /// produces a justification that ci = ci.
-    Proj(RawProofId, usize),
-    /// A rule body read an element out of a container with a primitive: the
-    /// rule, the call's index in that rule's body, and a proof per argument.
-    /// Justifies that the element equals itself.
-    ///
-    /// The call is named by where it sits rather than by the primitive's name,
-    /// which would not pin down a validator since primitives are overloaded.
-    /// [`ProofStore::lift`] runs that validator on the argument terms and
-    /// desugars this into one or more [`RawProof::Proj`] steps along the path to
-    /// the result.
-    ProjPrim(String, usize, Vec<RawProofId>),
-    /// A scalar value computed from body bindings, including container side conditions.
-    BodyValue(String, usize, Vec<(String, RawProofId)>),
-    /// Given a proof that `t1 = c` for a container term `c`, produces a proof of
-    /// `t1 = normalize(c)` — the container's canonicalization (reorder/dedup/
-    /// merge), which a structural `Congr` chain can't express.
-    ContainerNormalize(RawProofId),
-    /// Marks the proof of a container side condition (a container-producing
-    /// primitive applied in a rule body). It carries nothing: the side condition
-    /// is re-evaluated against the rule body when checked (see
-    /// `check_side_condition`), so the proof needs no term.
-    Eval,
+    /// A column of a top-level action, by the action's index. `union` gives
+    /// the operand order of a `union`'s conclusion.
+    Action {
+        action: usize,
+        column: usize,
+        union: Option<bool>,
+    },
+    /// A column of the head of the rule the proof names.
+    Rule { column: usize },
 }
 
 /// A [`ProofStore`] is similar to a [`TermDag`].
@@ -244,10 +149,7 @@ pub struct Proof {
 /// Some justifications are axioms of egglog, like Sym, Trans, and Congr.
 /// Other justifications are based on user input, like Fiat, Rule, and MergeFn.
 ///
-/// Compared to the crate-internal `RawProof`, a [`Justification`] is always paired with the
-/// [`Proposition`] being proven (in a [`Proof`]).
-/// Additionally, [`Justification::Rule`] includes the explicit substitution mapping variable names to terms,
-/// while `RawProof::Rule` leaves this implicit.
+/// A [`Justification`] is always paired with the [`Proposition`] being proven (in a [`Proof`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Justification {
     /// Equalities added at the top level are justified by fiat.
@@ -363,16 +265,6 @@ impl Hash for Justification {
             }
             _ => {}
         }
-    }
-}
-
-impl RawProofStore {
-    pub(super) fn add_proof(&mut self, proof: RawProof) -> RawProofId {
-        if let Some(id) = self.store.get_index_of(&proof) {
-            return RawProofId::from_usize(id);
-        }
-        self.store.insert(proof);
-        RawProofId::from_usize(self.store.len() - 1)
     }
 }
 
@@ -639,40 +531,28 @@ impl Proof {
     }
 }
 
-/// A packed row unpacks to exactly the composition its skeleton states. The
-/// compositions below are written out by hand rather than generated, so they are
-/// an oracle rather than a second copy of the instantiation.
-///
-/// [`RawProofStore::add_proof`] hash-conses, so the unpacked row and the
-/// hand-written chain land on the same [`RawProofId`] exactly when they are the
-/// same tree, which is where `assert_agree` compares them.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::congruence_lifting::{CongruenceLifter, ProofBuilder, Synthesis};
+    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis};
 
     /// A step that names a child it does not start at is rejected rather than
     /// minting a proof of an equality nothing established.
     #[test]
     #[should_panic(expected = "congruence step 1 does not start at that child")]
     fn a_congruence_step_at_the_wrong_child_is_rejected() {
-        let mut raw = RawProofStore::default();
-        let [a, b, c] = ["a", "b", "c"].map(|name| raw.term_dag.app(name.to_string(), vec![]));
-        let app = raw.term_dag.app("f".to_string(), vec![a, b]);
-        let row = raw.add_proof(RawProof::Fiat(app, app));
-        let step = raw.add_proof(RawProof::Fiat(a, c));
-        let wrong = raw.add_proof(RawProof::Congr(row, 1, step));
-        let mut store =
-            ProofStore::new(raw.term_dag.clone(), HashMap::default(), HashSet::default());
-        let mut proof_ids = DenseIdMap::new();
+        let mut dag = TermDag::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| dag.app(name.to_string(), vec![]));
+        let app = dag.app("f".to_string(), vec![a, b]);
+        let mut store = ProofStore::new(dag, HashMap::default(), HashSet::default());
         let mut synthesis = Synthesis::default();
-        CongruenceLifter::new(&[], &HashMap::default(), &raw, &mut proof_ids).proof(
-            &mut ProofBuilder {
-                store: &mut store,
-                synthesis: &mut synthesis,
-            },
-            wrong,
-        );
+        let mut proofs = ProofBuilder {
+            store: &mut store,
+            synthesis: &mut synthesis,
+        };
+        let row = proofs.fiat(app, app);
+        let step = proofs.fiat(a, c);
+        proofs.congr(row, 1, step);
     }
 
     /// A store holding one `Fiat` over the term `f(a, b)`, treated as a value

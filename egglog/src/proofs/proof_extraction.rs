@@ -1,7 +1,11 @@
 #![doc = include_str!("proof_extraction.md")]
 
+use crate::TermDag;
 use crate::ast::{Fact, NCommand, ResolvedNCommand, desugar::desugar_prove};
-use crate::proofs::congruence_lifting::ProofVisitor;
+use crate::proofs::congruence_lifting::{
+    ProofBuilder, ProofVisitor, Synthesis, global_bindings, visit_origins,
+};
+use crate::proofs::flatten::lift as lift_flattening;
 use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
 use crate::util::HashSet;
 use crate::{EGraph, Error as EgglogError, ResolvedCall, Value};
@@ -150,17 +154,27 @@ impl EGraph {
             .provenance_registry
             .as_ref()
             .unwrap_or_else(|| panic!("no recorded provenance to prove {named} from"));
-        let (raw, roots) = registry
-            .extract(self, &[evidence])
-            .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"));
-        let (mut proof_store, roots) = raw.lift_with(
-            &self.proof_check_program,
-            &roots,
+        let program = self.proof_check_program.as_slice();
+        let mut proof_store = ProofStore::new(
+            TermDag::default(),
             container_normalizers,
             prim_value_constructors,
-            visit,
         );
-        let proof_id = roots[0];
+        let globals = global_bindings(program, &mut proof_store.term_dag)
+            .unwrap_or_else(|_| panic!("failed to gather globals from program"));
+        let mut synthesis = Synthesis::default();
+        let mut proofs = ProofBuilder {
+            store: &mut proof_store,
+            synthesis: &mut synthesis,
+        };
+        let proof_id = registry
+            .lift(self, &[evidence], &globals, &mut proofs)
+            .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"))[0];
+        lift_flattening(program, &mut proofs);
+        if let Some(visit) = visit {
+            let conclusions = proofs.conclusions(&[proof_id]);
+            visit_origins(program, &proof_store, &conclusions, visit);
+        }
 
         // If the existence proof is a single-premise rule, strip that wrapping rule
         // and use its premise; otherwise use the proof as-is (an existence proof need

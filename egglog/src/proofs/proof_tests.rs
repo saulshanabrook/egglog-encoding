@@ -5,8 +5,8 @@ mod tests {
         ResolvedFact, RuleEvalMode, remove_globals::remove_globals, sanitize_internal_names,
     };
     use crate::congruence::Origin;
-    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis};
-    use crate::proofs::flatten::{flat_body, flatten_program};
+    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis, global_bindings};
+    use crate::proofs::flatten::{flat_body, flatten_program, lift as lift_flattening};
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
@@ -1163,14 +1163,18 @@ mod tests {
                 "rule {name} produced no recorded effects"
             );
         }
-        let (raw, roots) = registry.extract(&graph, &roots).unwrap();
-        let (mut store, roots) = raw.lift_with(
-            graph.proof_checking_program(),
-            &roots,
-            HashMap::default(),
-            Default::default(),
-            None,
-        );
+        let program = graph.proof_checking_program();
+        let mut store = ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
+        let globals = global_bindings(program, &mut store.term_dag).unwrap();
+        let mut synthesis = Synthesis::default();
+        let mut proofs = ProofBuilder {
+            store: &mut store,
+            synthesis: &mut synthesis,
+        };
+        let roots = registry
+            .lift(&graph, &roots, &globals, &mut proofs)
+            .unwrap();
+        lift_flattening(program, &mut proofs);
         for proof in roots {
             store
                 .check_proof(proof, graph.proof_checking_program())

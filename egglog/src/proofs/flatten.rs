@@ -5,9 +5,9 @@ use crate::ast::{
     ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule, ResolvedVar,
 };
 use crate::flatten::{PatternAtom, flatten_pattern};
-use crate::util::{FreshGen, HashMap, HashSet, IndexMap, SymbolGen};
+use crate::util::{FreshGen, HashSet, IndexMap, SymbolGen};
 
-use super::congruence_lifting::ProofBuilder;
+use super::congruence_lifting::{ProofBuilder, rules_by_name};
 use super::proof_checker::is_container_side_condition;
 use super::proof_format::{Justification, ProofId};
 use super::proof_head::{congr, sym};
@@ -209,15 +209,15 @@ fn lift_fact(
     proof
 }
 
-/// Lift a proof about the flattened program to a proof about the program
-/// before flattening, whose rules are `rules`.
+/// Lift proofs about the flattening of `program` to proofs about `program`.
 ///
 /// On entry, every rule step in `proofs` has one premise for each fact of its
 /// rule's [`flat_body`], in order, and a substitution for that body's
 /// variables. On return, each has one premise for each fact the rule was
 /// written with and binds only the rule's own variables. Other steps and all
 /// conclusions are unchanged. Panics if a rule step does not have this form.
-pub(crate) fn lift(rules: &HashMap<&str, &ResolvedRule>, proofs: &mut ProofBuilder<'_>) {
+pub(crate) fn lift(program: &[ResolvedNCommand], proofs: &mut ProofBuilder<'_>) {
+    let rules = rules_by_name(program);
     let steps: Vec<ProofId> = proofs
         .store
         .proofs()
@@ -272,16 +272,23 @@ pub(crate) fn lift(rules: &HashMap<&str, &ResolvedRule>, proofs: &mut ProofBuild
 
 #[cfg(test)]
 mod tests {
-    use super::super::congruence_lifting::{CongruenceLifter, Synthesis, global_bindings};
-    use super::super::proof_checker::ProofCheckError;
+    use super::super::congruence_lifting::Synthesis;
     use super::super::proof_format::{Proof, ProofStore, Proposition};
     use super::*;
-    use crate::{EGraph, TermDag};
-    use egglog_numeric_id::DenseIdMap;
+    use crate::{EGraph, TermDag, TermId};
 
-    /// Lift a firing of `(= x (F (A)))`, whose flat body binds `(A)` first.
-    /// Returns the result of checking the lifted premise and the lifted step.
-    fn check_lift(reverse_child: bool) -> [Result<(), ProofCheckError>; 2] {
+    /// A firing of `(= x (F (A)))`, whose flat body binds `(A)` first: the
+    /// program, its rule, and a store holding `child`, a proof of the flat
+    /// fact binding `(A)`, and a proof of `(F (B))`.
+    struct Nested {
+        graph: EGraph,
+        store: ProofStore,
+        child: ProofId,
+        parent: ProofId,
+        terms: [TermId; 3],
+    }
+
+    fn nested(reverse_child: bool) -> Nested {
         let mut graph = EGraph::new_with_proofs();
         graph
             .parse_and_run_program(
@@ -293,15 +300,6 @@ mod tests {
         ",
             )
             .unwrap();
-        let program = &graph.proof_check_program;
-        let rule = program
-            .iter()
-            .find_map(|command| match command {
-                ResolvedNCommand::NormRule { rule } => Some(rule),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(flat_body(rule).len(), 2);
         let mut dag = TermDag::default();
         let a = dag.app("A".into(), vec![]);
         let b = dag.app("B".into(), vec![]);
@@ -309,7 +307,7 @@ mod tests {
         let ffb = dag.app("F".into(), vec![fb]);
         let mut store = ProofStore::new(dag, Default::default(), Default::default());
         // Both orientations are valid source axioms, but only B=A can expand
-        // the child of F(B). The independent checker must catch the wrong one.
+        // the child of F(B).
         let child = if reverse_child {
             Proposition::new(a, b)
         } else {
@@ -321,6 +319,37 @@ mod tests {
         let parent = store
             .id_to_proof
             .push(Proof::new(Proposition::new(fb, fb), Justification::Fiat));
+        Nested {
+            graph,
+            store,
+            child,
+            parent,
+            terms: [b, fb, ffb],
+        }
+    }
+
+    fn rule(program: &[ResolvedNCommand]) -> &ResolvedRule {
+        program
+            .iter()
+            .find_map(|command| match command {
+                ResolvedNCommand::NormRule { rule } => Some(rule),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn lifting_reconstructs_a_nested_premise_from_existing_equalities() {
+        let Nested {
+            graph,
+            mut store,
+            child,
+            parent,
+            terms: [b, fb, ffb],
+        } = nested(false);
+        let program = graph.proof_checking_program();
+        let rule = rule(program);
+        assert_eq!(flat_body(rule).len(), 2);
         let mut synthesis = Synthesis::default();
         let mut proofs = ProofBuilder {
             store: &mut store,
@@ -329,10 +358,6 @@ mod tests {
         let mut flat = [child, parent].into_iter();
         let premise = lift_fact(&rule.body[0], &mut flat, &mut proofs);
         assert!(flat.next().is_none());
-        if reverse_child {
-            // Lifting a step assumes valid premises, so only the premise is checked.
-            return [store.check_proof(premise, program).map(|_| ()), Ok(())];
-        }
         assert_eq!(
             proofs
                 .store
@@ -350,10 +375,7 @@ mod tests {
                     .collect(),
             },
         ));
-        lift(
-            &HashMap::from_iter([(rule.name.as_str(), rule)]),
-            &mut proofs,
-        );
+        lift(program, &mut proofs);
         let Justification::Rule {
             premise_proofs,
             substitution,
@@ -364,10 +386,35 @@ mod tests {
         };
         assert_eq!(premise_proofs, &[premise]);
         assert_eq!(substitution.keys().collect::<Vec<_>>(), ["x"]);
-        [
-            store.check_proof(premise, program).map(|_| ()),
-            store.check_proof(step, program).map(|_| ()),
-        ]
+        store.check_proof(premise, program).unwrap();
+        store.check_proof(step, program).unwrap();
+    }
+
+    /// The checker rejects the nested premise built from a child proof in
+    /// the wrong orientation. [`congr`] refuses to build it, so it is stated
+    /// by hand.
+    #[test]
+    fn checker_rejects_a_child_proof_in_the_wrong_coordinates() {
+        let Nested {
+            graph,
+            mut store,
+            child,
+            parent,
+            terms: [_, fb, _],
+        } = nested(true);
+        let premise = store.id_to_proof.push(Proof::new(
+            Proposition::new(fb, fb),
+            Justification::Congr {
+                proof: parent,
+                child_index: 0,
+                child_proof: child,
+            },
+        ));
+        assert!(
+            store
+                .check_proof(premise, graph.proof_checking_program())
+                .is_err()
+        );
     }
 
     #[test]
@@ -391,49 +438,19 @@ mod tests {
         let matched = terms.app("F".into(), vec![inner]);
         let built = terms.app("G".into(), vec![matched, a]);
         let sort = graph.get_sort_by_name("E").unwrap().clone();
-        let recorded = graph
-            .record_existing_terms(&terms, &[(built, sort)])
+        let program = graph.proof_checking_program();
+        let (mut proofs, roots) = graph
+            .compose_existing_terms(&terms, &[(built, sort)])
             .unwrap();
-        let program = &graph.proof_check_program[..recorded.program_len];
-        let mut store = ProofStore::new(
-            recorded.raw.term_dag.clone(),
-            recorded.normalizers.clone(),
-            recorded.value_heads.clone(),
-        );
-        let globals = global_bindings(program, &mut store.term_dag).unwrap();
-        let mut synthesis = Synthesis::default();
-        let mut proofs = ProofBuilder {
-            store: &mut store,
-            synthesis: &mut synthesis,
-        };
-        let mut ids = DenseIdMap::new();
-        let mut lifting = CongruenceLifter::new(program, &globals, &recorded.raw, &mut ids);
-        let roots: Vec<_> = recorded
-            .roots
-            .iter()
-            .map(|&root| lifting.proof(&mut proofs, root))
-            .collect();
         let flattened = flatten_program(program.to_vec());
         for &root in &roots {
             proofs.store.check_proof(root, &flattened).unwrap();
             assert!(proofs.store.check_proof(root, program).is_err());
         }
-        lift(lifting.rules(), &mut proofs);
+        let mut store = proofs.finish(&roots, None);
         for &root in &roots {
-            proofs.store.check_proof(root, program).unwrap();
-            assert!(proofs.store.check_proof(root, &flattened).is_err());
+            store.check_proof(root, program).unwrap();
+            assert!(store.check_proof(root, &flattened).is_err());
         }
-    }
-
-    #[test]
-    fn lifting_reconstructs_a_nested_premise_from_existing_equalities() {
-        let [premise, step] = check_lift(false);
-        premise.unwrap();
-        step.unwrap();
-    }
-
-    #[test]
-    fn checker_rejects_a_child_proof_in_the_wrong_coordinates() {
-        assert!(check_lift(true)[0].is_err());
     }
 }
