@@ -93,23 +93,29 @@ impl RecordedProofs {
     }
 }
 
-/// Justifies a single grounded equality t1 = t2.
-/// Corresponds closely to the proof header in [`proof_encoding_helpers.rs`](crate::proofs::proof_encoding_helpers).
-/// Compared to [`Proof`], a [`RawProof`] leaves out the implicit [`Proposition`] being proven (in some cases) and
-/// leaves off the implicit rule substitution.
-/// Lifting to a [`Proof`] with [`ProofStore::lift`] fills in these details.
+/// The rows a head's actions looked up, which replaying the head needs.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub(super) struct HeadEvidence {
+    /// The view row each interned term found, in the order the head builds
+    /// the terms.
     pub bridges: Vec<RawProofId>,
+    /// The row binding each global the head reads, by the global's name.
     pub globals: Vec<(String, RawProofId)>,
 }
 
+/// Which conclusion of a top-level action a proof is.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) enum HeadConclusion {
+    /// A column of the action's replay; see [`crate::proofs::proof_head`].
     Column(usize),
+    /// The value the action binds a global to.
     Binding,
 }
 
+/// Justifies a single grounded equality t1 = t2.
+/// Compared to [`Proof`], a [`RawProof`] leaves out the implicit [`Proposition`] being proven (in some cases) and
+/// leaves off the implicit rule substitution.
+/// Lifting to a [`Proof`] with [`ProofStore::lift`] fills in these details.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) enum RawProof {
     /// Equalities added at the top level are justified by fiat.

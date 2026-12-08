@@ -290,7 +290,7 @@ impl Pass<'_> {
         self.pending
             .extend(commands.into_iter().map(|command| LoweredCommand {
                 command,
-                origin: Origin::Subsume,
+                origin: None,
             }));
         marker
     }

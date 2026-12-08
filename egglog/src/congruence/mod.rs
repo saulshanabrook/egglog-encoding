@@ -17,22 +17,38 @@ use std::iter::once;
 use std::slice::from_ref;
 use std::sync::Arc;
 
-/// The source of a generated command.
+/// What a firing of a generated command's actions means for the program this
+/// pass lowered. Rules, functions, and actions are named as that program
+/// names them.
 #[derive(Clone)]
 pub(crate) enum Origin {
-    Source(Arc<ResolvedNCommand>, usize),
+    /// A rule fired. `body` is the query this pass lowered for it.
+    Rule {
+        name: String,
+        body: Arc<[ResolvedFact]>,
+    },
+    /// The top-level action at this index among the program's actions ran.
+    Action(usize),
+    /// One term was given two parents.
+    ParentCollision,
+    /// One term was put in two e-classes.
+    ViewCollision,
+    /// This function's merge expression ran.
+    Merge(String),
+    /// A term's parent was replaced by that parent's parent.
     Compress,
+    /// A row of `function` was rewritten over the representatives of
+    /// `columns`.
     Rebuild {
         function: String,
         columns: Vec<usize>,
     },
-    Subsume,
-    Declaration,
 }
 
 pub(crate) struct LoweredCommand {
     pub command: Command,
-    pub origin: Origin,
+    /// `None` when firing the command proves no equality.
+    pub origin: Option<Origin>,
 }
 
 /// An ordinary program with explicit equality tables and its source correspondence.
@@ -130,20 +146,21 @@ impl<'a> Pass<'a> {
                     .into_iter()
                     .map(|command| LoweredCommand {
                         command,
-                        origin: Origin::Declaration,
+                        origin: None,
                     }),
             );
             pass.state.declared = true;
         }
         for command in commands {
             let rebuild = !skips_rebuild(&command);
-            let lowered = pass.command(Arc::new(command))?;
+            let action = pass.state.next_action;
+            let lowered = pass.command(&command)?;
             out.append(&mut pass.pending);
-            out.extend(lowered);
+            out.extend(pass.tag(lowered, command, action));
             if rebuild {
                 out.push(LoweredCommand {
                     command: Command::RunSchedule(pass.maintenance()),
-                    origin: Origin::Declaration,
+                    origin: None,
                 });
             }
         }
@@ -384,12 +401,54 @@ impl<'a> Pass<'a> {
         ))
     }
 
-    fn command(&mut self, source: Arc<ResolvedNCommand>) -> Result<Vec<LoweredCommand>, Error> {
-        let action = self.state.next_action;
-        if matches!(source.as_ref(), ResolvedNCommand::CoreAction(_)) {
+    /// Pair each command `source` was lowered to with what its firings mean.
+    /// `action` is the number of the next top-level action before `source`.
+    fn tag(
+        &mut self,
+        lowered: Vec<Command>,
+        source: ResolvedNCommand,
+        action: usize,
+    ) -> Vec<LoweredCommand> {
+        let merge = match &source {
+            ResolvedNCommand::Sort { .. } => Some(Origin::ParentCollision),
+            ResolvedNCommand::Function(decl)
+                if decl.subtype == FunctionSubtype::Constructor || decl.role.is_global() =>
+            {
+                Some(Origin::ViewCollision)
+            }
+            ResolvedNCommand::Function(decl) => Some(Origin::Merge(decl.name.clone())),
+            _ => None,
+        };
+        let ran =
+            matches!(source, ResolvedNCommand::CoreAction(_)).then_some(Origin::Action(action));
+        let mut fired = match source {
+            ResolvedNCommand::NormRule { rule } => Some(Origin::Rule {
+                name: rule.name,
+                body: rule.body.into(),
+            }),
+            _ => None,
+        };
+        lowered
+            .into_iter()
+            .map(|command| {
+                let origin = match &command {
+                    Command::Rule { rule } => {
+                        self.origins.remove(&rule.name).or_else(|| fired.take())
+                    }
+                    Command::Function { merge: Some(_), .. } => merge.clone(),
+                    Command::Actions(_) => ran.clone(),
+                    _ => None,
+                };
+                LoweredCommand { command, origin }
+            })
+            .collect()
+    }
+
+    fn command(&mut self, source: &ResolvedNCommand) -> Result<Vec<Command>, Error> {
+        if matches!(source, ResolvedNCommand::CoreAction(_)) {
             self.state.next_action += 1;
         }
-        let commands = match source.as_ref() {
+        let commands = match source {
             ResolvedNCommand::Sort {
                 span,
                 name,
@@ -447,11 +506,7 @@ impl<'a> Pass<'a> {
             ResolvedNCommand::Fail(span, nested) => {
                 let mut out = Vec::new();
                 for command in nested {
-                    out.extend(
-                        self.command(Arc::new(command.clone()))?
-                            .into_iter()
-                            .map(|item| item.command),
-                    );
+                    out.extend(self.command(command)?);
                     if !matches!(command, ResolvedNCommand::Check(..)) && !skips_rebuild(command) {
                         out.push(Command::RunSchedule(self.maintenance()));
                     }
@@ -487,17 +542,7 @@ impl<'a> Pass<'a> {
             }
             _ => vec![source.to_command().make_unresolved()],
         };
-        Ok(commands
-            .into_iter()
-            .map(|command| {
-                let origin = match &command {
-                    Command::Rule { rule } => self.origins.remove(&rule.name),
-                    _ => None,
-                }
-                .unwrap_or_else(|| Origin::Source(source.clone(), action));
-                LoweredCommand { command, origin }
-            })
-            .collect())
+        Ok(commands)
     }
 }
 

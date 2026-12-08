@@ -1,8 +1,10 @@
 # Lifting derivations to source proofs
 
 A provenance derivation explains a row in the program produced by congruence
-lowering. Lifting interprets that row using the compiler's source correspondence.
-Only this stage assigns source-equality meanings to generated operations:
+lowering. The congruence pass tags each action list it generates with the
+operation it performs, and lifting interprets a row by the tag of the action
+list that wrote it. Only this stage assigns source-equality meanings to
+generated operations:
 
 | Lowered operation | Source proof |
 | --- | --- |
@@ -12,6 +14,10 @@ Only this stage assigns source-equality meanings to generated operations:
 | Container rebuilding | Element congruence followed by container normalization |
 | Source rule or action | The source conclusion under the recorded premises and reads |
 | Source function merge | The source merge evaluated on the two colliding rows |
+
+A tag names its rule or function, or numbers its top-level action. The lifter
+finds that item in the source program and reads the head, merge expression, or
+action from there.
 
 For example, compression derives `UF(a, c)` from `UF(a, b)` and `UF(b, c)`.
 Provenance explains this as an ordinary rule firing with two premises. The

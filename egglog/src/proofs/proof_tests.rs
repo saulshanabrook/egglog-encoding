@@ -1148,13 +1148,11 @@ mod tests {
                     .backend
                     .base_values()
                     .unwrap::<i64>(row.vals[evidence + 1]);
-                let block = &registry.sites[&(index as usize / 2)].block;
-                let origin = &registry.origins[registry.blocks[block].command];
-                if let Origin::Source(command, _) = origin
-                    && let GenericNCommand::NormRule { rule } = command.as_ref()
-                    && expected.contains(&rule.name.as_str())
+                let (list, _) = registry.writes[index as usize / 2];
+                if let Some(Origin::Rule { name, .. }) = &registry.origins[list]
+                    && expected.contains(&name.as_str())
                 {
-                    covered.insert(rule.name.clone());
+                    covered.insert(name.clone());
                     roots.push((row.vals[evidence], row.vals[evidence + 1]));
                 }
             });

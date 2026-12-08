@@ -19,50 +19,43 @@ pub(crate) struct Read {
     pub row: Vec<Expr>,
 }
 
-/// An action list whose firings are recorded: a rule's, a top-level command's,
-/// or a merge function's.
+/// One write an action list makes.
 #[derive(Clone)]
-pub(crate) struct Block {
-    /// The lowered command this block belongs to.
-    pub command: usize,
-    /// The rows a firing depends on in recorded order: the query's matches,
-    /// then the lookups its actions make.
-    pub reads: Vec<Read>,
-    /// How many of `reads` are query matches.
-    pub premises: usize,
-    /// The query variables whose values a firing records.
-    pub vars: Vec<String>,
-    /// The relation holding the block's firings, if it writes any row.
-    pub relation: Option<String>,
+pub(crate) struct Write {
+    pub table: String,
+    /// How many lookups the actions make before this write.
+    pub lookups: usize,
 }
 
-/// One write in the program. Rows name the write that produced them by its
-/// key in [`RecordedProgram::sites`].
+/// An action list whose firings are recorded: a rule's, a top-level command's,
+/// or a merge function's.
+///
+/// A firing's row holds the values of `vars`, then the evidence of each of
+/// `reads`, then `traces` read traces, then the firing's ID.
 #[derive(Clone)]
-pub(crate) struct Site {
-    pub block: String,
-    /// The write's position among its block's writes.
-    pub site: usize,
-    pub table: String,
-    /// How many lookups the block's actions make before this write.
-    pub reads: usize,
+pub(crate) struct ActionList {
+    /// The rows a firing depends on: the query's matches, then the lookups
+    /// its actions make.
+    pub reads: Vec<Read>,
+    /// How many of `reads` are query matches.
+    pub matches: usize,
+    /// The query variables whose values a firing records.
+    pub vars: Vec<String>,
+    pub traces: usize,
+    pub writes: Vec<Write>,
+    /// The relation holding the list's firings, if it writes any row.
+    pub relation: Option<String>,
 }
 
 pub(crate) struct RecordedProgram {
     pub commands: Vec<Command>,
-    pub blocks: HashMap<String, Block>,
-    pub records: HashMap<String, Record>,
-    pub sites: HashMap<usize, Site>,
-}
-
-/// The columns of one firing relation before the firing's ID: variable
-/// values, then a pair per query match, a pair per lookup, and the traces.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Record {
-    pub vars: usize,
-    pub premises: usize,
-    pub reads: usize,
-    pub traces: usize,
+    /// The recorded action lists in the order they were numbered, each with
+    /// the index of the input command it belongs to.
+    pub lists: Vec<(usize, ActionList)>,
+    /// For each write in the order they were numbered, its action list's
+    /// number and its position among that list's writes. A row's evidence
+    /// holds twice its write's number, plus one for a swapped write.
+    pub writes: Vec<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -84,10 +77,13 @@ pub(crate) struct State {
     canonicalizers: HashSet<String>,
     /// Sorts whose values are, or contain, table-assigned IDs.
     id_sorts: HashSet<String>,
-    schemas: HashMap<(Vec<String>, Record), String>,
+    /// Firing relations by column sorts and the number of variables,
+    /// matches, lookups, and traces among them.
+    schemas: HashMap<(Vec<String>, [usize; 4]), String>,
     declared: bool,
-    pub next_block: usize,
-    pub next_site: usize,
+    /// The numbers of the next action list and the next write.
+    pub next_list: usize,
+    pub next_write: usize,
     pub force_naive: bool,
 }
 
@@ -105,8 +101,8 @@ impl State {
             id_sorts: HashSet::default(),
             schemas: HashMap::default(),
             declared: false,
-            next_block: 0,
-            next_site: 0,
+            next_list: 0,
+            next_write: 0,
             force_naive: false,
         }
     }
@@ -123,7 +119,8 @@ type Evidence = (Expr, Expr);
 
 #[derive(Default)]
 struct Context {
-    name: String,
+    /// The number of the action list being instrumented.
+    list: usize,
     /// The variable holding this firing's ID.
     firing: String,
     vars: Vec<(String, String)>,
@@ -131,7 +128,7 @@ struct Context {
     lookups: Vec<Evidence>,
     reads: Vec<Read>,
     traces: Vec<Expr>,
-    next_site: usize,
+    writes: Vec<Write>,
     needs_read_context: bool,
     aliases: HashMap<String, Expr>,
     interns: HashMap<(String, Vec<Atom>), (Expr, Evidence)>,
@@ -145,9 +142,8 @@ struct Instrument<'a> {
     parser: &'a mut Parser,
     state: &'a mut State,
     declarations: Vec<Command>,
-    blocks: HashMap<String, Block>,
-    records: HashMap<String, Record>,
-    sites: HashMap<usize, Site>,
+    lists: Vec<(usize, ActionList)>,
+    writes: Vec<(usize, usize)>,
 }
 
 pub(crate) fn instrument(
@@ -159,9 +155,8 @@ pub(crate) fn instrument(
         parser,
         state,
         declarations: Vec::new(),
-        blocks: HashMap::default(),
-        records: HashMap::default(),
-        sites: HashMap::default(),
+        lists: Vec::new(),
+        writes: Vec::new(),
     };
     let mut commands = Vec::new();
     if !pass.state.declared {
@@ -182,9 +177,8 @@ pub(crate) fn instrument(
     }
     RecordedProgram {
         commands,
-        blocks: pass.blocks,
-        records: pass.records,
-        sites: pass.sites,
+        lists: pass.lists,
+        writes: pass.writes,
     }
 }
 
@@ -245,9 +239,12 @@ impl Instrument<'_> {
             .expect("generated provenance program must parse")
     }
 
-    fn context(&mut self, name: String) -> Context {
+    /// Start instrumenting the next action list.
+    fn context(&mut self) -> Context {
+        let list = self.state.next_list;
+        self.state.next_list += 1;
         Context {
-            name,
+            list,
             firing: self.parser.symbol_gen.fresh("firing"),
             ..Default::default()
         }
@@ -323,20 +320,20 @@ impl Instrument<'_> {
     }
 
     fn relation(&mut self, context: &Context) -> String {
-        let record = Record {
-            vars: context.vars.len(),
-            premises: context.premises.len(),
-            reads: context.lookups.len(),
-            traces: context.traces.len(),
-        };
+        let counts = [
+            context.vars.len(),
+            context.premises.len(),
+            context.lookups.len(),
+            context.traces.len(),
+        ];
         let sort = self.state.sort.clone();
         let mut input: Vec<_> = context.vars.iter().map(|(_, sort)| sort.clone()).collect();
-        for _ in 0..record.premises + record.reads {
+        for _ in 0..counts[1] + counts[2] {
             input.extend([sort.clone(), "i64".to_owned()]);
         }
-        input.extend((0..record.traces).map(|_| self.state.trace_sort.clone()));
+        input.extend((0..counts[3]).map(|_| self.state.trace_sort.clone()));
         input.push(sort);
-        let key = (input.clone(), record.clone());
+        let key = (input.clone(), counts);
         if let Some(name) = self.state.schemas.get(&key) {
             return name.clone();
         }
@@ -355,26 +352,20 @@ impl Instrument<'_> {
             identity_vals: None,
             cost: None,
         });
-        self.records.insert(name.clone(), record);
         self.state.schemas.insert(key, name.clone());
         name
     }
 
     /// Number the next write of `table` and return the index its rows carry.
-    fn site(&mut self, table: &str, context: &mut Context) -> i64 {
-        let site = self.state.next_site;
-        self.state.next_site += 1;
-        self.sites.insert(
-            site,
-            Site {
-                block: context.name.clone(),
-                site: context.next_site,
-                table: table.to_owned(),
-                reads: context.lookups.len(),
-            },
-        );
-        context.next_site += 1;
-        2 * site as i64
+    fn write(&mut self, table: &str, context: &mut Context) -> i64 {
+        let number = self.state.next_write;
+        self.state.next_write += 1;
+        self.writes.push((context.list, context.writes.len()));
+        context.writes.push(Write {
+            table: table.to_owned(),
+            lookups: context.lookups.len(),
+        });
+        2 * number as i64
     }
 
     fn lookup(&mut self, table: String, key: Vec<Expr>, evidence: Evidence, context: &mut Context) {
@@ -424,7 +415,7 @@ impl Instrument<'_> {
                 .is_some_and(|table| table.interner)
         {
             let table = table.to_owned();
-            let index = int(self.site(&table, context));
+            let index = int(self.write(&table, context));
             let key = args
                 .iter()
                 .map(|arg| match arg {
@@ -538,7 +529,7 @@ impl Instrument<'_> {
                         .collect();
                     let value = self.expression(value, context, &mut out);
                     if self.state.tables.contains_key(&table) {
-                        let index = self.site(&table, context);
+                        let index = self.write(&table, context);
                         // The write's index also says which operand was larger.
                         let index = if let Some((first, _)) = ordered_pair(&args, &value) {
                             let first = first.clone();
@@ -589,7 +580,7 @@ impl Instrument<'_> {
         command: usize,
     ) -> Vec<Action> {
         let mut relation = None;
-        if context.next_site > 0 {
+        if !context.writes.is_empty() {
             let relation = relation.insert(self.relation(&context)).clone();
             let firing = variable(context.firing.clone());
             let mut row: Vec<_> = context
@@ -644,16 +635,18 @@ impl Instrument<'_> {
                 ),
             );
         }
-        self.blocks.insert(
-            context.name,
-            Block {
-                command,
-                premises: context.premises.len(),
+        debug_assert_eq!(context.list + 1, self.state.next_list);
+        self.lists.push((
+            command,
+            ActionList {
+                matches: context.premises.len(),
                 reads: context.reads,
                 vars: context.vars.into_iter().map(|(name, _)| name).collect(),
+                traces: context.traces.len(),
+                writes: context.writes,
                 relation,
             },
-        );
+        ));
         actions
     }
 
@@ -666,7 +659,7 @@ impl Instrument<'_> {
         merge: &mut GenericMerge<String, String>,
         command: usize,
     ) {
-        let mut context = self.context(format!("merge:{name}"));
+        let mut context = self.context();
         let evidence = |row: &str| -> Evidence {
             (
                 variable(format!("{row}{noutputs}")),
@@ -751,7 +744,7 @@ impl Instrument<'_> {
                     either(old.1, new.1, int(0)),
                 ));
                 // Otherwise the row is this firing's own write.
-                let own = int(self.site(name, &mut context));
+                let own = int(self.write(name, &mut context));
                 let otherwise = |own: Expr, kept: String, pass: &Self| {
                     call(
                         "select-eq",
@@ -846,8 +839,7 @@ impl Instrument<'_> {
                 self.state.indexes.insert(name.clone(), function.clone());
             }
             Command::Rule { rule } => {
-                let mut context = self.context(format!("rule:{}", self.state.next_block));
-                self.state.next_block += 1;
+                let mut context = self.context();
                 self.query(&mut rule.body, &mut context);
                 let actions = self.actions(take(&mut rule.head.0), &mut context);
                 let reads = context.needs_read_context || !context.traces.is_empty();
@@ -861,8 +853,7 @@ impl Instrument<'_> {
                 }
             }
             Command::Actions(actions) => {
-                let mut context = self.context(format!("action:{}", self.state.next_block));
-                self.state.next_block += 1;
+                let mut context = self.context();
                 // A command fires once, so skipping its record saves nothing.
                 context.wrote = true;
                 let instrumented = self.actions(take(&mut actions.0), &mut context);
@@ -870,8 +861,7 @@ impl Instrument<'_> {
             }
             Command::Action(action) => {
                 if let Action::Let(span, name, expr) = action {
-                    let mut context = self.context(format!("action:{}", self.state.next_block));
-                    self.state.next_block += 1;
+                    let mut context = self.context();
                     context.wrote = true;
                     let mut actions = Vec::new();
                     let value = self.expression(expr.clone(), &mut context, &mut actions);
@@ -928,7 +918,7 @@ mod tests {
     fn run(
         mut graph: EGraph,
         program: Vec<Command>,
-        source: Option<(Vec<Origin>, Vec<ResolvedNCommand>)>,
+        source: Option<(Vec<Option<Origin>>, Vec<ResolvedNCommand>)>,
     ) {
         let ordinary_tables: Vec<_> = program
             .iter()
@@ -957,6 +947,7 @@ mod tests {
             .join("\n");
         graph.parser.ensure_no_reserved_symbols = false;
         graph.run_program(program.commands).unwrap();
+        let (commands, lists): (Vec<_>, Vec<_>) = program.lists.into_iter().unzip();
         for name in ordinary_tables {
             assert!(!graph.functions[&name].can_subsume());
         }
@@ -969,15 +960,9 @@ mod tests {
                 let evidence = function.func_type.input.len() + 1;
                 roots.push((row.vals[evidence], row.vals[evidence + 1]));
             });
-            let (derivations, imported) = Derivations::extract(
-                &graph,
-                &program.blocks,
-                &program.records,
-                &program.sites,
-                &state.missing,
-                &roots,
-            )
-            .unwrap();
+            let (derivations, imported) =
+                Derivations::extract(&graph, &lists, &program.writes, &state.missing, &roots)
+                    .unwrap();
             assert_eq!(roots.len(), imported.len());
             for (index, derivation) in derivations.nodes.iter().enumerate() {
                 assert!(
@@ -989,8 +974,12 @@ mod tests {
                 );
             }
             if let Some((origins, source)) = &source {
+                let origins: Vec<_> = commands
+                    .iter()
+                    .map(|command| origins[*command].clone())
+                    .collect();
                 let (raw, roots) =
-                    lift(&graph, &program.blocks, origins, &derivations, &imported).unwrap();
+                    lift(&graph, source, &lists, &origins, &derivations, &imported).unwrap();
                 let (mut store, proofs) =
                     raw.lift_with(source, &roots, HashMap::default(), Default::default(), None);
                 for proof in proofs {
@@ -1020,16 +1009,17 @@ mod tests {
             )
             .unwrap();
         let registry = graph.provenance_registry.as_ref().unwrap();
-        let (name, record) = registry
-            .records
+        let list = registry
+            .lists
             .iter()
-            .find(|(_, record)| record.reads == 41)
+            .find(|list| list.reads.len() - list.matches == 41)
             .expect("the firing records each term it interned");
+        let relation = list.relation.as_ref().unwrap();
         let mut firings = 0;
         graph
             .backend
-            .for_each(graph.functions[name].backend_id, |_| firings += 1);
-        assert_eq!((record.premises, firings), (0, 1));
+            .for_each(graph.functions[relation].backend_id, |_| firings += 1);
+        assert_eq!((list.matches, firings), (0, 1));
     }
 
     #[test]

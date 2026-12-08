@@ -6,7 +6,7 @@ use super::proof_encoding_helpers::{body_expr_index, recomputable_premises};
 use super::proof_extractor::RootExtractor;
 use super::proof_format::{HeadConclusion, HeadEvidence, RawProof, RawProofId, RawProofStore};
 use super::proof_head::{HeadPlan, HeadPosition, HeadProof, HeadRun};
-use super::provenance::{Block, Record, Site, State, instrument};
+use super::provenance::{ActionList, State, instrument};
 use super::provenance_extraction::{Derivation, DerivationId, Derivations, Evidence};
 use crate::ast::{
     Command, Expr, FunctionSubtype, Literal, Parser, ResolvedAction, ResolvedExpr, ResolvedFact,
@@ -18,75 +18,89 @@ use crate::util::HashMap;
 use crate::{ArcSort, EGraph, Error};
 use std::slice::from_ref;
 
+/// The recorded action lists of a lowered program, and what each means for
+/// the program before lowering.
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
-    pub blocks: HashMap<String, Block>,
-    pub records: HashMap<String, Record>,
-    pub sites: HashMap<usize, Site>,
-    pub origins: Vec<Origin>,
+    /// The recorded action lists by number.
+    pub lists: Vec<ActionList>,
+    /// What a firing of each of `lists` means, or `None` if it proves no
+    /// equality.
+    pub origins: Vec<Option<Origin>>,
+    /// The action list and position of each write, by the write's number.
+    pub writes: Vec<(usize, usize)>,
     pub missing: String,
 }
 
 impl Registry {
+    /// Instrument the next commands of the program this registry describes.
     pub(crate) fn instrument(
         &mut self,
         program: Program,
         parser: &mut Parser,
         state: &mut State,
     ) -> Vec<Command> {
-        let offset = self.origins.len();
+        debug_assert_eq!(
+            (self.lists.len(), self.writes.len()),
+            (state.next_list, state.next_write)
+        );
         let (commands, origins): (Vec<_>, Vec<_>) = program
             .commands
             .into_iter()
             .map(|item| (item.command, item.origin))
             .unzip();
-        self.origins.extend(origins);
         let recorded = instrument(commands, parser, state);
-        self.blocks
-            .extend(recorded.blocks.into_iter().map(|(name, mut block)| {
-                block.command += offset;
-                (name, block)
-            }));
-        self.records.extend(recorded.records);
-        self.sites.extend(recorded.sites);
+        for (command, list) in recorded.lists {
+            self.lists.push(list);
+            self.origins.push(origins[command].clone());
+        }
+        self.writes.extend(recorded.writes);
         self.missing.clone_from(&state.missing);
         recorded.commands
     }
 
+    /// Prove the rows with evidence `roots` from the program `graph` checks
+    /// proofs against.
     pub(super) fn extract(
         &self,
         graph: &EGraph,
         roots: &[Evidence],
     ) -> Result<(RawProofStore, Vec<RawProofId>), Error> {
-        let (derivations, roots) = Derivations::extract(
+        let (derivations, roots) =
+            Derivations::extract(graph, &self.lists, &self.writes, &self.missing, roots)?;
+        lift(
             graph,
-            &self.blocks,
-            &self.records,
-            &self.sites,
-            &self.missing,
-            roots,
-        )?;
-        lift(graph, &self.blocks, &self.origins, &derivations, &roots)
+            graph.proof_checking_program(),
+            &self.lists,
+            &self.origins,
+            &derivations,
+            &roots,
+        )
     }
 }
 
+/// Interpret derivations of a lowered program as proofs about `source`, the
+/// program before flattening, global lowering, and congruence lowering.
+///
+/// `lists` are the lowered program's recorded action lists, `origins` says
+/// what a firing of each means, and `graph` ran the lowered program.
 pub(super) fn lift(
     graph: &EGraph,
-    blocks: &HashMap<String, Block>,
-    origins: &[Origin],
+    source: &[ResolvedNCommand],
+    lists: &[ActionList],
+    origins: &[Option<Origin>],
     derivations: &Derivations,
     roots: &[DerivationId],
 ) -> Result<(RawProofStore, Vec<RawProofId>), Error> {
     let mut lifting = Lifter {
         graph,
-        blocks,
+        lists,
         origins,
         derivations,
         raw: RawProofStore::default(),
         lifted: Vec::new(),
-        actions: gather_global_actions(graph.proof_checking_program()).collect(),
-        rules: graph
-            .proof_checking_program()
+        actions: gather_global_actions(source).collect(),
+        rules: source
             .iter()
             .filter_map(|command| {
                 if let ResolvedNCommand::NormRule { rule } = command {
@@ -96,8 +110,7 @@ pub(super) fn lift(
                 }
             })
             .collect(),
-        functions: graph
-            .proof_checking_program()
+        functions: source
             .iter()
             .filter_map(|command| {
                 if let ResolvedNCommand::Function(function) = command {
@@ -107,7 +120,7 @@ pub(super) fn lift(
                 }
             })
             .collect(),
-        sites: HashMap::default(),
+        positions: HashMap::default(),
     };
     for node in &derivations.nodes {
         let proof = lifting.node(node)?;
@@ -119,18 +132,20 @@ pub(super) fn lift(
 
 struct Lifter<'a> {
     graph: &'a EGraph,
-    blocks: &'a HashMap<String, Block>,
-    origins: &'a [Origin],
+    lists: &'a [ActionList],
+    origins: &'a [Option<Origin>],
     derivations: &'a Derivations,
     raw: RawProofStore,
     lifted: Vec<RawProofId>,
     actions: Vec<&'a ResolvedAction>,
     rules: HashMap<&'a str, &'a ResolvedRule>,
     functions: HashMap<&'a str, &'a ResolvedFunctionDecl>,
-    sites: HashMap<usize, Vec<(HeadRun, HeadPosition)>>,
+    /// The writing positions of the source head each action list lowers, by
+    /// the list's number.
+    positions: HashMap<usize, Vec<(HeadRun, HeadPosition)>>,
 }
 
-impl Lifter<'_> {
+impl<'a> Lifter<'a> {
     fn add(&mut self, proof: RawProof) -> RawProofId {
         self.raw.add_proof(proof)
     }
@@ -148,25 +163,35 @@ impl Lifter<'_> {
         })
     }
 
+    /// The table holding the row `node` derives.
+    fn table(&self, node: &Derivation) -> &'a str {
+        &self.lists[node.list].writes[node.write].table
+    }
+
     fn node(&mut self, node: &Derivation) -> Result<RawProofId, Error> {
-        let block = &self.blocks[&node.block];
+        let list = &self.lists[node.list];
+        let derivations = self.derivations;
         let dependencies: Vec<_> = node
             .premises
             .iter()
             .flatten()
-            .map(|id| (&self.derivations.nodes[id.0], self.lifted[id.0]))
+            .map(|id| (&derivations.nodes[id.0], self.lifted[id.0]))
             .collect();
-        match &self.origins[block.command] {
+        let origins = self.origins;
+        let origin = origins[node.list]
+            .as_ref()
+            .ok_or_else(|| fail("a recorded write proves no equality"))?;
+        match origin {
             Origin::Compress => Ok(self.add(RawProof::Trans(dependencies[0].1, dependencies[1].1))),
             Origin::Rebuild { function, columns } => {
                 let (_, mut proof) = dependencies
                     .iter()
                     .copied()
-                    .find(|(row, _)| &row.table == function)
+                    .find(|(row, _)| self.table(row) == function)
                     .ok_or_else(|| fail("rebuilding has no previous view row"))?;
                 let view = &self.graph.functions[function];
                 let output = view.func_type.input.len();
-                let canonicalized = block.reads.len() > block.premises;
+                let canonicalized = list.reads.len() > list.matches;
                 for (position, &column) in columns.iter().enumerate() {
                     let ty = view
                         .func_type
@@ -183,7 +208,7 @@ impl Lifter<'_> {
                                 .proof_state
                                 .uf_parent
                                 .values()
-                                .any(|table| table == &row.table)
+                                .any(|table| table == self.table(row))
                             {
                                 step = self.add(RawProof::CongrAll(step, leaf));
                             }
@@ -192,7 +217,7 @@ impl Lifter<'_> {
                     } else if canonicalized {
                         // The actions looked each column up; an unchanged one
                         // has no premise.
-                        match node.premises[block.premises + position] {
+                        match node.premises[list.matches + position] {
                             Some(parent) => self.lifted[parent.0],
                             None => continue,
                         }
@@ -212,71 +237,60 @@ impl Lifter<'_> {
                 }
                 Ok(proof)
             }
-            Origin::Source(source, action) => match source.as_ref() {
-                ResolvedNCommand::Sort { .. } => self.collision(node, &dependencies, true),
-                ResolvedNCommand::Function(function)
-                    if function.subtype == FunctionSubtype::Constructor
-                        || function.role.is_global() =>
-                {
-                    self.collision(node, &dependencies, false)
-                }
-                ResolvedNCommand::Function(function) => {
-                    let evidence = self.evidence(node, block, 2)?;
-                    let column = if node.table == function.name {
-                        None
-                    } else {
-                        let original = self
-                            .functions
-                            .get(function.name.as_str())
-                            .copied()
-                            .unwrap_or(function);
-                        let expr = &original.merge.as_ref().unwrap().result;
-                        let actions = [ResolvedAction::Expr(expr.span(), expr.clone())];
-                        Some(self.column(&actions, block, node)?)
-                    };
-                    Ok(self.add(RawProof::MergeHead(
-                        function.name.clone(),
-                        dependencies[0].1,
-                        dependencies[1].1,
-                        evidence,
-                        column,
-                    )))
-                }
-                ResolvedNCommand::NormRule { rule } => {
-                    let (premises, count) = self.premises(rule, node, block)?;
-                    let bridges = self.evidence(node, block, count)?;
-                    let original = self.rules.get(rule.name.as_str()).copied().unwrap_or(rule);
-                    let column = self.column(&original.head.0, block, node)?;
-                    Ok(self.add(RawProof::Rule(
-                        rule.name.clone(),
-                        premises,
-                        bridges,
-                        column as i64,
-                    )))
-                }
-                ResolvedNCommand::CoreAction(source) => {
-                    let original = self.actions.get(*action).copied().unwrap_or(source);
-                    let conclusion = if self.graph.functions[&node.table].decl.role.is_global() {
-                        HeadConclusion::Binding
-                    } else {
-                        HeadConclusion::Column(self.column(from_ref(original), block, node)?)
-                    };
-                    let bridges = self.evidence(node, block, 0)?;
-                    Ok(self.add(RawProof::Action(*action, bridges, conclusion)))
-                }
-                ResolvedNCommand::CoreActions(actions) => {
-                    let column = self.column(&actions.0, block, node)?;
-                    let bridges = self.evidence(node, block, 0)?;
-                    Ok(self.add(RawProof::Action(
-                        *action,
-                        bridges,
-                        HeadConclusion::Column(column),
-                    )))
-                }
-                _ => Err(fail("recorded effect has no source action")),
-            },
-            Origin::Subsume | Origin::Declaration => {
-                Err(fail("a declaration has no equality conclusion"))
+            Origin::ParentCollision => self.collision(node, &dependencies, true),
+            Origin::ViewCollision => self.collision(node, &dependencies, false),
+            Origin::Merge(function) => {
+                let evidence = self.evidence(node, list, 2)?;
+                let column = if self.table(node) == function {
+                    None
+                } else {
+                    // The merge expression wrote the row.
+                    let merge = self
+                        .functions
+                        .get(function.as_str())
+                        .and_then(|function| function.merge.as_ref())
+                        .ok_or_else(|| fail(format!("no source merge for {function}")))?;
+                    let expr = &merge.result;
+                    let actions = [ResolvedAction::Expr(expr.span(), expr.clone())];
+                    Some(self.column(&actions, node)?)
+                };
+                Ok(self.add(RawProof::MergeHead(
+                    function.clone(),
+                    dependencies[0].1,
+                    dependencies[1].1,
+                    evidence,
+                    column,
+                )))
+            }
+            Origin::Rule { name, body } => {
+                let premises = self.premises(name, body, node, list)?;
+                let bridges = self.evidence(node, list, list.matches)?;
+                let rule = self
+                    .rules
+                    .get(name.as_str())
+                    .copied()
+                    .ok_or_else(|| fail(format!("no source rule {name}")))?;
+                let column = self.column(&rule.head.0, node)?;
+                Ok(self.add(RawProof::Rule(
+                    name.clone(),
+                    premises,
+                    bridges,
+                    column as i64,
+                )))
+            }
+            Origin::Action(action) => {
+                let source = self
+                    .actions
+                    .get(*action)
+                    .copied()
+                    .ok_or_else(|| fail(format!("no source action {action}")))?;
+                let conclusion = if self.graph.functions[self.table(node)].decl.role.is_global() {
+                    HeadConclusion::Binding
+                } else {
+                    HeadConclusion::Column(self.column(from_ref(source), node)?)
+                };
+                let bridges = self.evidence(node, list, 0)?;
+                Ok(self.add(RawProof::Action(*action, bridges, conclusion)))
             }
         }
     }
@@ -286,7 +300,7 @@ impl Lifter<'_> {
     fn evidence(
         &self,
         node: &Derivation,
-        block: &Block,
+        list: &ActionList,
         count: usize,
     ) -> Result<HeadEvidence, Error> {
         let mut evidence = HeadEvidence::default();
@@ -295,7 +309,7 @@ impl Lifter<'_> {
                 continue;
             };
             let proof = self.lifted[premise.0];
-            let read = block.reads.get(index).filter(|_| index < node.reads);
+            let read = list.reads.get(index).filter(|_| index < node.reads);
             if let Some(read) = read
                 && self.graph.functions[&read.table].decl.role.is_global()
             {
@@ -316,7 +330,7 @@ impl Lifter<'_> {
         premises: &[(&Derivation, RawProofId)],
         parent: bool,
     ) -> Result<RawProofId, Error> {
-        if node.site > 0 {
+        if node.write > 0 {
             return Err(fail("a collision keeps one of its rows"));
         }
         let (old, new) = (premises[0].1, premises[1].1);
@@ -330,13 +344,10 @@ impl Lifter<'_> {
         })
     }
 
-    fn column(
-        &mut self,
-        actions: &[ResolvedAction],
-        block: &Block,
-        node: &Derivation,
-    ) -> Result<usize, Error> {
-        let sites = self.sites.entry(block.command).or_insert_with(|| {
+    /// The column of the source head `actions` holding the proof of the row
+    /// `node` derives.
+    fn column(&mut self, actions: &[ResolvedAction], node: &Derivation) -> Result<usize, Error> {
+        let positions = self.positions.entry(node.list).or_insert_with(|| {
             let mut next = 0;
             let plan = HeadPlan::new(actions, &mut || {
                 next += 1;
@@ -347,10 +358,10 @@ impl Lifter<'_> {
                 .filter(|(_, position)| !matches!(position, HeadPosition::Call))
                 .collect()
         });
-        let (run, position) = sites
-            .get(node.site)
+        let (run, position) = positions
+            .get(node.write)
             .copied()
-            .ok_or_else(|| fail("recorded site is outside its source head"))?;
+            .ok_or_else(|| fail("recorded write is outside its source head"))?;
         let proof = match position {
             HeadPosition::Built => HeadProof::Canonical,
             HeadPosition::Guest => HeadProof::GuestView,
@@ -367,7 +378,7 @@ impl Lifter<'_> {
     fn value_witness(
         &mut self,
         node: &Derivation,
-        block: &Block,
+        list: &ActionList,
         column: &Expr,
         sort: &ArcSort,
     ) -> Option<RawProofId> {
@@ -377,7 +388,7 @@ impl Lifter<'_> {
         let term = match column {
             Expr::Lit(_, literal) => self.raw.term_dag.lit(literal.clone()),
             Expr::Var(_, name) => {
-                let position = block
+                let position = list
                     .vars
                     .iter()
                     .position(|var| var == name)
@@ -396,12 +407,15 @@ impl Lifter<'_> {
         Some(self.add(RawProof::Fiat(term, term)))
     }
 
+    /// The proof of each fact of `body`, the lowered query of the rule
+    /// `name`, that lifting does not recompute.
     fn premises(
         &mut self,
-        rule: &ResolvedRule,
+        name: &str,
+        body: &[ResolvedFact],
         node: &Derivation,
-        block: &Block,
-    ) -> Result<(Vec<RawProofId>, usize), Error> {
+        list: &ActionList,
+    ) -> Result<Vec<RawProofId>, Error> {
         let mut calls = HashMap::default();
         let mut anchors: HashMap<String, RawProofId> = HashMap::default();
         let mut consumed = 0;
@@ -416,7 +430,7 @@ impl Lifter<'_> {
                 }
             }
         }
-        for fact in &rule.body {
+        for fact in body {
             let mut expressions = Vec::new();
             match fact {
                 ResolvedFact::Eq(_, lhs, rhs) => {
@@ -429,7 +443,7 @@ impl Lifter<'_> {
                 let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
                     unreachable!()
                 };
-                let read = &block.reads[consumed];
+                let read = &list.reads[consumed];
                 assert_eq!(read.table, function.name);
                 let proof = node.premises[consumed]
                     .map(|premise| self.lifted[premise.0])
@@ -440,7 +454,7 @@ impl Lifter<'_> {
                 if !function.role.is_global() {
                     for (index, arg) in args.iter().enumerate() {
                         let projected = self
-                            .value_witness(node, block, &read.row[index], &function.input[index])
+                            .value_witness(node, list, &read.row[index], &function.input[index])
                             .unwrap_or_else(|| self.add(RawProof::Proj(proof, index)));
                         anchors.entry(arg.to_string()).or_insert(projected);
                         if let ResolvedExpr::Var(_, var) = arg {
@@ -467,7 +481,7 @@ impl Lifter<'_> {
             };
             let proof = calls[&expr.to_string()];
             let witness = if let Some(base) =
-                self.value_witness(node, block, outputs[&expr.to_string()], function.output())
+                self.value_witness(node, list, outputs[&expr.to_string()], function.output())
             {
                 base
             } else if function.subtype == FunctionSubtype::Constructor || function.role.is_global()
@@ -478,8 +492,8 @@ impl Lifter<'_> {
             };
             anchors.entry(output.name.clone()).or_insert(witness);
         }
-        for _ in 0..rule.body.len() {
-            for fact in &rule.body {
+        for _ in 0..body.len() {
+            for fact in body {
                 if let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
                     fact
                     && let Some(&proof) =
@@ -490,7 +504,7 @@ impl Lifter<'_> {
                 }
             }
         }
-        for fact in &rule.body {
+        for fact in body {
             if let ResolvedFact::Eq(_, left, right) = fact {
                 for (expression, other) in [(left, right), (right, left)] {
                     if !matches!(
@@ -522,9 +536,9 @@ impl Lifter<'_> {
                 }
             }
         }
-        let recomputable = recomputable_premises(&rule.body, &|_| false);
+        let recomputable = recomputable_premises(body, &|_| false);
         let mut result = Vec::new();
-        for (fact, skip) in rule.body.iter().zip(recomputable) {
+        for (fact, skip) in body.iter().zip(recomputable) {
             if skip {
                 continue;
             }
@@ -539,7 +553,7 @@ impl Lifter<'_> {
                 && !anchors.contains_key(&variable.name)
                 && !is_container_side_condition(fact)
             {
-                let proof = self.body_expr(rule, expression, &calls, &anchors)?;
+                let proof = self.body_expr(name, body, expression, &calls, &anchors)?;
                 let witness = self.reflexive(proof, true);
                 anchors.insert(variable.name.clone(), witness);
             }
@@ -554,25 +568,29 @@ impl Lifter<'_> {
                     ) if function.subtype == FunctionSubtype::Custom
                         && !function.role.is_global() =>
                     {
-                        self.body_expr(rule, expr, &calls, &anchors)?
+                        self.body_expr(name, body, expr, &calls, &anchors)?
                     }
                     ResolvedFact::Eq(_, lhs, rhs) => {
-                        let lhs = self.body_expr(rule, lhs, &calls, &anchors)?;
-                        let rhs = self.body_expr(rule, rhs, &calls, &anchors)?;
+                        let lhs = self.body_expr(name, body, lhs, &calls, &anchors)?;
+                        let rhs = self.body_expr(name, body, rhs, &calls, &anchors)?;
                         let back = self.sym(lhs);
                         self.add(RawProof::Trans(back, rhs))
                     }
-                    ResolvedFact::Fact(expr) => self.body_expr(rule, expr, &calls, &anchors)?,
+                    ResolvedFact::Fact(expr) => {
+                        self.body_expr(name, body, expr, &calls, &anchors)?
+                    }
                 }
             };
             result.push(proof);
         }
-        Ok((result, consumed))
+        debug_assert_eq!(consumed, list.matches);
+        Ok(result)
     }
 
     fn body_expr(
         &mut self,
-        rule: &ResolvedRule,
+        name: &str,
+        body: &[ResolvedFact],
         expr: &ResolvedExpr,
         calls: &HashMap<String, RawProofId>,
         anchors: &HashMap<String, RawProofId>,
@@ -595,7 +613,7 @@ impl Lifter<'_> {
                 if !function.role.is_global() {
                     for (index, arg) in args.iter().enumerate() {
                         if matches!(arg, ResolvedExpr::Call(_, ResolvedCall::Func(_), _)) {
-                            let child = self.body_expr(rule, arg, calls, anchors)?;
+                            let child = self.body_expr(name, body, arg, calls, anchors)?;
                             proof = self.add(RawProof::Congr(proof, index, child));
                         }
                     }
@@ -618,19 +636,19 @@ impl Lifter<'_> {
                     .collect();
                 bindings.sort_by(|left, right| left.0.cmp(&right.0));
                 self.add(RawProof::BodyValue(
-                    rule.name.clone(),
-                    body_expr_index(&rule.body, expr).unwrap(),
+                    name.to_owned(),
+                    body_expr_index(body, expr).unwrap(),
                     bindings,
                 ))
             }
             ResolvedExpr::Call(_, ResolvedCall::Primitive(_), args) => {
                 let arguments = args
                     .iter()
-                    .map(|arg| self.body_expr(rule, arg, calls, anchors))
+                    .map(|arg| self.body_expr(name, body, arg, calls, anchors))
                     .collect::<Result<_, _>>()?;
                 self.add(RawProof::ProjPrim(
-                    rule.name.clone(),
-                    body_expr_index(&rule.body, expr).unwrap(),
+                    name.to_owned(),
+                    body_expr_index(body, expr).unwrap(),
                     arguments,
                 ))
             }

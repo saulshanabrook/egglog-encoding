@@ -1035,8 +1035,8 @@ impl EGraph {
                 if let (Some(current), Some(saved)) =
                     (&mut self.provenance_state, &mut e.provenance_state)
                 {
-                    swap(&mut current.next_block, &mut saved.next_block);
-                    swap(&mut current.next_site, &mut saved.next_site);
+                    swap(&mut current.next_list, &mut saved.next_list);
+                    swap(&mut current.next_write, &mut saved.next_write);
                 }
                 *self = *e;
                 Ok(())

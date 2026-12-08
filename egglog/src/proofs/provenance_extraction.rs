@@ -1,7 +1,7 @@
 //! Reconstruct derivations of a lowered program from recorded firings.
 
 use super::ground::fail;
-use super::provenance::{Block, Record, Site};
+use super::provenance::ActionList;
 use crate::sort::VecContainer;
 use crate::util::{HashMap, HashSet};
 use crate::{EGraph, Error, Value};
@@ -18,15 +18,16 @@ pub(super) type Evidence = (Value, Value);
 
 /// The derivation of one row a firing wrote.
 pub(super) struct Derivation {
-    pub block: String,
-    pub site: usize,
+    /// The number of the action list that fired.
+    pub list: usize,
+    /// The row's position among that list's writes.
+    pub write: usize,
     /// For a write that orders two operands, whether the second was larger.
     pub swapped: bool,
-    pub table: String,
-    /// The values of the block's recorded variables in this firing.
+    /// The values of the list's recorded variables in this firing.
     pub vars: Rc<[Value]>,
     /// The rows the write depends on. The first `reads` align with the
-    /// block's reads: its query matches, then the lookups made before the
+    /// list's reads: its query matches, then the lookups made before the
     /// write. Traced reads follow. A lookup that found no row has no premise.
     pub premises: Vec<Option<DerivationId>>,
     pub reads: usize,
@@ -45,10 +46,9 @@ struct Firing {
 
 struct Pending {
     evidence: Evidence,
-    block: String,
-    site: usize,
+    list: usize,
+    write: usize,
     swapped: bool,
-    table: String,
     vars: Rc<[Value]>,
     dependencies: Vec<Evidence>,
     reads: usize,
@@ -57,21 +57,22 @@ struct Pending {
 
 struct Reader<'a> {
     graph: &'a EGraph,
-    blocks: &'a HashMap<String, Block>,
-    records: &'a HashMap<String, Record>,
-    sites: &'a HashMap<usize, Site>,
+    lists: &'a [ActionList],
+    writes: &'a [(usize, usize)],
     tables: HashMap<&'a str, TableAction>,
     firings: HashMap<Value, Rc<Firing>>,
 }
 
 impl Derivations {
     /// Read the dependencies of `roots` without searching for alternate derivations.
-    /// All values and the registry must belong to `graph`.
+    ///
+    /// `lists` and `writes` are the recorded action lists and writes of the
+    /// program `graph` ran, indexed by their numbers, and `missing` names the
+    /// constructor standing for no row.
     pub(super) fn extract(
         graph: &EGraph,
-        blocks: &HashMap<String, Block>,
-        records: &HashMap<String, Record>,
-        sites: &HashMap<usize, Site>,
+        lists: &[ActionList],
+        writes: &[(usize, usize)],
         missing: &str,
         roots: &[Evidence],
     ) -> Result<(Self, Vec<DerivationId>), Error> {
@@ -83,9 +84,8 @@ impl Derivations {
         });
         let mut reader = Reader {
             graph,
-            blocks,
-            records,
-            sites,
+            lists,
+            writes,
             tables: HashMap::default(),
             firings: HashMap::default(),
         };
@@ -128,10 +128,9 @@ impl Derivations {
                         .collect();
                     let id = DerivationId(nodes.len());
                     nodes.push(Derivation {
-                        block: top.block,
-                        site: top.site,
+                        list: top.list,
+                        write: top.write,
                         swapped: top.swapped,
-                        table: top.table,
                         vars: top.vars,
                         premises,
                         reads: top.reads,
@@ -150,49 +149,49 @@ impl<'a> Reader<'a> {
     fn read(&mut self, state: &ExecutionState<'_>, evidence: Evidence) -> Result<Pending, Error> {
         let index = self.graph.backend.base_values().unwrap::<i64>(evidence.1);
         let index = usize::try_from(index).map_err(|_| fail("negative recorded write"))?;
-        let sites = self.sites;
-        let site = sites
-            .get(&(index / 2))
+        let &(list, write) = self
+            .writes
+            .get(index / 2)
             .ok_or_else(|| fail("unknown recorded write"))?;
-        let firing = self.firing(state, &site.block, evidence.0)?;
+        let lists = self.lists;
+        let actions = &lists[list];
+        let firing = self.firing(state, actions, evidence.0)?;
+        let lookups = actions.writes[write].lookups;
         let dependencies = firing
             .premises
             .iter()
-            .chain(&firing.lookups[..site.reads])
+            .chain(&firing.lookups[..lookups])
             .chain(&firing.traced)
             .copied()
             .collect();
         Ok(Pending {
             evidence,
-            block: site.block.clone(),
-            site: site.site,
+            list,
+            write,
             swapped: index % 2 == 1,
-            table: site.table.clone(),
             vars: firing.vars.clone(),
             dependencies,
-            reads: firing.premises.len() + site.reads,
+            reads: firing.premises.len() + lookups,
             next_dependency: 0,
         })
     }
 
-    /// The firing of `block` with this ID.
+    /// The firing of `actions` with this ID.
     fn firing(
         &mut self,
         state: &ExecutionState<'_>,
-        block: &str,
+        actions: &'a ActionList,
         id: Value,
     ) -> Result<Rc<Firing>, Error> {
         if let Some(firing) = self.firings.get(&id) {
             return Ok(firing.clone());
         }
         let graph = self.graph;
-        let blocks = self.blocks;
-        let (relation, record) = blocks
-            .get(block)
-            .and_then(|block| block.relation.as_deref())
-            .and_then(|relation| self.records.get_key_value(relation))
-            .ok_or_else(|| fail(format!("unknown recorded block {block}")))?;
-        let table = match self.tables.get(relation.as_str()) {
+        let relation = actions
+            .relation
+            .as_deref()
+            .ok_or_else(|| fail("a recorded write belongs to actions that write nothing"))?;
+        let table = match self.tables.get(relation) {
             Some(table) => table,
             None => {
                 let table = graph
@@ -204,8 +203,10 @@ impl<'a> Reader<'a> {
                     .or_insert(TableAction::new(&graph.backend, table.backend_id))
             }
         };
-        let traces = record.vars + 2 * (record.premises + record.reads);
-        let id_column = traces + record.traces;
+        let vars = actions.vars.len();
+        let lookups = vars + 2 * actions.matches;
+        let traces = vars + 2 * actions.reads.len();
+        let id_column = traces + actions.traces;
         let mut found = None;
         table.for_each_matching_col(state, id_column, id, |row| {
             assert!(found.is_none(), "a firing ID identifies one firing");
@@ -215,7 +216,6 @@ impl<'a> Reader<'a> {
         let evidence = |columns: &[Value]| -> Vec<Evidence> {
             columns.chunks(2).map(|pair| (pair[0], pair[1])).collect()
         };
-        let lookups = record.vars + 2 * record.premises;
         let mut traced = Vec::new();
         for &trace in &row[traces..id_column] {
             let values = graph
@@ -226,8 +226,8 @@ impl<'a> Reader<'a> {
             traced.extend(evidence(&values.data));
         }
         let firing = Rc::new(Firing {
-            vars: row[..record.vars].into(),
-            premises: evidence(&row[record.vars..lookups]),
+            vars: row[..vars].into(),
+            premises: evidence(&row[vars..lookups]),
             lookups: evidence(&row[lookups..traces]),
             traced,
         });

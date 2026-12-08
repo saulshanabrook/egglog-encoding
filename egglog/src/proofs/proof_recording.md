@@ -2,8 +2,9 @@
 
 The provenance pass takes an ordinary program with equality already lowered.
 It does not inspect source rules or the congruence pass's origin information.
-Its output is an executable program plus a registry describing its recorded
-action lists and firing tables.
+Its output is an executable program plus a description of each action list it
+recorded: the rows a firing reads, the values it stores, and the rows it can
+write.
 
 Every table gains two evidence columns: the ID of the firing that wrote the
 row, and the index of the write that did it. Writes are numbered across the
