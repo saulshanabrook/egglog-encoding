@@ -1,4 +1,4 @@
-//! Runtime primitives for FD views and append-only provenance records.
+//! Runtime primitives for views and append-only provenance records.
 
 use crate::constraint::{assign, impossible};
 use crate::exec_state::{Internal, RegistrySealed};
@@ -46,7 +46,7 @@ impl WritePrim for ExtractFunctionRoot {
     }
 }
 
-/// Deterministic name of an FD view's proof-column read primitive. Stable
+/// Deterministic name of a view's proof-column read primitive. Stable
 /// prefixes survive name sanitization, while embedded view names are rewritten
 /// identically to their declarations when encoded programs are replayed.
 pub(crate) fn view_proof_prim_name(view_name: &str) -> String {
@@ -117,7 +117,7 @@ impl Primitive for SelectedRow {
     }
 }
 
-/// Register the interner and optional evidence reader for an FD view.
+/// Register the interner and optional evidence reader for a view.
 /// The first output is the source value; a second output holds its evidence.
 pub(crate) fn register_view_primitives(
     eg: &mut EGraph,
@@ -186,7 +186,7 @@ impl Primitive for Intern {
     }
 }
 
-/// Reads an FD view's proof column (column 1) by its key, for building the
+/// Reads a view's proof column (column 1) by its key, for building the
 /// `fresh = canonical` connector proof after interning.
 ///
 /// Signature `(keys… fallback) -> proof`: returns the committed view proof for

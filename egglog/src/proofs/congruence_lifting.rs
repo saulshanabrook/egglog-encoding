@@ -9,14 +9,13 @@ use super::{
         is_container_side_condition,
     },
     proof_encoding_helpers::{holds_sort, recomputable_premises},
-    proof_extractor::RootExtractor,
     proof_format::{Justification, Proof, ProofId, Proposition},
     proof_head::{Firing, HeadPlan, HeadWalk},
     provenance::ActionList,
     provenance_extraction::{Derivation, Derivations},
 };
 use crate::{
-    ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId,
+    ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId, Value,
     ast::{
         Expr, FunctionSubtype, GenericAction, Literal, ResolvedAction, ResolvedExpr, ResolvedFact,
         ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
@@ -565,14 +564,12 @@ impl<'a> Lifter<'a> {
                     .iter()
                     .position(|var| var == name)
                     .expect("a firing records the plain values its query binds");
-                RootExtractor::new()
-                    .extract(
-                        self.graph,
-                        &mut proofs.store.term_dag,
-                        node.vars[position],
-                        sort,
-                    )
-                    .expect("base values and base containers reconstruct without equality lookup")
+                plain_term(
+                    self.graph,
+                    &mut proofs.store.term_dag,
+                    node.vars[position],
+                    sort,
+                )
             }
             Expr::Call(..) => unreachable!("lowered query atoms are flat"),
         };
@@ -967,6 +964,21 @@ fn element_read(
         projected = proofs.push_projection(projected, child);
     }
     projected
+}
+
+/// The term of `value`, a plain value of `sort`: a base value, or a container
+/// of plain values.
+fn plain_term(graph: &EGraph, dag: &mut TermDag, value: Value, sort: &ArcSort) -> TermId {
+    if !sort.is_container_sort() {
+        return sort.reconstruct_termdag_base(graph.backend.base_values(), value, dag);
+    }
+    let containers = graph.backend.container_values();
+    let elements = sort
+        .inner_values(containers, value)
+        .into_iter()
+        .map(|(sort, value)| plain_term(graph, dag, value, &sort))
+        .collect();
+    sort.reconstruct_termdag_container(containers, value, dag, elements)
 }
 
 /// The column of `plan`'s head holding the proof of the row `node` derives.

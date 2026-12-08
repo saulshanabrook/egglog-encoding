@@ -514,7 +514,7 @@ impl Function {
                 TableKind::Function
             },
             input_arity,
-            if rows_are_enodes || self.is_fd_view() {
+            if rows_are_enodes || self.is_view() {
                 1
             } else {
                 self.func_type.outputs.len()
@@ -670,7 +670,7 @@ impl EGraph {
             let greater = literal_order(termdag, *a, *b)?.is_gt();
             Some(if greater { *a } else { *b })
         });
-        // `select-eq` keeps a custom FD-view merge's proof column stable; see
+        // `select-eq` keeps a custom view merge's proof column stable; see
         // [`crate::proofs::proof_encoding_helpers::SelectEqProof`].
         let select_eq_validator: PrimitiveValidator =
             Arc::new(|_: &mut TermDag, args: &[TermId]| -> Option<TermId> {
@@ -2479,7 +2479,7 @@ impl EGraph {
         for value_row in value_rows {
             let fv = self.backend.fresh_id();
 
-            // View row. A constructor's FD view value-0 is the minted term id; a
+            // View row. A constructor's view value-0 is the minted term id; a
             // custom view stores the base output (already in `value_row`). A
             // second output column, when the view declares one, holds `Unit`.
             let mut vrow = value_row;

@@ -14,7 +14,12 @@ const PRELUDE: &str = r#"
 "#;
 
 fn is_proof_node(egraph: &EGraph, function: &crate::Function) -> bool {
-    function.is_proof_node_of(&egraph.proof_state.proof_names.proof_datatype)
+    function.decl.role.is_term_node()
+        && function
+            .func_type
+            .input
+            .last()
+            .is_some_and(|sort| sort.name() == egraph.proof_state.proof_names.proof_datatype)
 }
 
 fn flat_row_count(egraph: &EGraph) -> usize {

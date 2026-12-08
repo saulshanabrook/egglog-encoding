@@ -418,7 +418,7 @@ impl BodyAnchorScan {
                 reflexive: true,
                 anchor: None,
             },
-            // `remove_globals` reads a global reference off its FD view, whose
+            // `remove_globals` reads a global reference off its view, whose
             // row proof reaches the value.
             ResolvedExpr::Var(_, var) if var.is_global_ref => {
                 let value = BodyValue::Var(var.name.clone());
@@ -612,11 +612,11 @@ pub(crate) fn command_supports_proof_encoding(
     // The conflict check for an eq-sort output needs union-find leaders (raw id
     // equality is not e-class equality), which the encoding has no eager hook for;
     // a file using one runs plain only. Primitive/`Unit`-output `:no-merge` is
-    // supported (raw equality is equality there — encoded as an FD view declared
+    // supported (raw equality is equality there — encoded as a view declared
     // native `:no-merge` + `:internal-identity-vals 1`). Constructors/relations are
     // `Constructor` commands (not `Function`), and encoded globals (`:internal-role global`,
     // produced by `remove_globals` before this check in the plain-resolve path
-    // `file_supports_proofs` uses) have their own FD-view encoding — both excluded.
+    // `file_supports_proofs` uses) have their own view encoding — both excluded.
     if let crate::ast::GenericCommand::Function {
         merge: None,
         role: FunctionRole::Ordinary,
@@ -769,7 +769,7 @@ pub(crate) fn command_supports_proof_encoding(
 /// The `select-eq` primitive: `(select-eq test cand if-eq else) -> if-eq` when
 /// `test == cand`, else `else`. Typed `(T T P P) -> P` for any sorts `T` and `P`.
 ///
-/// Used by a custom function's FD-view `:merge` to keep its proof column stable:
+/// Used by a custom function's view `:merge` to keep its proof column stable:
 /// when the merged output equals a colliding premise's output, reuse that
 /// premise's existing proof rather than mint a fresh one. Without this the proof
 /// column would change on every idempotent merge (`min`/`max`/...), bumping the

@@ -475,7 +475,7 @@ impl EGraph {
         id
     }
 
-    /// Register a reader for output column `col_idx` of the FD view named
+    /// Register a reader for output column `col_idx` of the view named
     /// `view_name` (`n_keys` key columns): `(keys, fallback) -> column`, returning
     /// that output column for `keys` or `fallback` when the key is absent. The term
     /// encoder reads its proof column with `col_idx = 1`.

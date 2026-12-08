@@ -531,7 +531,7 @@ impl EGraph {
                 // name resolving to a view is what says the rows go into the
                 // encoded tables; a plain program targets a user
                 // relation/constructor loaded by the relation loader.
-                if self.functions.get(&name).is_some_and(|f| f.is_fd_view()) {
+                if self.functions.get(&name).is_some_and(|f| f.is_view()) {
                     self.native_input(span, &name, file)?;
                 } else {
                     self.input_file(span, &name, file)?;

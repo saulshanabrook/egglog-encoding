@@ -12,7 +12,6 @@ pub(crate) mod proof_checker;
 pub(crate) mod proof_container_rebuild;
 pub(crate) mod proof_encoding_helpers;
 pub(crate) mod proof_extraction;
-pub(crate) mod proof_extractor;
 #[cfg(test)]
 mod proof_flat_table_tests;
 pub(crate) mod proof_format;

@@ -1344,18 +1344,6 @@ impl TypeInfo {
                 fdecl.span.clone(),
             ));
         }
-        // A functional-dependency view stores the e-class in its output. Its
-        // key can be empty for a nullary constructor.
-        if fdecl.role.is_view()
-            && fdecl.schema.input.is_empty()
-            && !fdecl.schema.is_tuple_output()
-            && fdecl.identity_vals != Some(1)
-        {
-            return Err(TypeError::ViewTableNoInputs(
-                fdecl.name.clone(),
-                fdecl.span.clone(),
-            ));
-        }
         let ftype = self.function_to_functype(fdecl)?;
         if self
             .func_types
@@ -1994,8 +1982,6 @@ pub enum TypeError {
     NonEqsortUnion(ArcSort, Span),
     #[error("{}\nCannot union values of sort {} because it is marked as non-unionable (e.g. from a relation)", .1, .0.name())]
     NonUnionableSort(ArcSort, Span),
-    #[error("{1}\nView table {0} with a view role must have at least one input (the e-class).")]
-    ViewTableNoInputs(String, Span),
     #[error(
         "{span}\nNon-global variable `{name}` must not start with `{}`.",
         crate::GLOBAL_NAME_PREFIX

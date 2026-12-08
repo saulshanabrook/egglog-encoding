@@ -1660,8 +1660,8 @@ fn test_print_function() {
 #[test]
 fn function_to_dag_uses_logical_view_layout() {
     let s = "(datatype N (n :cost 0))
-             (function f (i64 N) Unit :no-merge :internal-role constructor-view)
-             (set (f 1 (n)) ())";
+             (function f (i64) N :no-merge :internal-role constructor-view)
+             (set (f 1) (n))";
     let mut egraph = EGraph::default();
     egraph.parse_and_run_program(None, s).unwrap();
     let (inputs, outputs, termdag) = egraph.function_to_dag("f", 1, true).unwrap();
