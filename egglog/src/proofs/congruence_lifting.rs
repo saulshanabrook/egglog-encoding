@@ -3,27 +3,23 @@
 use super::proof_format::HeadConclusion;
 
 use super::{
-    flatten::FlatQuery,
+    flatten::{flat_body, lift as lift_flattening},
     proof_checker::{
-        ProofCheckError, ProofCheckErrorKind, eval_expr_with_subst, eval_merge_expr,
-        gather_global_actions, is_container_side_condition, run_merge,
+        ProofCheckError, eval_expr_with_subst, eval_merge_expr, gather_global_actions,
+        is_container_side_condition,
     },
-    proof_encoding_helpers::{
-        ActionNode, EncodingNames, action_nodes, body_exprs, holds_sort, recomputable_premises,
-        visit_action_nodes,
-    },
+    proof_encoding_helpers::{body_exprs, holds_sort, recomputable_premises},
     proof_format::{
         Justification, Proof, ProofId, ProofStore, Proposition, RawProof, RawProofId,
         RawProofStore, RecordedProofs,
     },
     proof_head::{Firing, HeadPlan, HeadWalk, sym},
 };
-use crate::congruence::head::visit_normalized_action;
 use crate::{
     EGraph, ResolvedCall, Term, TermDag, TermId,
     ast::{
-        FunctionSubtype, GenericAction, GenericNCommand, ResolvedAction, ResolvedExpr,
-        ResolvedFact, ResolvedNCommand, ResolvedRule,
+        FunctionSubtype, GenericAction, ResolvedAction, ResolvedExpr, ResolvedFact,
+        ResolvedNCommand, ResolvedRule,
     },
     typechecking::PrimitiveValidator,
     util::{HEntry, HashMap, HashSet, IEntry, IndexMap},
@@ -61,28 +57,6 @@ pub enum ProofOrigin<'a> {
 /// lifting state is discarded. Global inputs follow action order and precede rule heads;
 /// rule conclusions follow proof-ID order. IDs remain valid in the returned store.
 pub type ProofVisitor<'a> = dyn FnMut(&ProofStore, ProofId, ProofOrigin<'_>) + 'a;
-
-/// Lift an extracted proof into a proof of the source program.
-pub(crate) fn lift_proof(
-    encoding_names: &EncodingNames,
-    term_dag: TermDag,
-    proof_term: TermId,
-    prog: &[ResolvedNCommand],
-    container_normalizers: HashMap<String, PrimitiveValidator>,
-    prim_value_constructors: HashSet<String>,
-    visit: Option<&mut ProofVisitor<'_>>,
-) -> (ProofStore, ProofId) {
-    let (raw_store, root) = RawProofStore::from_extracted(encoding_names, term_dag, proof_term);
-    let (store, roots) = ProofStore::lift(
-        prog,
-        &raw_store,
-        &[root],
-        container_normalizers,
-        prim_value_constructors,
-        visit,
-    );
-    (store, roots[0])
-}
 
 impl RawProofStore {
     /// Decode raw roots in the supplied order, optionally visiting source origins.
@@ -123,71 +97,6 @@ impl RecordedProofs {
             visit,
         )
     }
-}
-
-/// Find the subexpression at pre-order position `idx` in `expr`'s tree (index 0
-/// is `expr` itself). Must mirror the indexing the proof encoder uses to tag
-/// `MergeFnIdx` proofs.
-fn subexpr_at_index(expr: &ResolvedExpr, idx: usize) -> Option<&ResolvedExpr> {
-    let mut counter = 0;
-    fn walk<'a>(
-        expr: &'a ResolvedExpr,
-        target: usize,
-        counter: &mut usize,
-    ) -> Option<&'a ResolvedExpr> {
-        if *counter == target {
-            return Some(expr);
-        }
-        *counter += 1;
-        if let ResolvedExpr::Call(_, _, args) = expr {
-            for arg in args {
-                if let Some(found) = walk(arg, target, counter) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    walk(expr, idx, &mut counter)
-}
-
-/// Run subexpression `idx` of a function's merge body with `old`/`new` bound to
-/// `old_term`/`new_term`, returning the resulting term. `idx` is a pre-order
-/// index over the merge body tree (see [`subexpr_at_index`]); `idx == 0` is the
-/// whole body. Evaluating the subexpression reconstructs the term the FD
-/// custom-function view merge minted at that position, so each nested
-/// merge-body subexpression yields its own conclusion. Used when lifting a
-/// `MergeFnIdx` raw proof into its `MergeFn` conclusion.
-fn run_merge_subexpr(
-    term_dag: &mut TermDag,
-    func_name: &str,
-    prog: &[ResolvedNCommand],
-    globals: &HashMap<String, TermId>,
-    old_term: TermId,
-    new_term: TermId,
-    idx: usize,
-) -> Result<(TermId, HashSet<Proposition>), ProofCheckError> {
-    for cmd in prog {
-        if let GenericNCommand::Function(func_decl) = cmd
-            && func_decl.name == func_name
-        {
-            let merge = func_decl.merge.as_ref().ok_or_else(|| {
-                ProofCheckError::from(ProofCheckErrorKind::FunctionNotFound {
-                    function_name: func_name.to_string(),
-                })
-            })?;
-            let subexpr = subexpr_at_index(&merge.result, idx).ok_or_else(|| {
-                ProofCheckError::from(ProofCheckErrorKind::FunctionNotFound {
-                    function_name: format!("{func_name} (merge subexpr index {idx} out of range)"),
-                })
-            })?;
-            return eval_merge_expr(term_dag, subexpr, globals, old_term, new_term);
-        }
-    }
-    Err(ProofCheckErrorKind::FunctionNotFound {
-        function_name: func_name.to_string(),
-    }
-    .into())
 }
 
 /// True iff `fact` is a custom-function application fact `(= (f args) v)`, for
@@ -416,7 +325,7 @@ pub(super) struct CongruenceLifter<'a> {
     rules: HashMap<&'a str, &'a ResolvedRule>,
     actions: Vec<&'a ResolvedAction>,
     head_plans: HashMap<String, Rc<HeadPlan>>,
-    flat_queries: HashMap<String, Rc<FlatQuery>>,
+    flat_bodies: HashMap<String, Rc<[ResolvedFact]>>,
     action_plans: HashMap<usize, Rc<HeadPlan>>,
     /// The furthest replay of each firing, shared by all its proof columns.
     head_walks: HashMap<WalkKey, HeadWalk>,
@@ -453,10 +362,15 @@ impl<'a> CongruenceLifter<'a> {
             rules,
             actions: gather_global_actions(program).collect(),
             head_plans: HashMap::default(),
-            flat_queries: HashMap::default(),
+            flat_bodies: HashMap::default(),
             action_plans: HashMap::default(),
             head_walks: HashMap::default(),
         }
+    }
+
+    /// The rules of the program before flattening, by name.
+    pub(super) fn rules(&self) -> &HashMap<&'a str, &'a ResolvedRule> {
+        &self.rules
     }
 
     fn action(&self, at: usize) -> &'a ResolvedAction {
@@ -495,8 +409,8 @@ impl<'a> CongruenceLifter<'a> {
         body_index: usize,
         arg_terms: &[TermId],
     ) -> (TermId, Option<usize>) {
-        let query = self.flat_query(self.rule_named(rule));
-        let body = body_exprs(&query.facts);
+        let facts = self.flat_body(self.rule_named(rule));
+        let body = body_exprs(&facts);
         let expr = body
             .get(body_index)
             .unwrap_or_else(|| panic!("rule {rule} has no body node {body_index}"));
@@ -525,80 +439,6 @@ impl<'a> CongruenceLifter<'a> {
             )
         });
         (element, typed_container_index)
-    }
-
-    /// The equality the `at`th global action of `prog` states, oriented the way
-    /// the encoding wrote it.
-    ///
-    /// A top-level `union`'s fiat names the action instead of its endpoints, so
-    /// they are recovered by evaluating the action's two operands — under the
-    /// global bindings, since an operand may name a global.
-    fn union_endpoints(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        at: usize,
-        swapped: bool,
-    ) -> (TermId, TermId) {
-        let action = self.action(at);
-        let GenericAction::Union(_, lhs, rhs) = action else {
-            panic!("a fiat names global action {at} as a union, but it is not one");
-        };
-        let (lhs, rhs) = (
-            self.eval_global(store, at, lhs),
-            self.eval_global(store, at, rhs),
-        );
-        if swapped { (rhs, lhs) } else { (lhs, rhs) }
-    }
-
-    /// The term written at node `node` of the `at`th global action of `prog`.
-    ///
-    /// A reflexive fiat names that position instead of the term, so the term is
-    /// recovered by evaluating the node — under the global bindings, since it
-    /// may name a global.
-    fn action_term(&mut self, store: &mut ProofBuilder<'_>, at: usize, node: usize) -> TermId {
-        let plan = self.action_plan(at);
-        let nodes: Vec<ActionNode<'_>> = plan
-            .lowering
-            .actions
-            .iter()
-            .flat_map(action_nodes)
-            .collect();
-        match nodes.get(node) {
-            Some(ActionNode::Expr(expr)) => self.eval_global(store, at, expr),
-            // The row a `set` writes is the application of the function to its
-            // arguments and the value, which no expression of the action denotes.
-            Some(ActionNode::Row(GenericAction::Set(_, head, args, value))) => {
-                let mut children: Vec<TermId> = args
-                    .iter()
-                    .map(|arg| self.eval_global(store, at, arg))
-                    .collect();
-                children.push(self.eval_global(store, at, value));
-                store.store.term_dag.app(head.name().to_string(), children)
-            }
-            Some(ActionNode::Row(other)) => panic!("{other} writes no row"),
-            None => panic!(
-                "a fiat names node {node} of global action {at}, which has {} nodes",
-                nodes.len()
-            ),
-        }
-    }
-
-    /// Evaluate `expr`, written in the `at`th global action, under the global
-    /// bindings — an expression a fiat names may itself name a global.
-    fn eval_global(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        at: usize,
-        expr: &ResolvedExpr,
-    ) -> TermId {
-        eval_expr_with_subst(
-            "global_action",
-            expr,
-            &mut store.store.term_dag,
-            self.globals,
-        )
-        .unwrap_or_else(|err| panic!("could not evaluate global action {at}: {err}"))
-        .0
     }
 
     /// Reflexivize a (possibly non-reflexive) proof for use where the checker
@@ -694,20 +534,6 @@ impl<'a> CongruenceLifter<'a> {
         let raw_proof = raw_store.get(raw_proof_id);
 
         let proof = match raw_proof {
-            RawProof::FiatUnion(at, swapped) => {
-                let (lhs, rhs) = self.union_endpoints(store, *at, *swapped);
-                Proof {
-                    proposition: Proposition::new(lhs, rhs),
-                    justification: Justification::Fiat,
-                }
-            }
-            RawProof::FiatTerm(at, node) => {
-                let term = self.action_term(store, *at, *node);
-                Proof {
-                    proposition: Proposition::new(term, term),
-                    justification: Justification::Fiat,
-                }
-            }
             RawProof::Fiat(lhs, rhs) => Proof {
                 proposition: Proposition::new(*lhs, *rhs),
                 justification: Justification::Fiat,
@@ -761,13 +587,13 @@ impl<'a> CongruenceLifter<'a> {
             RawProof::Rule(name, premise_proofs, bridge_proofs, raw_column) => {
                 let rule = self.rule_named(name);
                 let planned = self.head_plan(rule);
-                let (lifted_premises, substitution) =
+                let (premises, substitution) =
                     self.rule_premises(store, name, rule, premise_proofs);
 
                 // This row carries on the walk the last row of the same firing
                 // left off at. A row reached while this one walks starts its own,
                 // so the further of the two is the one kept.
-                let firing_key = WalkKey::Rule(name.clone(), lifted_premises.clone());
+                let firing_key = WalkKey::Rule(name.clone(), premises.clone());
                 let carried = self.head_walks.remove(&firing_key);
                 // A carried walk brings the bindings the earlier row seeded it
                 // with, so only a walk starting from scratch needs them.
@@ -808,7 +634,7 @@ impl<'a> CongruenceLifter<'a> {
                     name,
                     &planned,
                     bindings,
-                    lifted_premises,
+                    premises,
                     recorded,
                     Box::new(|store: &mut ProofBuilder<'_>, _to_canonical| {
                         let raw = *bridge_proofs.bridges.get(next)?;
@@ -905,49 +731,6 @@ impl<'a> CongruenceLifter<'a> {
                 self.proof_id.insert(raw_proof_id, id);
                 return id;
             }
-            RawProof::MergeFnIdx(function, old_raw, new_raw, idx) => {
-                let old_proof_id = self.proof(store, *old_raw);
-                let new_proof_id = self.proof(store, *new_raw);
-                // `idx` indexes all body nodes (pre-order, top node included). The
-                // conclusion is that node's own minted term, i.e. its existence proof in
-                // its FD view. The whole-view-row conclusion comes from `MergeFnRow`.
-                let (_head, _inputs, old_output, new_output) =
-                    self.merge_premise_view(store, old_proof_id, new_proof_id);
-                let (to_prove, _props) = run_merge_subexpr(
-                    &mut store.store.term_dag,
-                    function,
-                    prog,
-                    globals,
-                    old_output,
-                    new_output,
-                    *idx,
-                )
-                .unwrap_or_else(|e| {
-                    panic!("failed to run merge subexpr {idx} for {function}: {e}")
-                });
-                self.merge_fn_proof(store, function, old_proof_id, new_proof_id, to_prove)
-            }
-            RawProof::MergeFnRow(function, old_raw, new_raw) => {
-                let old_proof_id = self.proof(store, *old_raw);
-                let new_proof_id = self.proof(store, *new_raw);
-                // The conclusion is the whole view row `f(inputs..., merged)`, where
-                // `merged` is the whole merge body evaluated on the two premise outputs.
-                let (view_head, input_args, old_output, new_output) =
-                    self.merge_premise_view(store, old_proof_id, new_proof_id);
-                let (merged_child, _props) = run_merge(
-                    &mut store.store.term_dag,
-                    function,
-                    prog,
-                    globals,
-                    old_output,
-                    new_output,
-                )
-                .unwrap_or_else(|e| panic!("failed to run merge for {function}: {e}"));
-                let mut merged_args = input_args;
-                merged_args.push(merged_child);
-                let to_prove = store.store.term_dag.app(view_head, merged_args);
-                self.merge_fn_proof(store, function, old_proof_id, new_proof_id, to_prove)
-            }
             RawProof::Trans(left_raw, right_raw) => {
                 let left_id = self.proof(store, *left_raw);
                 let right_id = self.proof(store, *right_raw);
@@ -1005,8 +788,8 @@ impl<'a> CongruenceLifter<'a> {
                     let proof = self.proof(store, *raw);
                     bindings.insert(name.clone(), store.store.get(proof).rhs());
                 }
-                let query = self.flat_query(self.rule_named(rule));
-                for fact in &query.facts {
+                let facts = self.flat_body(self.rule_named(rule));
+                for fact in facts.iter() {
                     let binding = match fact {
                         ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
                         | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
@@ -1026,7 +809,7 @@ impl<'a> CongruenceLifter<'a> {
                         bindings.insert(variable.name.clone(), term);
                     }
                 }
-                let expressions = body_exprs(&query.facts);
+                let expressions = body_exprs(&facts);
                 let (term, _) = eval_expr_with_subst(
                     rule,
                     expressions[*body_index],
@@ -1127,71 +910,6 @@ impl<'a> CongruenceLifter<'a> {
     }
 
     pub(super) fn visit_origins(&self, store: &ProofBuilder<'_>, visit: &mut ProofVisitor<'_>) {
-        let mut globals: Vec<_> = self
-            .raw
-            .proofs()
-            .filter_map(|(raw_id, raw)| {
-                let proof = *self.proof_id.get(raw_id)?;
-                match raw {
-                    RawProof::FiatTerm(action, node) => Some((*action, Some(*node), false, proof)),
-                    RawProof::FiatUnion(action, swapped) => Some((*action, None, *swapped, proof)),
-                    _ => None,
-                }
-            })
-            .collect();
-        globals.sort_unstable_by_key(|(action, node, swapped, _)| {
-            (*action, node.unwrap_or(usize::MAX), *swapped)
-        });
-        for action in globals.chunk_by(|a, b| a.0 == b.0) {
-            let ordinal = action[0].0;
-            let mut terms = action
-                .iter()
-                .filter(|(_, node, _, _)| node.is_some())
-                .peekable();
-            let mut next = 0;
-            visit_normalized_action(
-                self.action(ordinal),
-                &mut || "@origin".into(),
-                &mut |operand, action| {
-                    visit_action_nodes(&action, &mut |_, path| {
-                        while terms
-                            .peek()
-                            .is_some_and(|(_, node, _, _)| *node == Some(next))
-                        {
-                            let (_, _, _, proof) = terms.next().unwrap();
-                            let mut path = path.to_vec();
-                            if let Some(operand) = operand {
-                                path[0] = operand;
-                            }
-                            visit(
-                                store.store,
-                                *proof,
-                                ProofOrigin::GlobalTerm {
-                                    program: self.program,
-                                    action: ordinal,
-                                    path: &path,
-                                },
-                            );
-                        }
-                        next += 1;
-                    });
-                },
-            );
-            assert!(terms.next().is_none(), "the action term was evaluated");
-            for &(_, node, swapped, proof) in action {
-                if node.is_none() {
-                    visit(
-                        store.store,
-                        proof,
-                        ProofOrigin::GlobalUnion {
-                            program: self.program,
-                            action: ordinal,
-                            swapped,
-                        },
-                    );
-                }
-            }
-        }
         let mut action_conclusions: Vec<_> = store
             .synthesis
             .synthesized
@@ -1283,16 +1001,17 @@ impl<'a> CongruenceLifter<'a> {
         plan
     }
 
-    fn flat_query(&mut self, rule: &ResolvedRule) -> Rc<FlatQuery> {
-        self.flat_queries
+    /// The body congruence lowering received for `rule`.
+    fn flat_body(&mut self, rule: &ResolvedRule) -> Rc<[ResolvedFact]> {
+        self.flat_bodies
             .entry(rule.name.clone())
-            .or_insert_with(|| Rc::new(FlatQuery::for_rule(rule)))
+            .or_insert_with(|| flat_body(rule).into())
             .clone()
     }
 
-    /// A firing's premise proof per body fact, and the substitution they fix.
-    /// Substitution entries come out in the order the variables first occur in
-    /// the rule body.
+    /// A firing's premise proof per fact of the flat body, and the substitution
+    /// they fix. Substitution entries come out in the order the variables first
+    /// occur in that body.
     ///
     /// The encoding stores no row for a [`recomputable_premises`] fact, so that
     /// premise is rebuilt by evaluating the fact against the bindings the earlier
@@ -1308,12 +1027,12 @@ impl<'a> CongruenceLifter<'a> {
         premise_proofs: &[RawProofId],
     ) -> (Vec<ProofId>, IndexMap<String, TermId>) {
         let globals = self.globals;
-        let query = self.flat_query(rule);
-        let recomputable = recomputable_premises(&query.facts, &|var| globals.contains_key(var));
+        let facts = self.flat_body(rule);
+        let recomputable = recomputable_premises(&facts, &|var| globals.contains_key(var));
         let mut stored = premise_proofs.iter();
         let mut substitution = IndexMap::default();
-        let mut lifted = Vec::with_capacity(query.facts.len());
-        for (fact, recomputable) in query.facts.iter().zip(recomputable) {
+        let mut premises = Vec::with_capacity(facts.len());
+        for (fact, recomputable) in facts.iter().zip(recomputable) {
             let premise = if recomputable {
                 store.recomputed_premise(name, fact, &substitution)
             } else {
@@ -1321,7 +1040,7 @@ impl<'a> CongruenceLifter<'a> {
                     panic!(
                         "rule {name} recorded {} premises for a body of {} facts",
                         premise_proofs.len(),
-                        query.facts.len()
+                        facts.len()
                     )
                 });
                 let premise = self.proof(store, raw);
@@ -1344,18 +1063,9 @@ impl<'a> CongruenceLifter<'a> {
             if !is_container_side_condition(fact) {
                 store.store.unify_fact(fact, premise, &mut substitution);
             }
-            lifted.push(premise);
+            premises.push(premise);
         }
-        let lifted = query.lift(store, &lifted);
-        // Reconstruct source bindings in source order. Auxiliary query variables
-        // belong only to flattening and must not escape in rule certificates.
-        substitution.clear();
-        for (fact, &premise) in rule.body.iter().zip(&lifted) {
-            if !is_container_side_condition(fact) {
-                store.store.unify_fact(fact, premise, &mut substitution);
-            }
-        }
-        (lifted, substitution)
+        (premises, substitution)
     }
 }
 
@@ -1388,6 +1098,7 @@ impl ProofStore {
             .iter()
             .map(|&root| lifting.proof(&mut builder, root))
             .collect();
+        lift_flattening(lifting.rules(), &mut builder);
         if let Some(visit) = visit {
             lifting.visit_origins(&builder, visit);
         }
@@ -1397,7 +1108,7 @@ impl ProofStore {
     /// Bind the fact's variables from the term its premise proof proves. A
     /// primitive call contributes no bindings of its own — the value it computes
     /// is read off the proof instead.
-    fn unify_fact(
+    pub(super) fn unify_fact(
         &self,
         fact: &ResolvedFact,
         proof_id: ProofId,

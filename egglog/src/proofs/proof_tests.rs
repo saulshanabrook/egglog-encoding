@@ -6,7 +6,7 @@ mod tests {
     };
     use crate::congruence::Origin;
     use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis};
-    use crate::proofs::flatten::{FlatQuery, flatten_program};
+    use crate::proofs::flatten::{flat_body, flatten_program};
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
@@ -1480,9 +1480,7 @@ mod tests {
             .proof_check_program
             .iter()
             .filter_map(|cmd| match cmd {
-                GenericNCommand::NormRule { rule } => {
-                    Some((rule.name.clone(), FlatQuery::for_rule(rule).facts))
-                }
+                GenericNCommand::NormRule { rule } => Some((rule.name.clone(), flat_body(rule))),
                 _ => None,
             })
             .collect();

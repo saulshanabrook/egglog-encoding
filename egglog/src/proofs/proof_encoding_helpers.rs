@@ -25,21 +25,9 @@ pub(crate) struct EncodingNames {
     pub(crate) proof_datatype: String,
     /// Prefix of value-based fiat constructors in structural proof records.
     pub(crate) fiat_prefix: String,
-    /// The fiat justification of a top-level `union`, which names the global
-    /// action it came from rather than its two endpoints.
-    pub(crate) fiat_union_constructor: String,
     /// The fiat justification that a term a top-level action built exists, which
     /// names where that term is written rather than naming the term.
     pub(crate) fiat_term_constructor: String,
-    /// Prefix of structural rule records carrying their premises inline.
-    pub(crate) rule_fused_prefix: String,
-    /// A later proof of the same head: the previous column's rule proof plus one
-    /// canonicalization bridge.
-    pub(crate) rule_link_constructor: String,
-    /// Prefix of packed structural records carrying a [`Skeleton`].
-    pub(crate) packed_prefix: String,
-    pub(crate) merge_fn_idx_constructor: String,
-    pub(crate) merge_fn_row_constructor: String,
     pub(crate) eq_trans_constructor: String,
     pub(crate) eq_sym_constructor: String,
     pub(crate) congr_constructor: String,
@@ -48,7 +36,6 @@ pub(crate) struct EncodingNames {
     /// Prefix of structural records identifying a source body primitive call.
     pub(crate) proj_prim_prefix: String,
     pub(crate) container_normalize_constructor: String,
-    pub(crate) eval_constructor: String,
     // Ruleset names
     pub(crate) path_compress_ruleset_name: String,
     pub(crate) rebuilding_ruleset_name: String,
@@ -101,17 +88,6 @@ impl<L> ProofTree<L> {
 }
 
 impl Skeleton {
-    /// How many columns the row has.
-    pub(crate) fn width(&self) -> usize {
-        match self {
-            ProofTree::Leaf(column) => column + 1,
-            ProofTree::Sym(inner) | ProofTree::Proj(inner, _) => inner.width(),
-            ProofTree::Trans(left, right) | ProofTree::Congr(left, _, right) => {
-                left.width().max(right.width())
-            }
-        }
-    }
-
     /// This skeleton with `column` read as the identity. `None` when that
     /// leaves nothing to state: the skeleton is that column, or every step it
     /// keeps rests on one that is — so a caller must not drop the column the
@@ -201,9 +177,7 @@ impl Skeleton {
     }
 
     /// The skeleton [`Self::spelling`] writes as `spelling`, or `None` when the
-    /// string is not one. A column may be named more than once, or not at all,
-    /// so how many columns the row has is the reader's to check against
-    /// [`Self::width`].
+    /// string is not one. A column may be named more than once, or not at all.
     pub(crate) fn from_spelling(spelling: &str) -> Option<Skeleton> {
         let mut tokens = spelling.split('_');
         let skeleton = Skeleton::read(&mut tokens)?;
@@ -232,63 +206,11 @@ impl Skeleton {
 }
 
 impl EncodingNames {
-    /// The fiat justification whose two endpoints are values of `sort`.
-    #[cfg(test)]
-    pub(crate) fn fiat(&self, sort: &str) -> String {
-        format!("{}_{sort}", self.fiat_prefix)
-    }
-
-    /// Whether `head` names a fiat constructor.
-    pub(crate) fn is_fiat(&self, head: &str) -> bool {
-        head.strip_prefix(&self.fiat_prefix)
-            .is_some_and(|sort| sort.starts_with('_'))
-    }
-
-    /// The argument count `head` carries, when it is one of
-    /// the primitive-projection constructors.
-    pub(crate) fn proj_prim_args(&self, head: &str) -> Option<usize> {
-        head.strip_prefix(&self.proj_prim_prefix)?
-            .strip_prefix('_')?
-            .parse()
-            .ok()
-    }
-
-    /// The premise count `head` carries inline, when it is one of
-    /// the inline rule constructors.
-    pub(crate) fn fused_rule_arity(&self, head: &str) -> Option<usize> {
-        head.strip_prefix(&self.rule_fused_prefix)?
-            .strip_prefix('_')?
-            .parse()
-            .ok()
-    }
-
-    /// The packed proof constructor carrying a [`Skeleton`] over `columns` proof
-    /// columns.
-    #[cfg(test)]
-    pub(crate) fn packed_proof(&self, columns: usize) -> String {
-        format!("{}_{columns}", self.packed_prefix)
-    }
-
-    /// The proof-column count `head` carries, when it is one of
-    /// the packed structural constructors.
-    pub(crate) fn packed_proof_columns(&self, head: &str) -> Option<usize> {
-        head.strip_prefix(&self.packed_prefix)?
-            .strip_prefix('_')?
-            .parse()
-            .ok()
-    }
-
     pub(crate) fn new(symbol_gen: &mut SymbolGen) -> Self {
         Self {
             proof_datatype: symbol_gen.fresh("Proof"),
             fiat_prefix: symbol_gen.fresh("Fiat"),
-            fiat_union_constructor: symbol_gen.fresh("FiatUnion"),
             fiat_term_constructor: symbol_gen.fresh("FiatTerm"),
-            rule_fused_prefix: symbol_gen.fresh("Rule"),
-            rule_link_constructor: symbol_gen.fresh("RuleLink"),
-            packed_prefix: symbol_gen.fresh("Packed"),
-            merge_fn_idx_constructor: symbol_gen.fresh("MergeIdx"),
-            merge_fn_row_constructor: symbol_gen.fresh("MergeRow"),
             eq_trans_constructor: symbol_gen.fresh("Trans"),
             eq_sym_constructor: symbol_gen.fresh("Sym"),
             congr_constructor: symbol_gen.fresh("Congr"),
@@ -296,7 +218,6 @@ impl EncodingNames {
             proj_constructor: symbol_gen.fresh("Proj"),
             proj_prim_prefix: symbol_gen.fresh("ProjPrim"),
             container_normalize_constructor: symbol_gen.fresh("ContainerNormalize"),
-            eval_constructor: symbol_gen.fresh("Eval"),
             path_compress_ruleset_name: symbol_gen.fresh("parent"),
             rebuilding_ruleset_name: symbol_gen.fresh("rebuilding"),
             rebuilding_cleanup_ruleset_name: symbol_gen.fresh("rebuilding_cleanup"),
@@ -1316,71 +1237,4 @@ pub(crate) fn body_expr_index(body: &[ResolvedFact], expr: &ResolvedExpr) -> Opt
     body_exprs(body)
         .into_iter()
         .position(|candidate| std::ptr::eq(candidate, expr))
-}
-
-/// A term a top-level action names, for the fiats that say a term exists.
-#[derive(Clone, Copy)]
-pub(crate) enum ActionNode<'a> {
-    /// A node written in the action.
-    Expr(&'a ResolvedExpr),
-    /// The row a `set` writes, `f(args…, value)`. The encoding proves that term
-    /// exists, but no expression of the action denotes it.
-    Row(&'a ResolvedAction),
-}
-
-/// Every term a top-level action names, in a canonical order: the action's
-/// expressions in written order with each call's arguments after the call, then
-/// the row a `set` writes.
-///
-/// A fiat identifies its source term by this index. Global reads remain one source node;
-/// their storage keys introduced by global lowering are not source expressions.
-pub(crate) fn action_nodes(action: &ResolvedAction) -> Vec<ActionNode<'_>> {
-    let mut out = vec![];
-    visit_action_nodes(action, &mut |node, _| out.push(node));
-    out
-}
-
-pub(crate) fn visit_action_nodes<'a>(
-    action: &'a ResolvedAction,
-    visit: &mut impl FnMut(ActionNode<'a>, &[usize]),
-) {
-    fn walk<'a>(
-        expr: &'a ResolvedExpr,
-        path: &mut Vec<usize>,
-        visit: &mut impl FnMut(ActionNode<'a>, &[usize]),
-    ) {
-        visit(ActionNode::Expr(expr), path);
-        if let ResolvedExpr::Call(_, head, args) = expr
-            && !matches!(head, ResolvedCall::Func(func) if func.role.is_global())
-        {
-            for (i, arg) in args.iter().enumerate() {
-                path.push(i);
-                walk(arg, path, visit);
-                path.pop();
-            }
-        }
-    }
-    let mut operand = |i, expr| walk(expr, &mut vec![i], visit);
-    match action {
-        ResolvedAction::Let(_, _, expr) | ResolvedAction::Expr(_, expr) => operand(0, expr),
-        ResolvedAction::Set(_, head, args, value) => {
-            if !matches!(head, ResolvedCall::Func(func) if func.role.is_global()) {
-                for (i, arg) in args.iter().enumerate() {
-                    operand(i, arg);
-                }
-            }
-            operand(args.len(), value);
-            visit(ActionNode::Row(action), &[]);
-        }
-        ResolvedAction::Change(_, _, _, args) => {
-            for (i, arg) in args.iter().enumerate() {
-                operand(i, arg);
-            }
-        }
-        ResolvedAction::Union(_, lhs, rhs) => {
-            operand(0, lhs);
-            operand(1, rhs);
-        }
-        ResolvedAction::Panic(..) => {}
-    }
 }

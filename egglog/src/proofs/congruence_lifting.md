@@ -33,6 +33,8 @@ assigned to it. The source checker still sees the original binding. Source
 positions survive through lifting so extensions such as the slotted encoding
 can translate the resulting proof again.
 
-Finally, the flattening lifter combines flat premises into the original nested
-patterns. The resulting certificate mentions source rules and equality steps;
-it does not mention parent tables, provenance IDs, or maintenance rules.
+The result is a proof about the flattened program: each rule step has one
+premise for each flat fact. [`flatten::lift`](super::flatten::lift) then
+restores the original nested patterns. The resulting certificate mentions
+source rules and equality steps; it does not mention parent tables, provenance
+IDs, or maintenance rules.

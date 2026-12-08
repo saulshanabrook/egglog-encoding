@@ -1,11 +1,10 @@
 #![doc = include_str!("proof_extraction.md")]
 
 use crate::ast::{Fact, NCommand, ResolvedNCommand, desugar::desugar_prove};
-use crate::proofs::congruence_lifting::{ProofVisitor, lift_proof};
-use crate::proofs::proof_extractor::extract_root;
+use crate::proofs::congruence_lifting::ProofVisitor;
 use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
 use crate::util::HashSet;
-use crate::{EGraph, Error as EgglogError, ResolvedCall, TermDag, Value};
+use crate::{EGraph, Error as EgglogError, ResolvedCall, Value};
 use thiserror::Error;
 
 impl EGraph {
@@ -103,13 +102,11 @@ impl EGraph {
         };
         let view_id = view.backend_id;
         let named = func.name.clone();
-        let Some(proof_sort) = view.func_type.outputs.last().cloned() else {
+        if view.func_type.outputs.is_empty() {
             return Err(ProveExistsError::RequiresConstructor);
-        };
+        }
         // The view row is `[children…, value, proof]`; the proof is the last column.
         let proof_index = view.func_type.input.len() + view.func_type.outputs.len() - 1;
-
-        let mut termdag = TermDag::default();
 
         // Pick the lexicographically-smallest row as the witness rather than the
         // first row in storage iteration order. This keeps extracted existence
@@ -149,31 +146,21 @@ impl EGraph {
                 prim_value_constructors.insert(head);
             }
         }
-        let (mut proof_store, proof_id) = if let Some(registry) = &self.provenance_registry {
-            let (raw, roots) = registry
-                .extract(self, &[proof_value])
-                .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"));
-            let (store, roots) = raw.lift_with(
-                &self.proof_check_program,
-                &roots,
-                container_normalizers,
-                prim_value_constructors,
-                visit,
-            );
-            (store, roots[0])
-        } else {
-            let proof_term_id = extract_root(self, &mut termdag, proof_value, proof_sort)
-                .unwrap_or_else(|| panic!("failed to extract proof term for constructor {named}"));
-            lift_proof(
-                &self.proof_state.proof_names,
-                termdag,
-                proof_term_id,
-                &self.proof_check_program,
-                container_normalizers,
-                prim_value_constructors,
-                visit,
-            )
-        };
+        let registry = self
+            .provenance_registry
+            .as_ref()
+            .unwrap_or_else(|| panic!("no recorded provenance to prove {named} from"));
+        let (raw, roots) = registry
+            .extract(self, &[proof_value])
+            .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"));
+        let (mut proof_store, roots) = raw.lift_with(
+            &self.proof_check_program,
+            &roots,
+            container_normalizers,
+            prim_value_constructors,
+            visit,
+        );
+        let proof_id = roots[0];
 
         // If the existence proof is a single-premise rule, strip that wrapping rule
         // and use its premise; otherwise use the proof as-is (an existence proof need

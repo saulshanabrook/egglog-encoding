@@ -295,15 +295,6 @@ impl RootExtractor {
     }
 }
 
-pub(crate) fn extract_root(
-    egraph: &EGraph,
-    termdag: &mut TermDag,
-    value: Value,
-    sort: ArcSort,
-) -> Option<TermId> {
-    RootExtractor::new().extract(egraph, termdag, value, &sort)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,13 +327,10 @@ mod tests {
 
     fn extract_to_string(egraph: &EGraph, value: Value, sort_name: &str) -> String {
         let mut termdag = TermDag::default();
-        let term = extract_root(
-            egraph,
-            &mut termdag,
-            value,
-            egraph.get_sort_by_name(sort_name).unwrap().clone(),
-        )
-        .unwrap();
+        let sort = egraph.get_sort_by_name(sort_name).unwrap();
+        let term = RootExtractor::new()
+            .extract(egraph, &mut termdag, value, sort)
+            .unwrap();
         termdag.to_string(term)
     }
 

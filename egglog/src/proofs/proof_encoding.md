@@ -25,8 +25,9 @@ runs independently when proofs are disabled.
 - [`congruence_provenance`] interprets those derivations. Compression becomes
   transitivity, collisions become symmetry and transitivity, and rebuilding
   becomes congruence. Source actions and rules provide the remaining axioms.
-- [`congruence_lifting`] reconstructs source terms and rule substitutions;
-  [`flatten::FlatQuery`] assembles the original nested premises.
+- [`congruence_lifting`] reconstructs source terms and rule substitutions,
+  giving a proof about the flattened program. [`flatten::lift`] restores the
+  original nested premises.
 - [`proof_extraction`] and the ground-query APIs return proofs in the existing
   format. The independent [`proof_checker`] checks them against the source.
 

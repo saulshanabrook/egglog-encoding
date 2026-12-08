@@ -258,7 +258,7 @@ impl EGraph {
         if roots.is_empty() {
             return Ok(RecordedProofs {
                 program_len: self.proof_check_program.len(),
-                raw: RawProofStore::new(&self.proof_state.proof_names),
+                raw: RawProofStore::default(),
                 roots: Vec::new(),
                 normalizers: Default::default(),
                 value_heads: Default::default(),

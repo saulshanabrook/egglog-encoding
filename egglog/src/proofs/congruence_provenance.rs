@@ -86,7 +86,7 @@ pub(super) fn lift(
         blocks,
         origins,
         derivations,
-        raw: RawProofStore::new(&graph.proof_state.proof_names),
+        raw: RawProofStore::default(),
         lifted: Vec::new(),
         actions: gather_global_actions(graph.proof_checking_program()).collect(),
         rules: graph

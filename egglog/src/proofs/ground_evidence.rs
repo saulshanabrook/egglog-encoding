@@ -5,8 +5,8 @@ use std::mem::take;
 use super::congruence_lifting::{
     CongruenceLifter, ProofBuilder, ProofVisitor, Synthesis, global_bindings,
 };
+use super::flatten::lift as lift_flattening;
 use super::ground::{Node, Row, fail};
-use super::proof_extractor::RootExtractor;
 use super::proof_format::{
     ProofId, ProofStore, RawProof, RawProofId, RawProofStore, RecordedProofs,
 };
@@ -63,38 +63,17 @@ impl<'program> Proofs<'program> {
                 value_heads.insert(head);
             }
         }
-        let sort = egraph
-            .get_sort_by_name(&egraph.proof_state.proof_names.proof_datatype)
-            .ok_or_else(|| fail("missing proof sort"))?
-            .clone();
-        let mut imported = HashMap::default();
-        let raw = if let Some(registry) = &egraph.provenance_registry {
-            let values = nodes
-                .iter()
-                .filter_map(|node| node.row)
-                .flat_map(|row| once(row.proof).chain(row.to_leader))
-                .collect::<Vec<_>>();
-            let (raw, proofs) = registry.extract(egraph, &values)?;
-            imported.extend(values.into_iter().zip(proofs));
-            raw
-        } else {
-            let mut raw = RawProofStore::new(&egraph.proof_state.proof_names);
-            let mut extractor = RootExtractor::new();
-            for node in &nodes {
-                if let Some(row) = node.row {
-                    for value in once(row.proof).chain(row.to_leader) {
-                        if imported.contains_key(&value) {
-                            continue;
-                        }
-                        let term = extractor
-                            .extract(egraph, &mut raw.term_dag, value, &sort)
-                            .ok_or_else(|| fail("could not materialize existing proof evidence"))?;
-                        imported.insert(value, raw.parse(term));
-                    }
-                }
-            }
-            raw
-        };
+        let registry = egraph
+            .provenance_registry
+            .as_ref()
+            .ok_or_else(|| fail("no recorded provenance"))?;
+        let values = nodes
+            .iter()
+            .filter_map(|node| node.row)
+            .flat_map(|row| once(row.proof).chain(row.to_leader))
+            .collect::<Vec<_>>();
+        let (raw, proofs) = registry.extract(egraph, &values)?;
+        let imported: HashMap<_, _> = values.into_iter().zip(proofs).collect();
         // Eval is a rule side condition, not a standalone equality.
         let roots = raw
             .proofs()
@@ -163,22 +142,30 @@ impl<'program> Proofs<'program> {
     }
 
     /// Resume only this owner's memo; new borrowed plans never outlive the call.
-    fn decode_roots(&mut self, roots: &[RawProofId]) -> Vec<ProofId> {
+    fn resume<R>(
+        &mut self,
+        decode: impl FnOnce(&mut CongruenceLifter<'_>, &mut ProofBuilder<'_>) -> R,
+    ) -> R {
         self.decoded.term_dag = take(&mut self.term_dag);
-        let roots = {
-            let mut lifting =
-                CongruenceLifter::new(self.program, &self.globals, &self.raw, &mut self.lifted);
-            let mut builder = ProofBuilder {
+        let result = decode(
+            &mut CongruenceLifter::new(self.program, &self.globals, &self.raw, &mut self.lifted),
+            &mut ProofBuilder {
                 store: &mut self.decoded,
                 synthesis: &mut self.synthesis,
-            };
+            },
+        );
+        self.term_dag = take(&mut self.decoded.term_dag);
+        result
+    }
+
+    /// Decode roots over the flattened program, to read their conclusions.
+    fn decode_roots(&mut self, roots: &[RawProofId]) -> Vec<ProofId> {
+        self.resume(|lifting, builder| {
             roots
                 .iter()
-                .map(|&root| lifting.proof(&mut builder, root))
+                .map(|&root| lifting.proof(builder, root))
                 .collect()
-        };
-        self.term_dag = take(&mut self.decoded.term_dag);
-        roots
+        })
     }
 
     /// Record an operation and its conclusion. The endpoints must describe that operation.
@@ -280,10 +267,7 @@ impl<'program> Proofs<'program> {
                 result.push(*proof);
             }
             match self.raw.get(id) {
-                RawProof::Fiat(..)
-                | RawProof::FiatTerm(..)
-                | RawProof::FiatUnion(..)
-                | RawProof::Eval => {}
+                RawProof::Fiat(..) | RawProof::Eval => {}
                 RawProof::Rule(_, premises, bridges, _) => pending.extend(
                     premises
                         .iter()
@@ -318,9 +302,7 @@ impl<'program> Proofs<'program> {
                 }
                 RawProof::Trans(left, right)
                 | RawProof::CongrAll(left, right)
-                | RawProof::Congr(left, _, right)
-                | RawProof::MergeFnIdx(_, left, right, _)
-                | RawProof::MergeFnRow(_, left, right) => pending.extend([*right, *left]),
+                | RawProof::Congr(left, _, right) => pending.extend([*right, *left]),
                 RawProof::Sym(proof)
                 | RawProof::Proj(proof, _)
                 | RawProof::ContainerNormalize(proof) => pending.push(*proof),
@@ -524,7 +506,14 @@ impl<'program> Proofs<'program> {
                 .raw
                 .lift_with(self.program, roots, normalizers, value_heads, visit);
         }
-        let roots = self.decode_roots(roots);
+        let roots = self.resume(|lifting, builder| {
+            let roots = roots
+                .iter()
+                .map(|&root| lifting.proof(builder, root))
+                .collect();
+            lift_flattening(lifting.rules(), builder);
+            roots
+        });
         self.decoded.term_dag = self.term_dag;
         (self.decoded, roots)
     }
@@ -589,8 +578,8 @@ mod tests {
     }
 
     /// Copy raw content with the same dense IDs, but no decoded memo or arena.
-    fn fresh_raw(proofs: &Proofs<'_>, graph: &EGraph) -> RawProofStore {
-        let mut raw = RawProofStore::new(&graph.proof_state.proof_names);
+    fn fresh_raw(proofs: &Proofs<'_>) -> RawProofStore {
+        let mut raw = RawProofStore::default();
         raw.term_dag = proofs.term_dag.clone();
         for (expected, proof) in proofs.raw.proofs() {
             assert_eq!(raw.add_proof(proof.clone()), expected);
@@ -648,7 +637,7 @@ mod tests {
         }
         // wanted needs another rule's fresh plan; first must stay a memo hit.
         assert!(proofs.lifted.get(wanted).is_none());
-        let raw = fresh_raw(&proofs, &graph);
+        let raw = fresh_raw(&proofs);
         let (mut fresh, fresh_ids) = raw.lift_with(
             program,
             &roots,
@@ -737,7 +726,7 @@ mod tests {
         .rule_firing(&name, &premises);
         assert!(proofs.lifted.get(roots[0]).is_none());
         assert!(proofs.lifted.get(roots[1]).is_none());
-        let raw = fresh_raw(&proofs, &graph);
+        let raw = fresh_raw(&proofs);
         let (mut fresh, fresh_ids) = raw.lift_with(
             program,
             &roots,
@@ -826,7 +815,7 @@ mod tests {
             recorded.value_heads,
             &[first, spare],
         );
-        let raw = fresh_raw(&proofs, &graph);
+        let raw = fresh_raw(&proofs);
         let mut fresh_events = Vec::new();
         let (mut fresh, fresh_roots) = raw.lift_with(
             program,
