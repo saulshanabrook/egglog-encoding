@@ -911,8 +911,9 @@ mod tests {
     use crate::TermDag;
     use crate::ast::{ResolvedNCommand, sanitize_internal_names};
     use crate::congruence::{Origin, Pass as CongruencePass, State as CongruenceState};
-    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis, global_bindings, lift};
+    use crate::proofs::congruence_lifting::{global_bindings, lift};
     use crate::proofs::flatten::{flatten_program, lift as lift_flattening};
+    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
     use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
     use crate::proofs::provenance_extraction::Derivations;

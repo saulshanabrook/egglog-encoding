@@ -13,7 +13,7 @@ use crate::{
     ast::{GenericAction, ResolvedAction, ResolvedExpr, Span},
     core::ResolvedCall,
     proofs::{
-        congruence_lifting::{ProofBuilder, RuleFiringId, SynthKey},
+        proof_builder::{ProofBuilder, RuleFiringId, SynthKey},
         proof_checker::eval_expr,
         proof_format::{Justification, Proof, ProofId, Proposition},
     },
@@ -483,7 +483,7 @@ impl<'a> Firing<'a> {
             panic!("a global binding comes from a let action");
         };
         if let Some(&connector) = self.walk.connectors.get(&var.name) {
-            return sym(store, connector);
+            return store.sym(connector);
         }
         let term = self.walk.bindings[&var.name];
         store.fiat(term, term)
@@ -705,8 +705,8 @@ impl<'a> Firing<'a> {
             (HeadProof::EdgeFromLhs, lhs_to, rhs_to),
             (HeadProof::EdgeFromRhs, rhs_to, lhs_to),
         ] {
-            let back = sym(store, min_pf);
-            let edge = trans(store, max_pf, back);
+            let back = store.sym(min_pf);
+            let edge = store.trans(max_pf, back);
             self.push(from, Some(edge));
         }
     }
@@ -879,12 +879,6 @@ impl ProofBuilder<'_> {
         to_canonical
     }
 
-    /// `t = t` for the term `to_canonical` reaches.
-    pub(super) fn reflexive(&mut self, to_canonical: ProofId) -> ProofId {
-        let back = self.sym(to_canonical);
-        self.trans(back, to_canonical)
-    }
-
     /// A built term's connector, from the term as written to the e-class the head
     /// interned it into: `dedup` states that e-class equals the canonical term, so
     /// the connector runs through the canonical term and back.
@@ -943,77 +937,4 @@ impl ProofBuilder<'_> {
             None => to_dedup,
         }
     }
-
-    pub(super) fn sym(&mut self, proof: ProofId) -> ProofId {
-        sym(self, proof)
-    }
-
-    pub(super) fn trans(&mut self, left: ProofId, right: ProofId) -> ProofId {
-        trans(self, left, right)
-    }
-
-    pub(super) fn congr(&mut self, base: ProofId, child: usize, step: ProofId) -> ProofId {
-        congr(self, base, child, step)
-    }
-}
-
-/// Reverse an equality, sharing the result with other uses of its proof.
-pub(super) fn sym(store: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
-    let prop = store.store.get(proof).proposition().clone();
-    store.push_shared_proof(
-        SynthKey::Sym(proof),
-        Proof {
-            proposition: Proposition::new(prop.rhs, prop.lhs),
-            justification: Justification::Sym(proof),
-        },
-    )
-}
-
-/// `Trans(left, right)`. Panics unless the two meet at the same middle term.
-pub(super) fn trans(store: &mut ProofBuilder<'_>, left: ProofId, right: ProofId) -> ProofId {
-    let lhs = store.store.get(left).lhs();
-    let rhs = store.store.get(right).rhs();
-    assert_eq!(
-        store.store.get(left).rhs(),
-        store.store.get(right).lhs(),
-        "transitivity requires matching middle terms"
-    );
-    store.push_shared_proof(
-        SynthKey::Trans(left, right),
-        Proof {
-            proposition: Proposition::new(lhs, rhs),
-            justification: Justification::Trans(left, right),
-        },
-    )
-}
-
-/// `Congr(base, child_index, child_proof)`: `base`'s right-hand side with the
-/// child at `child_index` rewritten by `child_proof`. Panics unless
-/// `child_proof` starts at that child.
-pub(super) fn congr(
-    store: &mut ProofBuilder<'_>,
-    base: ProofId,
-    child_index: usize,
-    child_proof: ProofId,
-) -> ProofId {
-    let lhs = store.store.get(base).lhs();
-    let base_rhs = store.store.get(base).rhs();
-    let child_rhs = store.store.get(child_proof).rhs();
-    store
-        .store
-        .assert_congr_starts_at_child(base_rhs, child_index, child_proof);
-    let rhs = store
-        .store
-        .replace_term_child(base_rhs, child_index, child_rhs);
-    store.push_shared_proof(
-        SynthKey::Congr(base, child_index, child_proof),
-        Proof {
-            proposition: Proposition::new(lhs, rhs),
-            justification: Justification::Congr {
-                proof: base,
-                child_index,
-                child_proof,
-            },
-        },
-    )
 }

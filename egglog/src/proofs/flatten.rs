@@ -7,10 +7,10 @@ use crate::ast::{
 use crate::flatten::{PatternAtom, flatten_pattern};
 use crate::util::{FreshGen, HashSet, IndexMap, SymbolGen};
 
-use super::congruence_lifting::{ProofBuilder, rules_by_name};
+use super::congruence_lifting::rules_by_name;
+use super::proof_builder::ProofBuilder;
 use super::proof_checker::is_container_side_condition;
 use super::proof_format::{Justification, ProofId};
-use super::proof_head::{congr, sym};
 
 /// Whether flattening replaces `child`, an argument of `parent`, by a variable.
 fn binds(parent: &ResolvedExpr, child: &ResolvedExpr) -> bool {
@@ -163,7 +163,7 @@ fn lift_bindings(
             let nested = lift_bindings(argument, flat, proofs);
             let mut proof = flat.next().expect("one proof per flat fact");
             for (position, binding) in nested {
-                proof = congr(proofs, proof, position, binding);
+                proof = proofs.congr(proof, position, binding);
             }
             (position, proof)
         })
@@ -192,19 +192,19 @@ fn lift_fact(
             _ => false,
         };
         if !custom {
-            proof = sym(proofs, proof);
+            proof = proofs.sym(proof);
         }
         for (position, binding) in left {
-            proof = congr(proofs, proof, position, binding);
+            proof = proofs.congr(proof, position, binding);
         }
         proof = if custom {
             proofs.reflexive(proof)
         } else {
-            sym(proofs, proof)
+            proofs.sym(proof)
         };
     }
     for (position, binding) in right {
-        proof = congr(proofs, proof, position, binding);
+        proof = proofs.congr(proof, position, binding);
     }
     proof
 }
@@ -272,7 +272,7 @@ pub(crate) fn lift(program: &[ResolvedNCommand], proofs: &mut ProofBuilder<'_>) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::congruence_lifting::Synthesis;
+    use super::super::proof_builder::Synthesis;
     use super::super::proof_format::{Proof, ProofStore, Proposition};
     use super::*;
     use crate::{EGraph, TermDag, TermId};

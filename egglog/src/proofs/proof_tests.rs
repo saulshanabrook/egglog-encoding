@@ -5,8 +5,9 @@ mod tests {
         ResolvedFact, RuleEvalMode, remove_globals::remove_globals, sanitize_internal_names,
     };
     use crate::congruence::Origin;
-    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis, global_bindings};
+    use crate::proofs::congruence_lifting::global_bindings;
     use crate::proofs::flatten::{flat_body, flatten_program, lift as lift_flattening};
+    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};

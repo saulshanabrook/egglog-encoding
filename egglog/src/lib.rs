@@ -68,7 +68,6 @@ pub use proofs::proof_encoding_helpers::{
 
 /// Proof reconstruction and checking APIs.
 pub mod proof {
-    pub use crate::proofs::congruence_lifting::{ProofOrigin, ProofVisitor};
     pub use crate::proofs::proof_checker::{
         ProofCheckContext, ProofCheckError, ProofCheckErrorKind,
     };
@@ -77,6 +76,7 @@ pub mod proof {
         proof_term_to_string,
     };
     pub use crate::proofs::proof_normal_form::proof_form_fact;
+    pub use crate::proofs::proof_origin::{ProofOrigin, ProofVisitor};
 }
 pub mod flatten;
 use scheduler::{SchedulerId, SchedulerRecord};

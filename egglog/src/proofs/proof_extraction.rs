@@ -2,11 +2,11 @@
 
 use crate::TermDag;
 use crate::ast::{Fact, NCommand, ResolvedNCommand, desugar::desugar_prove};
-use crate::proofs::congruence_lifting::{
-    ProofBuilder, ProofVisitor, Synthesis, global_bindings, visit_origins,
-};
+use crate::proofs::congruence_lifting::global_bindings;
 use crate::proofs::flatten::lift as lift_flattening;
+use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
 use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
+use crate::proofs::proof_origin::{ProofVisitor, visit_origins};
 use crate::util::HashSet;
 use crate::{EGraph, Error as EgglogError, ResolvedCall, Value};
 use thiserror::Error;

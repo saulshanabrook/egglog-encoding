@@ -534,7 +534,7 @@ impl Proof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::congruence_lifting::{ProofBuilder, Synthesis};
+    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
 
     /// A step that names a child it does not start at is rejected rather than
     /// minting a proof of an equality nothing established.

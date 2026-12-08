@@ -1,7 +1,8 @@
 //! Record a lowered program's firings, keeping what each means for the
 //! program before lowering.
 
-use super::congruence_lifting::{ProofBuilder, lift};
+use super::congruence_lifting::lift;
+use super::proof_builder::ProofBuilder;
 use super::proof_format::ProofId;
 use super::provenance::{ActionList, State, instrument};
 use super::provenance_extraction::{Derivations, Evidence};

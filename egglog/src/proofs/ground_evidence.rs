@@ -1,11 +1,11 @@
 //! Import existing evidence and compose proofs for ground terms.
 
-use super::congruence_lifting::{
-    ProofBuilder, ProofVisitor, Synthesis, global_bindings, reflexive_at_rhs, visit_origins,
-};
+use super::congruence_lifting::global_bindings;
 use super::flatten::lift as lift_flattening;
 use super::ground::{Node, Row, fail};
+use super::proof_builder::{ProofBuilder, Synthesis, reflexive_at_rhs};
 use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, RecordedProofs};
+use super::proof_origin::{ProofVisitor, visit_origins};
 use crate::*;
 use std::iter::once;
 
@@ -371,7 +371,7 @@ impl<'program> Proofs<'program> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::congruence_lifting::ProofOrigin;
+    use crate::proofs::proof_origin::ProofOrigin;
 
     fn graph() -> EGraph {
         let mut graph = EGraph::new_with_proofs();
