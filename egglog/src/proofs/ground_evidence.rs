@@ -1,7 +1,7 @@
 //! Import existing evidence and compose proofs for ground terms.
 
 use super::congruence_lifting::global_bindings;
-use super::flatten::lift as lift_flattening;
+use super::flatten;
 use super::ground::{Node, Row, fail};
 use super::proof_builder::{ProofBuilder, Synthesis, reflexive_at_rhs};
 use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, RecordedProofs};
@@ -338,7 +338,7 @@ impl<'program> Proofs<'program> {
     fn lift_flattening(&mut self, roots: &[ProofId]) -> Vec<(ProofId, HeadConclusion)> {
         let program = self.program;
         let mut builder = self.builder();
-        lift_flattening(program, &mut builder);
+        flatten::lift(program, &mut builder);
         builder.conclusions(roots)
     }
 

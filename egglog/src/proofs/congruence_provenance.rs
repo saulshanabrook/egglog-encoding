@@ -4,7 +4,7 @@
 use super::congruence_lifting::lift;
 use super::proof_builder::ProofBuilder;
 use super::proof_format::ProofId;
-use super::provenance::{ActionList, State, instrument};
+use super::provenance::{ActionList, ProvenanceState, instrument};
 use super::provenance_extraction::{Derivations, Evidence};
 use crate::ast::{Command, Parser};
 use crate::congruence::{Origin, Program};
@@ -14,7 +14,7 @@ use crate::{EGraph, Error, TermId};
 /// The recorded action lists of a lowered program, and what each means for
 /// the program before lowering.
 #[derive(Clone, Default)]
-pub(crate) struct Registry {
+pub(crate) struct ProvenanceRegistry {
     /// The recorded action lists by number.
     pub lists: Vec<ActionList>,
     /// What a firing of each of `lists` means, or `None` if it proves no
@@ -25,13 +25,13 @@ pub(crate) struct Registry {
     pub missing: String,
 }
 
-impl Registry {
+impl ProvenanceRegistry {
     /// Instrument the next commands of the program this registry describes.
     pub(crate) fn instrument(
         &mut self,
         program: Program,
         parser: &mut Parser,
-        state: &mut State,
+        state: &mut ProvenanceState,
     ) -> Vec<Command> {
         debug_assert_eq!(
             (self.lists.len(), self.writes.len()),

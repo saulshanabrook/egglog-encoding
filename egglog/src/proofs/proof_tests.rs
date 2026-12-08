@@ -6,7 +6,7 @@ mod tests {
     };
     use crate::congruence::Origin;
     use crate::proofs::congruence_lifting::global_bindings;
-    use crate::proofs::flatten::{flat_body, flatten_program, lift as lift_flattening};
+    use crate::proofs::flatten::{self, flat_body, flatten_program};
     use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
@@ -1175,7 +1175,7 @@ mod tests {
         let roots = registry
             .lift(&graph, &roots, &globals, &mut proofs)
             .unwrap();
-        lift_flattening(program, &mut proofs);
+        flatten::lift(program, &mut proofs);
         for proof in roots {
             store
                 .check_proof(proof, graph.proof_checking_program())

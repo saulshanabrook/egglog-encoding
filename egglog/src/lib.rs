@@ -107,9 +107,9 @@ use util::*;
 
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
-use crate::congruence::{Pass as EqualityPass, State as EqualityState};
+use crate::congruence::{CongruencePass, CongruenceState};
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-use crate::proofs::congruence_provenance::Registry as ProvenanceRegistry;
+use crate::proofs::congruence_provenance::ProvenanceRegistry;
 use crate::proofs::flatten::flatten_program;
 use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::proof_encoding_helpers::{
@@ -118,7 +118,7 @@ use crate::proofs::proof_encoding_helpers::{
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
 use crate::proofs::proof_normal_form::proof_form;
-use crate::proofs::provenance::State as ProvenanceState;
+use crate::proofs::provenance::ProvenanceState;
 use crate::proofs::state::EncodingState;
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
@@ -423,7 +423,7 @@ pub struct EGraph {
     /// Registry for command-level macros
     command_macros: CommandMacroRegistry,
     proof_state: EncodingState,
-    congruence_state: Option<EqualityState>,
+    congruence_state: Option<CongruenceState>,
     provenance_state: Option<ProvenanceState>,
     provenance_registry: Option<ProvenanceRegistry>,
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
@@ -2615,7 +2615,7 @@ impl EGraph {
             let numbered_before = self.proof_state.global_actions_numbered;
             let state = self
                 .congruence_state
-                .get_or_insert_with(|| EqualityState::new(&mut self.parser.symbol_gen));
+                .get_or_insert_with(|| CongruenceState::new(&mut self.parser.symbol_gen));
             state.next_action = numbered_before;
             let types = &self
                 .proof_state
@@ -2624,7 +2624,7 @@ impl EGraph {
                 .unwrap()
                 .type_info;
             let lowered =
-                EqualityPass::lower(&mut self.parser, types, state, typechecked_no_globals)?;
+                CongruencePass::lower(&mut self.parser, types, state, typechecked_no_globals)?;
             self.proof_state.global_actions_numbered +=
                 gather_global_actions(&per_row_before_proofs).count();
             let term_encoding_added = if self.proof_state.proofs_enabled {

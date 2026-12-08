@@ -65,7 +65,7 @@ struct Table {
 }
 
 #[derive(Clone)]
-pub(crate) struct State {
+pub(crate) struct ProvenanceState {
     pub sort: String,
     pub missing: String,
     trace_sort: String,
@@ -86,7 +86,7 @@ pub(crate) struct State {
     pub force_naive: bool,
 }
 
-impl State {
+impl ProvenanceState {
     pub(crate) fn new(sort: String, names: &mut SymbolGen) -> Self {
         Self {
             sort,
@@ -139,7 +139,7 @@ struct Context {
 
 struct Instrument<'a> {
     parser: &'a mut Parser,
-    state: &'a mut State,
+    state: &'a mut ProvenanceState,
     declarations: Vec<Command>,
     lists: Vec<(usize, ActionList)>,
     writes: Vec<(usize, usize)>,
@@ -148,7 +148,7 @@ struct Instrument<'a> {
 pub(crate) fn instrument(
     program: Vec<Command>,
     parser: &mut Parser,
-    state: &mut State,
+    state: &mut ProvenanceState,
 ) -> RecordedProgram {
     let mut pass = Instrument {
         parser,
@@ -899,9 +899,9 @@ mod tests {
     use crate::EGraph;
     use crate::TermDag;
     use crate::ast::{ResolvedNCommand, sanitize_internal_names};
-    use crate::congruence::{Origin, Pass as CongruencePass, State as CongruenceState};
+    use crate::congruence::{CongruencePass, CongruenceState, Origin};
     use crate::proofs::congruence_lifting::{global_bindings, lift};
-    use crate::proofs::flatten::{flatten_program, lift as lift_flattening};
+    use crate::proofs::flatten::{self, flatten_program};
     use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
     use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
@@ -921,7 +921,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let mut state = State::new(
+        let mut state = ProvenanceState::new(
             graph.proof_state.proof_names.proof_datatype.clone(),
             &mut graph.parser.symbol_gen,
         );
@@ -988,7 +988,7 @@ mod tests {
                     &mut proofs,
                 )
                 .unwrap();
-                lift_flattening(source, &mut proofs);
+                flatten::lift(source, &mut proofs);
                 for root in &imported {
                     store.check_proof(lifted[root.0], source).unwrap();
                 }

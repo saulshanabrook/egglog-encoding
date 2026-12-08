@@ -3,13 +3,12 @@
 use crate::TermDag;
 use crate::ast::{Fact, NCommand, ResolvedNCommand, desugar::desugar_prove};
 use crate::proofs::congruence_lifting::global_bindings;
-use crate::proofs::flatten::lift as lift_flattening;
+use crate::proofs::flatten;
 use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
 use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
 use crate::proofs::proof_origin::{ProofVisitor, visit_origins};
 use crate::util::HashSet;
-use crate::{EGraph, Error as EgglogError, ResolvedCall, Value};
-use thiserror::Error;
+use crate::{EGraph, Error, ResolvedCall, Value};
 
 impl EGraph {
     /// The original resolved commands used to check proofs in this graph.
@@ -22,7 +21,7 @@ impl EGraph {
         &mut self,
         facts: Vec<Fact>,
         visit: &mut ProofVisitor<'_>,
-    ) -> Result<(ProofStore, ProofId), EgglogError> {
+    ) -> Result<(ProofStore, ProofId), Error> {
         let span = crate::span!();
         let mut commands = desugar_prove(&mut self.parser, span.clone(), facts);
         let Some(NCommand::ProveExists(_, name)) = commands.pop() else {
@@ -31,11 +30,11 @@ impl EGraph {
         self.run_program(commands.iter().map(NCommand::to_command).collect())?;
         let call = ResolvedCall::Func(self.functions[&name].func_type.clone());
         self.prove_exists_with(&call, Some(visit))
-            .map_err(|error| EgglogError::ProofError { span, error })
+            .map_err(|error| Error::ProofError { span, error })
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ProveExistsError {
     #[error("prove-exists requires a constructor")]
     RequiresConstructor,
@@ -170,7 +169,7 @@ impl EGraph {
         let proof_id = registry
             .lift(self, &[evidence], &globals, &mut proofs)
             .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"))[0];
-        lift_flattening(program, &mut proofs);
+        flatten::lift(program, &mut proofs);
         if let Some(visit) = visit {
             let conclusions = proofs.conclusions(&[proof_id]);
             visit_origins(program, &proof_store, &conclusions, visit);

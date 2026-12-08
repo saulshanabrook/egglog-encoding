@@ -57,7 +57,7 @@ pub(crate) struct Program {
 }
 
 #[derive(Clone)]
-pub(crate) struct State {
+pub(crate) struct CongruenceState {
     pub parents: HashMap<String, String>,
     pub containers: HashMap<String, String>,
     views: HashMap<String, View>,
@@ -78,7 +78,7 @@ struct View {
     indexes: Vec<(String, String)>,
 }
 
-impl State {
+impl CongruenceState {
     pub(crate) fn is_maintenance(&self, ruleset: &str) -> bool {
         [
             &self.compression,
@@ -107,20 +107,20 @@ impl State {
     }
 }
 
-pub(crate) struct Pass<'a> {
+pub(crate) struct CongruencePass<'a> {
     parser: &'a mut Parser,
     syntax_parser: Parser,
     types: &'a TypeInfo,
-    state: &'a mut State,
+    state: &'a mut CongruenceState,
     pending: Vec<LoweredCommand>,
     origins: HashMap<String, Origin>,
 }
 
-impl<'a> Pass<'a> {
+impl<'a> CongruencePass<'a> {
     pub(crate) fn lower(
         parser: &'a mut Parser,
         types: &'a TypeInfo,
-        state: &'a mut State,
+        state: &'a mut CongruenceState,
         commands: Vec<ResolvedNCommand>,
     ) -> Result<Program, Error> {
         let mut pass = Self {
@@ -622,8 +622,8 @@ mod tests {
         }
         let normalized = proof_form(resolved, &mut source_graph.parser.symbol_gen);
         let flat = flatten_program(normalized);
-        let mut state = State::new(&mut source_graph.parser.symbol_gen);
-        let program = Pass::lower(
+        let mut state = CongruenceState::new(&mut source_graph.parser.symbol_gen);
+        let program = CongruencePass::lower(
             &mut source_graph.parser,
             &source_graph.type_info,
             &mut state,

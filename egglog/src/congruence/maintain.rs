@@ -1,9 +1,9 @@
-use super::{LoweredCommand, Origin, Pass, View};
+use super::{CongruencePass, LoweredCommand, Origin, View};
 use crate::ast::{Command, FunctionRole, FunctionSubtype, ResolvedFunctionDecl};
 use crate::typechecking::FuncType;
 use crate::util::FreshGen;
 
-impl Pass<'_> {
+impl CongruencePass<'_> {
     pub(super) fn declare_parent(&mut self, sort: &str) -> Vec<Command> {
         let parent = self.parent(sort);
         let name = self.parser.symbol_gen.fresh("uf_path_compress");
