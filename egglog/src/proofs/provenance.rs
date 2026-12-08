@@ -77,9 +77,8 @@ pub(crate) struct State {
     canonicalizers: HashSet<String>,
     /// Sorts whose values are, or contain, table-assigned IDs.
     id_sorts: HashSet<String>,
-    /// Firing relations by column sorts and the number of variables,
-    /// matches, lookups, and traces among them.
-    schemas: HashMap<(Vec<String>, [usize; 4]), String>,
+    /// Firing relations by column sorts.
+    schemas: HashMap<Vec<String>, String>,
     declared: bool,
     /// The numbers of the next action list and the next write.
     pub next_list: usize,
@@ -320,21 +319,14 @@ impl Instrument<'_> {
     }
 
     fn relation(&mut self, context: &Context) -> String {
-        let counts = [
-            context.vars.len(),
-            context.premises.len(),
-            context.lookups.len(),
-            context.traces.len(),
-        ];
         let sort = self.state.sort.clone();
         let mut input: Vec<_> = context.vars.iter().map(|(_, sort)| sort.clone()).collect();
-        for _ in 0..counts[1] + counts[2] {
+        for _ in 0..context.premises.len() + context.lookups.len() {
             input.extend([sort.clone(), "i64".to_owned()]);
         }
-        input.extend((0..counts[3]).map(|_| self.state.trace_sort.clone()));
+        input.extend(context.traces.iter().map(|_| self.state.trace_sort.clone()));
         input.push(sort);
-        let key = (input.clone(), counts);
-        if let Some(name) = self.state.schemas.get(&key) {
+        if let Some(name) = self.state.schemas.get(&input) {
             return name.clone();
         }
         let name = self.parser.symbol_gen.fresh("Fired");
@@ -342,7 +334,7 @@ impl Instrument<'_> {
             span: span!(),
             name: name.clone(),
             schema: Schema {
-                input,
+                input: input.clone(),
                 outputs: vec!["Unit".into()],
             },
             merge: None,
@@ -352,7 +344,7 @@ impl Instrument<'_> {
             identity_vals: None,
             cost: None,
         });
-        self.state.schemas.insert(key, name.clone());
+        self.state.schemas.insert(input, name.clone());
         name
     }
 
