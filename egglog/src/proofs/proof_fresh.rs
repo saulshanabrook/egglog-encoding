@@ -59,39 +59,24 @@ pub(crate) fn view_index_prim_name(view_name: &str) -> String {
     format!("view-index-{view_name}")
 }
 
-/// Deterministic name of a proof-node relation's mint primitive. See
-/// [`view_proof_prim_name`] for why the prefix carries no internal marker.
-pub(crate) fn mint_prim_name(relation: &str) -> String {
-    format!("mint-{relation}!")
-}
-
+/// Deterministic name of the primitive recording a firing in `relation` if an
+/// interner kept its ID. See [`view_proof_prim_name`] for why the prefix
+/// carries no internal marker.
 pub(crate) fn selected_row_prim_name(relation: &str) -> String {
     format!("record-if-selected-{relation}!")
 }
 
-/// Register a proof-node relation's mint primitive. `arg_sorts` is the
-/// relation's input columns up to the minted id, whose sort is `id_sort`. The
-/// runtime entrypoint writes the e-graph's storage.
-pub(crate) fn register_mint(
+/// Register a firing relation's [`selected_row_prim_name`] primitive.
+/// `arg_sorts` is the relation's input columns up to the firing's ID, whose
+/// sort is `id_sort`.
+pub(crate) fn register_selected_row(
     eg: &mut EGraph,
     relation: &str,
     arg_sorts: Vec<ArcSort>,
     id_sort: ArcSort,
 ) {
     let n_args = arg_sorts.len();
-    let mint = MintRow {
-        name: mint_prim_name(relation),
-        arg_sorts: arg_sorts.clone(),
-        id_sort: id_sort.clone(),
-    };
-    let name = relation.to_string();
-    eg.add_internal_primitive(mint, WriteState::valid_contexts(), move |egraph, _| {
-        // A proof-node relation's one value column is `Unit`: the row says only
-        // that the node exists.
-        let unit = egraph.base_values().get(());
-        egraph.register_mint_row(name.clone(), n_args, vec![unit])
-    });
-    let selected = MintRow {
+    let selected = SelectedRow {
         name: selected_row_prim_name(relation),
         arg_sorts: [id_sort.clone(), id_sort.clone()]
             .into_iter()
@@ -101,27 +86,27 @@ pub(crate) fn register_mint(
     };
     let name = relation.to_owned();
     eg.add_internal_primitive(selected, WriteState::valid_contexts(), move |egraph, _| {
+        // A firing relation's one value column is `Unit`.
         let unit = egraph.base_values().get(());
         egraph.register_selected_row(name.clone(), n_args, vec![unit])
     });
 }
 
-/// `mint-<Relation>!`: mint a fresh id of the relation's id column and assert
-/// the row `(relation args… fresh)`. Impure — every call mints a new id, so the
-/// row is always new.
+/// `record-if-selected-<Relation>!`: `(candidate selected args…) -> selected`.
+/// Asserts the row `(relation args… candidate)` when `candidate` is the ID an
+/// interner selected.
 #[derive(Clone)]
-struct MintRow {
+struct SelectedRow {
     name: String,
     arg_sorts: Vec<ArcSort>,
     id_sort: ArcSort,
 }
 
-impl Primitive for MintRow {
+impl Primitive for SelectedRow {
     fn name(&self) -> &str {
         &self.name
     }
     fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
-        // (args…) -> id
         let mut sig = self.arg_sorts.clone();
         sig.push(self.id_sort.clone());
         SimpleTypeConstraint::new(&self.name, sig, span.clone()).into_box()

@@ -4,7 +4,9 @@ use crate::Context;
 use crate::proofs::proof_container_rebuild::{
     register_container_rebuild_from_spec, register_uf_canon,
 };
-use crate::proofs::proof_fresh::{ExtractFunctionRoot, register_mint, register_view_primitives};
+use crate::proofs::proof_fresh::{
+    ExtractFunctionRoot, register_selected_row, register_view_primitives,
+};
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
     *,
@@ -862,23 +864,23 @@ impl EGraph {
                     }
                     register_view_primitives(self, &name, input, outputs);
                 }
-                // Term-node mint primitives must also be available during replay.
+                // A firing relation's primitive must also be available during replay.
                 if resolved.role.is_term_node()
                     && let Some(ft) = self.type_info.get_func_type(&resolved.name)
                     && let Some((id_sort, arg_sorts)) = ft.input.split_last()
                     && id_sort.is_eq_sort()
                 {
-                    // `register_mint` stages one `Unit` value column, so a proof-node
+                    // `register_selected_row` stages one `Unit` value column, so the
                     // relation must declare exactly that.
                     debug_assert!(
                         matches!(ft.outputs.as_slice(), [out] if out.name() == "Unit"),
-                        "proof-node relation `{}` must declare one `Unit` value column, got {:?}",
+                        "firing relation `{}` must declare one `Unit` value column, got {:?}",
                         resolved.name,
                         ft.outputs.iter().map(|out| out.name()).collect::<Vec<_>>(),
                     );
                     let (name, id_sort, arg_sorts) =
                         (resolved.name.clone(), id_sort.clone(), arg_sorts.to_vec());
-                    register_mint(self, &name, arg_sorts, id_sort);
+                    register_selected_row(self, &name, arg_sorts, id_sort);
                 }
                 ResolvedNCommand::Function(resolved)
             }
