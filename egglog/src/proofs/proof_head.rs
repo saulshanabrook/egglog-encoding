@@ -9,7 +9,7 @@ use crate::congruence::head::{
 };
 use crate::{
     TermId,
-    ast::{GenericAction, ResolvedAction, ResolvedExpr, Span},
+    ast::{Change, GenericAction, ResolvedAction, ResolvedExpr, Span},
     core::ResolvedCall,
     proofs::{
         proof_builder::{ProofBuilder, RuleFiringId, SynthKey},
@@ -56,6 +56,8 @@ pub(crate) enum HeadPosition {
     Union,
     /// A `set`.
     Set,
+    /// A `subsume`, which writes a row and concludes nothing.
+    Subsume,
 }
 
 impl HeadPosition {
@@ -68,6 +70,7 @@ impl HeadPosition {
             HeadPosition::Call => &[Own],
             HeadPosition::Union => &[Own, EdgeFromLhs, EdgeFromRhs],
             HeadPosition::Set => &[Own, Canonical],
+            HeadPosition::Subsume => &[],
         }
     }
 }
@@ -102,6 +105,7 @@ impl HeadRun {
             HeadPosition::Union if swapped => HeadProof::EdgeFromRhs,
             HeadPosition::Union => HeadProof::EdgeFromLhs,
             HeadPosition::Call => panic!("a call writes no row"),
+            HeadPosition::Subsume => panic!("the row a subsume writes has no proof"),
         };
         self.column(proof)
     }
@@ -235,7 +239,21 @@ fn visit_head_positions<const PATHS: bool>(
                 );
                 visit(HeadPosition::Set, at, &[]);
             }
-            ResolvedAction::Change(..) | ResolvedAction::Panic(..) => {}
+            ResolvedAction::Change(_, change, _, args) => {
+                for (index, arg) in args.iter().enumerate() {
+                    expr::<PATHS>(
+                        arg,
+                        at,
+                        &mut if PATHS { vec![index] } else { vec![] },
+                        false,
+                        visit,
+                    );
+                }
+                if matches!(change, Change::Subsume) {
+                    visit(HeadPosition::Subsume, at, &[]);
+                }
+            }
+            ResolvedAction::Panic(..) => {}
         }
     }
 }
@@ -593,7 +611,13 @@ impl<'a> Firing<'a> {
                         this.push(HeadProof::Canonical, Some(canonical));
                     });
                 }
-                GenericAction::Change(..) | GenericAction::Panic(..) => {}
+                GenericAction::Change(_, change, _, args) => {
+                    self.args(store, args);
+                    if matches!(change, Change::Subsume) {
+                        self.claim(HeadPosition::Subsume, |_| ());
+                    }
+                }
+                GenericAction::Panic(..) => {}
             }
         }
     }
