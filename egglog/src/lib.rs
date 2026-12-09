@@ -84,7 +84,6 @@ pub use serialize::{SerializeConfig, SerializeOutput, SerializedNode};
 use sort::*;
 use std::any::{Any, TypeId};
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::File;
 use std::hash::Hash;
@@ -430,9 +429,10 @@ pub struct EGraph {
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
     proof_check_program: Vec<ResolvedNCommand>,
     /// While replaying a lowered program (see
-    /// [`EGraph::set_proof_checking_program`]), the source commands from the
-    /// next `push` or `pop` the lowered program has yet to run.
-    proof_replay_rest: VecDeque<ResolvedNCommand>,
+    /// [`EGraph::set_proof_checking_program`]), how many commands of
+    /// `proof_check_program` the lowered program has reached. Proofs are
+    /// checked against that prefix.
+    proof_replay_reached: Option<usize>,
 }
 
 /// A user-defined command allows users to inject custom command that can be called
@@ -548,6 +548,21 @@ impl Default for EGraph {
     }
 }
 
+/// The index of the first `push` or `pop` of `program` at or after `from`, or
+/// `program.len()` if there is none.
+fn next_scope_command(program: &[ResolvedNCommand], from: usize) -> usize {
+    program
+        .iter()
+        .skip(from)
+        .position(|command| {
+            matches!(
+                command,
+                ResolvedNCommand::Push(_) | ResolvedNCommand::Pop(_, _)
+            )
+        })
+        .map_or(program.len(), |offset| from + offset)
+}
+
 /// Compare equal literals or distinct literals with recoverable runtime value IDs.
 /// Returns `None` for distinct strings, floats, and boxed integers.
 fn literal_order(termdag: &TermDag, a: TermId, b: TermId) -> Option<Ordering> {
@@ -593,7 +608,7 @@ impl EGraph {
             provenance_state: None,
             provenance_registry: None,
             proof_check_program: vec![],
-            proof_replay_rest: VecDeque::new(),
+            proof_replay_reached: None,
         };
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
         add_base_sort(&mut eg, StringSort, span!()).unwrap();
@@ -994,7 +1009,7 @@ impl EGraph {
                 // it was recorded at. Checking and lifting skip the commands of
                 // popped scopes themselves.
                 swap(&mut self.proof_check_program, &mut e.proof_check_program);
-                swap(&mut self.proof_replay_rest, &mut e.proof_replay_rest);
+                swap(&mut self.proof_replay_reached, &mut e.proof_replay_reached);
                 // Everything numbered by position in that history keeps counting:
                 // top-level actions, and the lowered program's lists and writes.
                 swap(
@@ -1431,6 +1446,10 @@ impl EGraph {
         prog: Vec<Command>,
         proof_testing: bool,
     ) -> Result<(), Error> {
+        debug_assert!(
+            !self.are_proofs_enabled(),
+            "a proof-mode e-graph records its own checking program"
+        );
         // make a new e-graph, desugar the program in proof mode
         let mut proof_check_eg = EGraph::new_with_proofs();
         proof_check_eg
@@ -1442,33 +1461,20 @@ impl EGraph {
         let resolved = proof_check_eg
             .process_program_internal(ProgramSource::from_commands(prog.into_iter()), false)?;
 
-        self.proof_check_program.clear();
-        self.proof_replay_rest = resolved.resolved_before_proofs.into();
-        self.replay_to_scope_command();
+        self.proof_check_program = resolved.resolved_before_proofs;
+        self.proof_replay_reached = Some(next_scope_command(&self.proof_check_program, 0));
         self.provenance_registry = proof_check_eg.provenance_registry;
         Ok(())
     }
 
-    /// Move the replayed source commands before the next `push` or `pop` into
-    /// the checking program.
-    fn replay_to_scope_command(&mut self) {
-        while let Some(command) = self.proof_replay_rest.front()
-            && !matches!(
-                command,
-                ResolvedNCommand::Push(_) | ResolvedNCommand::Pop(_, _)
-            )
-        {
-            self.proof_check_program
-                .extend(self.proof_replay_rest.pop_front());
-        }
-    }
-
     /// Record that a top-level `push` or `pop` ran: when replaying, the
-    /// checking program gains the source program's own and what follows it.
+    /// lowered program has passed the source program's own and reached the
+    /// next.
     pub(crate) fn replay_scope_command(&mut self) {
-        self.proof_check_program
-            .extend(self.proof_replay_rest.pop_front());
-        self.replay_to_scope_command();
+        if let Some(reached) = self.proof_replay_reached {
+            self.proof_replay_reached =
+                Some(next_scope_command(&self.proof_check_program, reached + 1));
+        }
     }
 
     /// Print the size of a function. If no function name is provided,
