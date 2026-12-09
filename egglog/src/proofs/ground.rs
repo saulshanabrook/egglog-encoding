@@ -257,7 +257,7 @@ impl EGraph {
     ) -> Result<RecordedProofs, Error> {
         if roots.is_empty() {
             return Ok(RecordedProofs {
-                program_len: self.proof_check_program.len(),
+                program_len: self.proof_checking_program().len(),
                 store: empty_store(),
                 roots: Vec::new(),
                 conclusions: Vec::new(),
@@ -312,7 +312,7 @@ impl EGraph {
             let expected = store.get(proof).proposition().clone();
             if self.proof_state.verify_proofs {
                 store
-                    .check_proof(proof, &self.proof_check_program)
+                    .check_proof(proof, self.proof_checking_program())
                     .map_err(|error| fail(format!("invalid ground-term proof: {error}")))?;
             }
             let proof = if self.proof_state.simplify_proofs {
@@ -325,7 +325,7 @@ impl EGraph {
             }
             if self.proof_state.verify_proofs {
                 store
-                    .check_proof(proof, &self.proof_check_program)
+                    .check_proof(proof, self.proof_checking_program())
                     .map_err(|error| {
                         fail(format!("invalid simplified ground-term proof: {error}"))
                     })?;
@@ -476,7 +476,7 @@ fn global_origin(egraph: &EGraph, name: &str) -> String {
     let mut origin = name.to_owned();
     let mut seen = HashSet::default();
     while seen.insert(origin.clone()) {
-        let binding = live_commands(&egraph.proof_check_program)
+        let binding = live_commands(egraph.proof_checking_program())
             .into_iter()
             .rev()
             .find_map(|command| match command {

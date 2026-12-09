@@ -60,7 +60,7 @@ impl<'program> Proofs<'program> {
                 value_heads.insert(head);
             }
         }
-        let program = egraph.proof_check_program.as_slice();
+        let program = egraph.proof_checking_program();
         let mut store = ProofStore::new(TermDag::default(), normalizers, value_heads);
         let globals = global_bindings(program, &mut store.term_dag)
             .unwrap_or_else(|_| panic!("failed to gather globals from program"));
