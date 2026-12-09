@@ -67,7 +67,9 @@ fn resolve(source: &str) -> Result<Vec<ResolvedNCommand>, crate::Error> {
     let mut egraph = EGraph::default();
     let commands = egraph.parse_program(None, source)?;
     egraph.set_proof_checking_program(commands, false)?;
-    Ok(egraph.proof_check_program)
+    let mut program = egraph.proof_check_program;
+    program.extend(egraph.proof_replay_rest);
+    Ok(program)
 }
 
 fn check_certificate(program: &[ResolvedNCommand], certificate: &Value) -> Result<(), String> {

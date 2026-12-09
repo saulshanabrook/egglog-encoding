@@ -7,7 +7,7 @@
 use std::iter::once;
 
 use super::ground_evidence::Proofs;
-use super::proof_checker::gather_global_actions;
+use super::proof_checker::live_commands;
 use super::proof_container_rebuild::rebuild_container_value_rec;
 use super::proof_format::{ProofId, ProofStore, RecordedProofs};
 use super::provenance_extraction::Evidence;
@@ -476,14 +476,17 @@ fn global_origin(egraph: &EGraph, name: &str) -> String {
     let mut origin = name.to_owned();
     let mut seen = HashSet::default();
     while seen.insert(origin.clone()) {
-        // Popped actions remain in the proof program, so only the latest
-        // binding can determine whether the current name is an alias.
-        let binding = gather_global_actions(&egraph.proof_check_program)
-            .filter_map(|action| match action {
-                ResolvedAction::Let(_, var, expr) if var.name == origin => Some(expr),
+        let binding = live_commands(&egraph.proof_check_program)
+            .into_iter()
+            .rev()
+            .find_map(|command| match command {
+                ResolvedNCommand::CoreAction(ResolvedAction::Let(_, var, expr))
+                    if var.name == origin =>
+                {
+                    Some(expr)
+                }
                 _ => None,
-            })
-            .last();
+            });
         let Some(ResolvedExpr::Var(_, var)) = binding else {
             break;
         };
