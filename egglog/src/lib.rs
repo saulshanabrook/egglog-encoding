@@ -84,6 +84,7 @@ pub use serialize::{SerializeConfig, SerializeOutput, SerializedNode};
 use sort::*;
 use std::any::{Any, TypeId};
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::File;
 use std::hash::Hash;
@@ -428,6 +429,10 @@ pub struct EGraph {
     provenance_registry: Option<ProvenanceRegistry>,
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
     proof_check_program: Vec<ResolvedNCommand>,
+    /// While replaying a lowered program (see
+    /// [`EGraph::set_proof_checking_program`]), the source commands from the
+    /// next `push` or `pop` the lowered program has yet to run.
+    proof_replay_rest: VecDeque<ResolvedNCommand>,
 }
 
 /// A user-defined command allows users to inject custom command that can be called
@@ -588,6 +593,7 @@ impl EGraph {
             provenance_state: None,
             provenance_registry: None,
             proof_check_program: vec![],
+            proof_replay_rest: VecDeque::new(),
         };
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
         add_base_sort(&mut eg, StringSort, span!()).unwrap();
@@ -983,19 +989,18 @@ impl EGraph {
                 // Preserve the symbol generator so that fresh symbols
                 // generated after pop don't collide with ones generated before pop.
                 swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
-                // Likewise the global-action numbering a fiat names: the program
-                // proof checking reads keeps what the popped scope contributed,
-                // so the count it is an index into must not go back either.
+                // The command history only grows, so a proof recorded inside the
+                // popped scope can still be lifted and checked against the prefix
+                // it was recorded at. Checking and lifting skip the commands of
+                // popped scopes themselves.
+                swap(&mut self.proof_check_program, &mut e.proof_check_program);
+                swap(&mut self.proof_replay_rest, &mut e.proof_replay_rest);
+                // Everything numbered by position in that history keeps counting:
+                // top-level actions, and the lowered program's lists and writes.
                 swap(
                     &mut self.proof_state.global_actions_numbered,
                     &mut e.proof_state.global_actions_numbered,
                 );
-                // And the program itself, for the same reason: a command that
-                // ran is one proof checking has to know about, and dropping it
-                // would renumber everything a later fiat names.
-                swap(&mut self.proof_check_program, &mut e.proof_check_program);
-                // Reconstruction metadata describes the emitted program, which
-                // retains commands from popped scopes just like source checking.
                 swap(&mut self.provenance_registry, &mut e.provenance_registry);
                 if let (Some(current), Some(saved)) =
                     (&mut self.provenance_state, &mut e.provenance_state)
@@ -1417,6 +1422,8 @@ impl EGraph {
     /// This enables testing of a desugared egglog proof program outside of proof mode.
     /// When proof_testing is true, rewrites checks and extracts outside `fail` into proof commands.
     /// Commands inside `fail` retain their ordinary behavior.
+    /// Proofs are checked against `prog` up to its next top-level `push` or
+    /// `pop`, counting those the desugared program has run on this e-graph.
     /// Not intended for general use but needed in files.rs, so public but hidden.
     #[doc(hidden)]
     pub fn set_proof_checking_program(
@@ -1435,9 +1442,33 @@ impl EGraph {
         let resolved = proof_check_eg
             .process_program_internal(ProgramSource::from_commands(prog.into_iter()), false)?;
 
-        self.proof_check_program = resolved.resolved_before_proofs;
+        self.proof_check_program.clear();
+        self.proof_replay_rest = resolved.resolved_before_proofs.into();
+        self.replay_to_scope_command();
         self.provenance_registry = proof_check_eg.provenance_registry;
         Ok(())
+    }
+
+    /// Move the replayed source commands before the next `push` or `pop` into
+    /// the checking program.
+    fn replay_to_scope_command(&mut self) {
+        while let Some(command) = self.proof_replay_rest.front()
+            && !matches!(
+                command,
+                ResolvedNCommand::Push(_) | ResolvedNCommand::Pop(_, _)
+            )
+        {
+            self.proof_check_program
+                .extend(self.proof_replay_rest.pop_front());
+        }
+    }
+
+    /// Record that a top-level `push` or `pop` ran: when replaying, the
+    /// checking program gains the source program's own and what follows it.
+    pub(crate) fn replay_scope_command(&mut self) {
+        self.proof_check_program
+            .extend(self.proof_replay_rest.pop_front());
+        self.replay_to_scope_command();
     }
 
     /// Print the size of a function. If no function name is provided,

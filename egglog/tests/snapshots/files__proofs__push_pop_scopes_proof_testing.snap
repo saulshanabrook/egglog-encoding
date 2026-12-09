@@ -1,0 +1,63 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(Rule
+  (= (A) (B))
+  (name "r")
+  (premises (Fiat (= (A) (A))))
+  (substitution (x (A))))
+)
+(
+(Rule
+  (= (A) (C))
+  (name "r")
+  (premises (Fiat (= (A) (A))))
+  (substitution (x (A))))
+)
+(
+(Rule
+  (= (A) (F (A)))
+  (name "r")
+  (premises (Fiat (= (A) (A))))
+  (substitution (x (A))))
+)
+(
+(Rule
+  (= (@ExistsConstructor_3) (@ExistsConstructor_3))
+  (name "@prove_exists_rule_3")
+  (premises
+    (Merge
+      (= (total 5) (total 5))
+      total
+      (Fiat (= (total 2) (total 2)))
+      (Fiat (= (total 3) (total 3))))
+    (Fiat (= 5 5)))
+  (substitution (@n 5)))
+)
+(
+(Rule
+  (= (@ExistsConstructor_4) (@ExistsConstructor_4))
+  (name "@prove_exists_rule_4")
+  (premises
+    (Merge
+      (= (total 6) (total 6))
+      total
+      (Fiat (= (total 2) (total 2)))
+      (Fiat (= (total 3) (total 3))))
+    (Fiat (= 6 6)))
+  (substitution (@n_1 6)))
+)
+(
+(Fiat (= (F (B)) (F (B))))
+)
+(
+(Fiat (= (F (C)) (F (C))))
+)
+(
+(Fiat (= (Leaf) (Other)))
+)
+(
+(Fiat (= (Leaf 1) (Other 1)))
+)
