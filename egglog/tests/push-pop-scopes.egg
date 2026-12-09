@@ -1,0 +1,53 @@
+; What a popped scope declared is gone: its rule names, function merges,
+; globals, and constructors can be declared again, differently.
+
+(datatype E (A) (B) (C) (F E))
+(A)
+
+; A rule name used in two popped scopes and once more afterwards.
+(push 2)
+(rule ((= x (A))) ((union x (B))) :name "r")
+(run 1)
+(check (= (A) (B)))
+(pop)
+(fail (check (= (A) (B))))
+(rule ((= x (A))) ((union x (C))) :name "r")
+(run 1)
+(check (= (A) (C)))
+(pop)
+(fail (check (= (A) (C))))
+(rule ((= x (A))) ((union x (F x))) :name "r")
+(run 1)
+(check (= (A) (F (A))))
+
+; A function declared again with a different merge.
+(push)
+(function total () i64 :merge (+ old new))
+(set (total) 2)
+(set (total) 3)
+(check (= (total) 5))
+(pop)
+(function total () i64 :merge (* old new))
+(set (total) 2)
+(set (total) 3)
+(check (= (total) 6))
+
+; A global bound again to a different term.
+(push)
+(let g (B))
+(let h (F g))
+(check (= h (F (B))))
+(pop)
+(let g (C))
+(let h (F g))
+(check (= h (F (C))))
+
+; A constructor declared again with a different signature.
+(push)
+(datatype D (Leaf) (Other))
+(union (Leaf) (Other))
+(check (= (Leaf) (Other)))
+(pop)
+(datatype D (Leaf i64) (Other i64))
+(union (Leaf 1) (Other 1))
+(check (= (Leaf 1) (Other 1)))

@@ -415,6 +415,12 @@ mod tests {
             (union (A) (B))
             (subsume (A))
         "#;
+        let top_level_actions = |egraph: &EGraph| {
+            let commands = egraph.proof_check_program.iter();
+            let actions =
+                commands.filter(|command| matches!(command, GenericNCommand::CoreAction(_)));
+            actions.count()
+        };
         for variants in [0, 2] {
             let command = format!("(extract (root) {variants})");
             let mut plain = EGraph::default();
@@ -423,10 +429,7 @@ mod tests {
             for mut egraph in [EGraph::new_with_term_encoding(), EGraph::new_with_proofs()] {
                 egraph.parse_and_run_program(None, source).unwrap();
                 let shape = (egraph.num_nodes(), egraph.get_size("root"));
-                let actions = crate::proofs::proof_checker::gather_global_actions(
-                    &egraph.proof_check_program,
-                )
-                .count();
+                let actions = top_level_actions(&egraph);
                 let outputs = egraph.parse_and_run_program(None, &command).unwrap();
                 let result = outputs
                     .iter()
@@ -439,13 +442,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(result.to_string(), expected, "variants={variants}");
                 assert_eq!((egraph.num_nodes(), egraph.get_size("root")), shape);
-                assert_eq!(
-                    crate::proofs::proof_checker::gather_global_actions(
-                        &egraph.proof_check_program
-                    )
-                    .count(),
-                    actions
-                );
+                assert_eq!(top_level_actions(&egraph), actions);
                 assert!(outputs.iter().all(|output| !matches!(
                     output,
                     CommandOutput::ProveExists { .. } | CommandOutput::ProveExtract { .. }
