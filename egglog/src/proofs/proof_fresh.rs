@@ -46,22 +46,21 @@ impl WritePrim for ExtractFunctionRoot {
     }
 }
 
-/// Deterministic name of a view's proof-column read primitive. Stable
-/// prefixes survive name sanitization, while embedded view names are rewritten
-/// identically to their declarations when encoded programs are replayed.
+/// Name of the primitive reading the firing that wrote a view's row. The
+/// prefix survives name sanitization, and the embedded view name is rewritten
+/// as its declaration is when a lowered program is replayed.
 pub(crate) fn view_proof_prim_name(view_name: &str) -> String {
     format!("view-proof-{view_name}")
 }
 
-/// Deterministic name of the primitive reading which write of its firing a
-/// view's row is. See [`view_proof_prim_name`].
+/// Name of the primitive reading which write of its firing a view's row is.
+/// See [`view_proof_prim_name`].
 pub(crate) fn view_index_prim_name(view_name: &str) -> String {
     format!("view-index-{view_name}")
 }
 
-/// Deterministic name of the primitive recording a firing in `relation` if an
-/// interner kept its ID. See [`view_proof_prim_name`] for why the prefix
-/// carries no internal marker.
+/// Name of the primitive recording a firing in `relation` if an interner
+/// kept its ID. See [`view_proof_prim_name`].
 pub(crate) fn selected_row_prim_name(relation: &str) -> String {
     format!("record-if-selected-{relation}!")
 }
@@ -186,14 +185,10 @@ impl Primitive for Intern {
     }
 }
 
-/// Reads a view's proof column (column 1) by its key, for building the
-/// `fresh = canonical` connector proof after interning.
+/// Reads one evidence column of a view's row by its key.
 ///
-/// Signature `(keys… fallback) -> proof`: returns the committed view proof for
-/// the key, or `fallback` when the key is absent. The fallback lets the caller
-/// build `Trans(own, Sym(view_proof))` uniformly — when the view was just seeded
-/// (empty at read time) the caller passes its own conclusion, so the connector
-/// collapses to a reflexive `fresh = fresh`.
+/// Signature `(keys… fallback) -> evidence`: the column of the row with these
+/// keys, or `fallback` when the view has no such row.
 #[derive(Clone)]
 struct ViewProof {
     name: String,

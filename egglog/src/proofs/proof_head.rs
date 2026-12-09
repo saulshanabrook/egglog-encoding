@@ -3,7 +3,6 @@
 //! [`HeadPlan`] shares action normalization with congruence lowering.
 //! [`HeadLayout`] numbers the source conclusions and their connectors;
 //! [`Firing`] reconstructs them from the source substitution and recorded reads.
-//! Provenance recording does not use these proof columns.
 
 use crate::congruence::head::{
     ActionPlan, ConstructInto, constructor_operand, visit_normalized_action,

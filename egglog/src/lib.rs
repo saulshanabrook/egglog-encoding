@@ -670,8 +670,7 @@ impl EGraph {
             let greater = literal_order(termdag, *a, *b)?.is_gt();
             Some(if greater { *a } else { *b })
         });
-        // `select-eq` keeps a custom view merge's proof column stable; see
-        // [`crate::proofs::proof_encoding_helpers::SelectEqProof`].
+        // See [`crate::proofs::proof_encoding_helpers::SelectEqProof`].
         let select_eq_validator: PrimitiveValidator =
             Arc::new(|_: &mut TermDag, args: &[TermId]| -> Option<TermId> {
                 let [test, cand, if_eq, els] = args else {
@@ -2429,10 +2428,9 @@ impl EGraph {
         Ok(())
     }
 
-    /// Load `(input …)` facts natively into the encoding's tables. Each row gets
-    /// a fresh e-class and goes straight into the function's view. Rows are
-    /// plain-inserted (no get-or-insert): a duplicate view key is left to the
-    /// view's merge/no-merge handling.
+    /// Load `(input …)` facts into a lowered function's view. A row of a
+    /// constructor or relation gets a fresh e-class; a duplicate key is
+    /// resolved by the view's merge.
     ///
     /// The row shape is read off the view, so this also works when a desugared
     /// program is replayed in a fresh e-graph.

@@ -477,8 +477,7 @@ impl EGraph {
 
     /// Register a reader for output column `col_idx` of the view named
     /// `view_name` (`n_keys` key columns): `(keys, fallback) -> column`, returning
-    /// that output column for `keys` or `fallback` when the key is absent. The term
-    /// encoder reads its proof column with `col_idx = 1`.
+    /// that output column for `keys` or `fallback` when the key is absent.
     pub fn register_view_column_read(
         &mut self,
         view_name: String,
@@ -3156,9 +3155,8 @@ pub(crate) struct InternPlan {
     pub(crate) counter: CounterId,
 }
 
-/// What a view-column read (`view-proof-<View>`, `@UF_<S>_canon`) would do,
-/// kept so the rule builder can lower a call site to the existing
-/// `LookupWithDefault` instruction.
+/// A reader [`EGraph::register_view_column_read`] registered: the view, its
+/// number of key columns, and the output column it returns.
 #[derive(Clone)]
 struct ViewColSpec {
     view_name: String,

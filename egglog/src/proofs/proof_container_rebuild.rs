@@ -18,8 +18,7 @@ pub(crate) fn uf_canon_prim_name(uf_name: &str) -> String {
 /// leader-or-self.
 ///
 /// It reads `@UF_<S>`, so it is sound only in the action of a rule whose body
-/// joins the driving `@UF` delta. Called from the sort's Sort command, so it
-/// exists both during encoding and on re-parse.
+/// joins the driving `@UF` delta.
 pub(crate) fn register_uf_canon(eg: &mut EGraph, sort_name: &str, uf_name: &str) {
     let Some(sort) = eg.get_sort_by_name(sort_name).cloned() else {
         return;

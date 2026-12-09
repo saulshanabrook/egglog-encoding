@@ -7,8 +7,8 @@ use crate::{
     util::{HEntry, HashMap, HashSet, IEntry, IndexMap},
 };
 
-/// Hash-consing state for one proof arena, discarded after lifting.
-/// The maps travel together: firing IDs occur only in this synthesis memo.
+/// The proofs already built in one [`ProofStore`], by what they are, so each
+/// distinct proof is one node. It is valid for that store alone.
 #[derive(Default)]
 pub(crate) struct Synthesis {
     synthesized: HashMap<SynthKey, ProofId>,
@@ -39,8 +39,8 @@ pub(crate) enum SynthKey {
     SideCondition,
 }
 
-/// Pair one proof arena with its temporary construction memo. Neither the
-/// memo nor its compact IDs enter proofs.
+/// A [`ProofStore`] being added to, with the [`Synthesis`] of what was built
+/// in it.
 pub(crate) struct ProofBuilder<'a> {
     pub(super) store: &'a mut ProofStore,
     pub(super) synthesis: &'a mut Synthesis,
@@ -109,9 +109,7 @@ impl ProofBuilder<'_> {
         self.store.normalize_step(result)
     }
 
-    /// Add a proof, sharing one node per distinct `key`. Otherwise a subproof
-    /// reached along several paths becomes a fresh copy per path, and the
-    /// proof unfolds into a tree.
+    /// Add a proof, sharing one node per distinct `key`.
     pub(super) fn push_shared_proof(&mut self, key: SynthKey, proof: Proof) -> ProofId {
         match self.synthesis.synthesized.entry(key) {
             HEntry::Occupied(entry) => *entry.get(),
@@ -123,8 +121,8 @@ impl ProofBuilder<'_> {
         }
     }
 
-    /// Intern the old structural rule key once for all columns of a firing.
-    /// Names compare by string contents and premises by their order and IDs.
+    /// The ID of the firing of the rule `name` with `premises`. Two calls
+    /// return the same ID exactly when both arguments are equal.
     pub(super) fn rule_firing(&mut self, name: &str, premises: &[ProofId]) -> RuleFiringId {
         let next = RuleFiringId(self.synthesis.rule_firings.len());
         *self
@@ -303,10 +301,6 @@ pub(super) fn reflexive_at_lhs(proofs: &mut ProofBuilder<'_>, proof: ProofId) ->
 
 /// `t = t` for the term `proof` ends at; `proof` itself when it is already
 /// reflexive.
-///
-/// Rebuilding rewrites a function row's proof into a congruence proof
-/// `f(orig) = f(canon)`. The checker wants a reflexive premise for a
-/// function fact and for a merge, at the canonical row.
 pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
     let proposition = proofs.store.get(proof).proposition();
     if proposition.lhs == proposition.rhs {
@@ -327,7 +321,7 @@ impl ProofStore {
     ) {
         let proof = &self.id_to_proof[proof_id];
         match fact {
-            // In proof normal form, this is the only way that function calls apppear.
+            // In proof normal form, this is the only way that function calls appear.
             ResolvedFact::Eq(
                 _span,
                 ResolvedExpr::Call(_span2, head @ ResolvedCall::Func(_), args),
@@ -396,8 +390,8 @@ impl ProofStore {
                 self.add_to_subst(substitution, &var.name, term_id);
             }
             ResolvedExpr::Call(_, call, args) => {
-                // if the call is a primitive we don't need to do anything
-                // because proofs don't support primitves with children applications that are not primitives
+                // A primitive's arguments are variables, literals, or
+                // primitives in proof normal form, so it binds nothing here.
                 if let ResolvedCall::Primitive(_) = call {
                     return;
                 }
@@ -511,9 +505,7 @@ impl ProofStore {
             if !self.is_container_term(nested) {
                 continue;
             }
-            // The reflexive base the nested rewrite stands on. At lifting the
-            // term is in hand, so the child's position is known here — which is
-            // why the encoding needs to record none of this.
+            // The reflexive base the nested rewrite stands on.
             let nested_base = self.id_to_proof.push(Proof {
                 proposition: Proposition::new(nested, nested),
                 justification: Justification::Proj {

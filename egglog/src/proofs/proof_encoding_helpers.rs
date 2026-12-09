@@ -609,14 +609,11 @@ pub(crate) fn command_supports_proof_encoding(
         return Err(ProofEncodingUnsupportedReason::UserWrittenBeginBlock);
     }
 
-    // The conflict check for an eq-sort output needs union-find leaders (raw id
-    // equality is not e-class equality), which the encoding has no eager hook for;
-    // a file using one runs plain only. Primitive/`Unit`-output `:no-merge` is
-    // supported (raw equality is equality there — encoded as a view declared
-    // native `:no-merge` + `:internal-identity-vals 1`). Constructors/relations are
-    // `Constructor` commands (not `Function`), and encoded globals (`:internal-role global`,
-    // produced by `remove_globals` before this check in the plain-resolve path
-    // `file_supports_proofs` uses) have their own view encoding — both excluded.
+    // A function without a merge reports a conflict when two outputs differ.
+    // For an e-class output that comparison needs union-find leaders, which
+    // the lowered program cannot consult where the conflict arises, so such a
+    // function is unsupported. Base and `Unit` outputs compare directly. A
+    // table of global bindings is generated, not written, and is exempt.
     if let crate::ast::GenericCommand::Function {
         merge: None,
         role: FunctionRole::Ordinary,
@@ -769,11 +766,9 @@ pub(crate) fn command_supports_proof_encoding(
 /// The `select-eq` primitive: `(select-eq test cand if-eq else) -> if-eq` when
 /// `test == cand`, else `else`. Typed `(T T P P) -> P` for any sorts `T` and `P`.
 ///
-/// Used by a custom function's view `:merge` to keep its proof column stable:
-/// when the merged output equals a colliding premise's output, reuse that
-/// premise's existing proof rather than mint a fresh one. Without this the proof
-/// column would change on every idempotent merge (`min`/`max`/...), bumping the
-/// row's timestamp and preventing saturation.
+/// A recorded merge uses it to keep the evidence of a colliding row when the
+/// merged output equals that row's, so that merging a row with an equal one
+/// leaves the table unchanged and the program can saturate.
 #[derive(Clone)]
 pub(crate) struct SelectEqProof;
 

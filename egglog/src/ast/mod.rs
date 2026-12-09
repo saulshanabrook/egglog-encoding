@@ -1410,9 +1410,9 @@ pub type FunctionDecl = GenericFunctionDecl<String, String>;
 pub(crate) type ResolvedFunctionDecl = GenericFunctionDecl<ResolvedCall, ResolvedVar>;
 
 /// A function's role in the lowered program.
-/// Encoded views return the source result, followed by evidence in proof mode.
-/// Their role preserves the source operation's
-/// meaning for [`TypeInfo::source_types`].
+/// Encoded views return the source result, followed by evidence in proof
+/// mode. Their role preserves the source operation's meaning for
+/// [`TypeInfo::source_types`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FunctionRole {
     #[default]
