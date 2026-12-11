@@ -347,7 +347,7 @@ impl EGraph {
 /// existence witness; this is checked when their certificates are completed.
 fn lookup(egraph: &EGraph, terms: &TypedTermDag) -> Result<Vec<Node>, Error> {
     if egraph
-        .get_sort_by_name(&egraph.proof_state.proof_names.proof_datatype)
+        .get_sort_by_name(&egraph.proof_state.proof_datatype)
         .is_none()
     {
         return Err(fail("ground-term certification requires proof evidence"));

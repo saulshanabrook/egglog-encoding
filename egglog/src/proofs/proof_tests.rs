@@ -1139,7 +1139,7 @@ mod tests {
         for table in graph.functions.values() {
             let outputs = &table.func_type.outputs;
             if outputs.len() < 3
-                || outputs[outputs.len() - 2].name() != graph.proof_state.proof_names.proof_datatype
+                || outputs[outputs.len() - 2].name() != graph.proof_state.proof_datatype
             {
                 continue;
             }

@@ -96,7 +96,6 @@ impl CongruencePass<'_> {
             )));
             view.indexes.push((index, sort));
         }
-        self.state.views.insert(name.clone(), view.clone());
         commands.extend(self.rebuild_view(name, &view));
         commands
     }
@@ -235,17 +234,11 @@ impl CongruencePass<'_> {
 
     pub(super) fn subsume_marker(&mut self, function: &FuncType) -> String {
         let name = &function.name;
-        let marker = match self.state.markers.get(name) {
-            Some(name) => name.clone(),
-            None => {
-                let marker = self.parser.symbol_gen.fresh(&format!("to_subsume_{name}"));
-                self.state.markers.insert(name.clone(), marker.clone());
-                marker
-            }
-        };
-        if !self.state.marker_declarations.insert(name.clone()) {
-            return marker;
+        if let Some(marker) = self.state.markers.get(name) {
+            return marker.clone();
         }
+        let marker = self.parser.symbol_gen.fresh(&format!("to_subsume_{name}"));
+        self.state.markers.insert(name.clone(), marker.clone());
         let columns = &function.input;
         let keys: Vec<_> = (0..columns.len()).map(|i| format!("c{i}")).collect();
         let key_string = keys.join(" ");

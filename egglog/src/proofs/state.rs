@@ -1,8 +1,7 @@
 //! Source typing, proof configuration, and reconstruction names.
 
-use super::proof_encoding_helpers::EncodingNames;
 use crate::EGraph;
-use crate::util::{HashMap, SymbolGen};
+use crate::util::{FreshGen, HashMap, SymbolGen};
 
 #[derive(Clone)]
 pub(crate) struct EncodingState {
@@ -15,7 +14,8 @@ pub(crate) struct EncodingState {
     pub proof_testing: bool,
     /// Whether extracted proofs are verified.
     pub verify_proofs: bool,
-    pub proof_names: EncodingNames,
+    /// The sort of the IDs naming recorded firings.
+    pub proof_datatype: String,
     /// Test-only knob: annotate RHS-reading rules `:naive` (the safe
     /// whole-database baseline) instead of `:unsafe-seminaive`, so tests can
     /// assert the two produce the same database.
@@ -31,7 +31,7 @@ impl EncodingState {
             global_actions_numbered: 0,
             original_typechecking: None,
             proofs_enabled: false,
-            proof_names: EncodingNames::new(symbol_gen),
+            proof_datatype: symbol_gen.fresh("Proof"),
             proof_testing: false,
             verify_proofs: true,
             force_proof_naive: false,

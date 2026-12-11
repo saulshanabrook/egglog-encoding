@@ -10,7 +10,7 @@ use crate::ast::{
 };
 use crate::core::ResolvedCall;
 use crate::typechecking::TypeInfo;
-use crate::util::{FreshGen, HashMap, HashSet, SymbolGen};
+use crate::util::{FreshGen, HashMap, SymbolGen};
 use crate::{ArcSort, Error};
 use head::ActionPlan;
 use std::iter::once;
@@ -60,15 +60,12 @@ pub(crate) struct Program {
 pub(crate) struct CongruenceState {
     pub parents: HashMap<String, String>,
     pub containers: HashMap<String, String>,
-    views: HashMap<String, View>,
     markers: HashMap<String, String>,
-    marker_declarations: HashSet<String>,
     compression: String,
     rebuilding: String,
     cleanup: String,
     subsumption: String,
     declared: bool,
-    pub next_action: usize,
 }
 
 #[derive(Clone)]
@@ -94,15 +91,12 @@ impl CongruenceState {
         Self {
             parents: HashMap::default(),
             containers: HashMap::default(),
-            views: HashMap::default(),
             markers: HashMap::default(),
-            marker_declarations: HashSet::default(),
             compression: names.fresh("parent"),
             rebuilding: names.fresh("rebuilding"),
             cleanup: names.fresh("rebuilding_cleanup"),
             subsumption: names.fresh("subsume_ruleset"),
             declared: false,
-            next_action: 0,
         }
     }
 }
@@ -122,6 +116,7 @@ impl<'a> CongruencePass<'a> {
         types: &'a TypeInfo,
         state: &'a mut CongruenceState,
         commands: Vec<ResolvedNCommand>,
+        first_action: usize,
     ) -> Result<Program, Error> {
         let mut pass = Self {
             parser,
@@ -151,9 +146,13 @@ impl<'a> CongruencePass<'a> {
             );
             pass.state.declared = true;
         }
+        let mut next_action = first_action;
         for command in commands {
             let rebuild = !skips_rebuild(&command);
-            let action = pass.state.next_action;
+            let action = next_action;
+            if matches!(command, ResolvedNCommand::CoreAction(_)) {
+                next_action += 1;
+            }
             let lowered = pass.command(&command)?;
             out.append(&mut pass.pending);
             out.extend(pass.tag(lowered, command, action));
@@ -443,9 +442,6 @@ impl<'a> CongruencePass<'a> {
     }
 
     fn command(&mut self, source: &ResolvedNCommand) -> Result<Vec<Command>, Error> {
-        if matches!(source, ResolvedNCommand::CoreAction(_)) {
-            self.state.next_action += 1;
-        }
         let commands = match source {
             ResolvedNCommand::Sort {
                 span,
@@ -628,6 +624,7 @@ mod tests {
             &source_graph.type_info,
             &mut state,
             flat,
+            0,
         )
         .unwrap();
         let emitted = program

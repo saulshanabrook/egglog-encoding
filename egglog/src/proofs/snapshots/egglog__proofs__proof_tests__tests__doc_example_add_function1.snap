@@ -2,17 +2,17 @@
 source: egglog/src/proofs/proof_tests.rs
 expression: snapshot
 ---
-(ruleset __parent_1)
-(ruleset __rebuilding_1)
-(ruleset __rebuilding_cleanup_1)
-(ruleset __subsume_ruleset_1)
+(ruleset __parent)
+(ruleset __rebuilding)
+(ruleset __rebuilding_cleanup)
+(ruleset __subsume_ruleset)
 (sort Math :internal-uf __UF_Math)
 (function __UF_Math (Math) Math :merge ((set (__UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :unextractable :internal-hidden :internal-identity-vals 1)
 (rule ((= __local_2 (__UF_Math __local))
        (= __local_1 (__UF_Math __local_2))
        (!= __local_2 __local_1))
       ((set (__UF_Math __local) __local_1))
-        :ruleset __parent_1 :name "__uf_path_compress")
+        :ruleset __parent :name "__uf_path_compress")
 (function Add (i64 i64) Math :merge ((set (__UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1)
 (index __AddOcc_Math Add (any 2))
 (rule ((= __local_7 (__UF_Math __local_8))
@@ -21,7 +21,7 @@ expression: snapshot
       ((let __local_3 (__UF_Math_canon __local_4 __local_4))
        (delete (Add __local_5 __local_6))
        (set (Add __local_5 __local_6) __local_3))
-        :ruleset __rebuilding_1 :name "__rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
+        :ruleset __rebuilding :name "__rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
 (begin
    (let __cv (intern-Add! 1 2))
 )
@@ -34,4 +34,4 @@ expression: snapshot
 (check (= __cv_3 (Add 1 2))
 (= __cv_4 (Add 2 1))
 (= __cv_3 __cv_4))
-(run-schedule (seq (saturate (seq (run __rebuilding_cleanup_1) (saturate (run __parent_1)) (run __rebuilding_1))) (run __subsume_ruleset_1)))
+(run-schedule (seq (saturate (seq (run __rebuilding_cleanup) (saturate (run __parent)) (run __rebuilding))) (run __subsume_ruleset)))

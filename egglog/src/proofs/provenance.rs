@@ -922,7 +922,7 @@ mod tests {
             })
             .collect();
         let mut state = ProvenanceState::new(
-            graph.proof_state.proof_names.proof_datatype.clone(),
+            graph.proof_state.proof_datatype.clone(),
             &mut graph.parser.symbol_gen,
         );
         let program = instrument(program, &mut graph.parser, &mut state);
@@ -1075,7 +1075,8 @@ mod tests {
         let flat = flatten_program(source.clone());
         let mut state = CongruenceState::new(&mut graph.parser.symbol_gen);
         let program =
-            CongruencePass::lower(&mut graph.parser, &graph.type_info, &mut state, flat).unwrap();
+            CongruencePass::lower(&mut graph.parser, &graph.type_info, &mut state, flat, 0)
+                .unwrap();
         let mut target = EGraph::default();
         target.parser.symbol_gen = graph.parser.symbol_gen.clone();
         let (commands, origins) = program

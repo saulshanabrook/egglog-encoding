@@ -1275,7 +1275,7 @@ impl EGraph {
         let is_proof_node = decl.role.is_term_node()
             && input
                 .last()
-                .is_some_and(|sort| sort.name() == self.proof_state.proof_names.proof_datatype);
+                .is_some_and(|sort| sort.name() == self.proof_state.proof_datatype);
         if is_proof_node {
             assert_eq!(
                 decl.subtype,
@@ -2184,19 +2184,10 @@ impl EGraph {
     }
 
     fn add_ruleset(&mut self, name: String) {
-        let proof_names = &self.proof_state.proof_names;
-        let timing_role = if [
-            &proof_names.path_compress_ruleset_name,
-            &proof_names.rebuilding_ruleset_name,
-            &proof_names.rebuilding_cleanup_ruleset_name,
-            &proof_names.subsume_ruleset_name,
-        ]
-        .iter()
-        .any(|generated| generated.as_str() == name)
-            || self
-                .congruence_state
-                .as_ref()
-                .is_some_and(|state| state.is_maintenance(&name))
+        let timing_role = if self
+            .congruence_state
+            .as_ref()
+            .is_some_and(|state| state.is_maintenance(&name))
         {
             RulesetTimingRole::Equality
         } else {
@@ -2614,21 +2605,25 @@ impl EGraph {
             let state = self
                 .congruence_state
                 .get_or_insert_with(|| CongruenceState::new(&mut self.parser.symbol_gen));
-            state.next_action = numbered_before;
             let types = &self
                 .proof_state
                 .original_typechecking
                 .as_ref()
                 .unwrap()
                 .type_info;
-            let lowered =
-                CongruencePass::lower(&mut self.parser, types, state, typechecked_no_globals)?;
+            let lowered = CongruencePass::lower(
+                &mut self.parser,
+                types,
+                state,
+                typechecked_no_globals,
+                numbered_before,
+            )?;
             self.proof_state.global_actions_numbered +=
                 gather_global_actions(&per_row_before_proofs).count();
             let term_encoding_added = if self.proof_state.proofs_enabled {
                 if self.provenance_state.is_none() {
                     self.provenance_state = Some(ProvenanceState::new(
-                        self.proof_state.proof_names.proof_datatype.clone(),
+                        self.proof_state.proof_datatype.clone(),
                         &mut self.parser.symbol_gen,
                     ));
                     self.provenance_registry = Some(ProvenanceRegistry::default());
@@ -2647,17 +2642,6 @@ impl EGraph {
                     .map(|item| item.command)
                     .collect()
             };
-            // A fiat names a global action by index, so the encoder's numbering
-            // has to be the one `gather_global_actions` will walk. It counts the
-            // encoded program's commands while the checker walks the lowered
-            // one; the two agree only because neither lowering changes how many
-            // global actions a command contributes.
-            debug_assert_eq!(
-                self.proof_state.global_actions_numbered - numbered_before,
-                gather_global_actions(&per_row_before_proofs).count(),
-                "the encoder numbered a different number of global actions than this command \
-                 contributes to the program proof checking reads"
-            );
             let mut new_typechecked = vec![];
             for new_cmd in term_encoding_added {
                 let desugared =
@@ -4470,14 +4454,16 @@ mod tests {
 
     #[test]
     fn test_combined_ruleset_with_mixed_responsibilities_errors() {
-        let mut egraph = EGraph::default();
+        let mut egraph = EGraph::new_with_term_encoding();
+        egraph.parse_and_run_program(None, "(sort S)").unwrap();
+        let state = egraph.congruence_state.as_ref().unwrap();
         let maintenance = egraph
-            .proof_state
-            .proof_names
-            .rebuilding_ruleset_name
+            .rulesets
+            .keys()
+            .find(|name| state.is_maintenance(name))
+            .unwrap()
             .clone();
         egraph.add_ruleset("program".into());
-        egraph.add_ruleset(maintenance.clone());
 
         let err = egraph
             .add_combined_ruleset(

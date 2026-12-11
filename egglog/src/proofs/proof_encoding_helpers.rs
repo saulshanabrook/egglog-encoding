@@ -11,34 +11,8 @@ use crate::{
     },
     core::ResolvedCall,
     proofs::proof_checker::is_container_side_condition,
-    util::{FreshGen, HashMap, HashSet, SymbolGen},
+    util::{HashMap, HashSet},
 };
-
-/// Holds all the names used in proof encoding.
-/// We need fresh names that don't collide with user-defined names.
-/// All of these names should be generated with the single global [`SymbolGen`].
-#[derive(Clone)]
-pub(crate) struct EncodingNames {
-    pub(crate) proof_datatype: String,
-    // Ruleset names
-    pub(crate) path_compress_ruleset_name: String,
-    pub(crate) rebuilding_ruleset_name: String,
-    pub(crate) rebuilding_cleanup_ruleset_name: String,
-    pub(crate) subsume_ruleset_name: String,
-    // Per-function fresh names
-}
-
-impl EncodingNames {
-    pub(crate) fn new(symbol_gen: &mut SymbolGen) -> Self {
-        Self {
-            proof_datatype: symbol_gen.fresh("Proof"),
-            path_compress_ruleset_name: symbol_gen.fresh("parent"),
-            rebuilding_ruleset_name: symbol_gen.fresh("rebuilding"),
-            rebuilding_cleanup_ruleset_name: symbol_gen.fresh("rebuilding_cleanup"),
-            subsume_ruleset_name: symbol_gen.fresh("subsume_ruleset"),
-        }
-    }
-}
 
 pub fn file_supports_proofs(path: &Path) -> bool {
     file_supports_proofs_with_egraph(path, EGraph::default())
