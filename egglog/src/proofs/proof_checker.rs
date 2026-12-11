@@ -11,12 +11,13 @@ use crate::{
     Term, TermDag, TermId,
     ast::{
         FunctionSubtype, GenericAction, GenericNCommand, ResolvedExpr, ResolvedFact,
-        ResolvedNCommand,
+        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
     },
     core::ResolvedCall,
     proofs::proof_format::{Justification, Proof, ProofId, ProofStore, Proposition},
     util::{HashMap, HashSet, IndexMap, SymbolGen},
 };
+use std::iter::repeat_n;
 use thiserror::Error;
 
 /// A side condition is a rule-body fact that is just a container-producing
@@ -48,8 +49,31 @@ pub(crate) struct ActionContext {
     pub propositions: HashSet<Proposition>,
 }
 
-/// Gathers all global CoreActions from a program.
-/// This extracts all actions that occur at the top level, filtering out NormRule and other commands.
+/// The commands of `program` in effect at its end, in order: those outside
+/// every scope a `pop` has closed. A `pop` closes only scopes that are open,
+/// as the e-graph does.
+pub(crate) fn live_commands(program: &[ResolvedNCommand]) -> Vec<&ResolvedNCommand> {
+    let mut live = Vec::new();
+    // The length of `live` at each open `push`.
+    let mut scopes = Vec::new();
+    for command in program {
+        match command {
+            GenericNCommand::Push(levels) => scopes.extend(repeat_n(live.len(), *levels)),
+            GenericNCommand::Pop(_, levels) => {
+                let open = scopes.len().saturating_sub(*levels);
+                if let Some(&len) = scopes.get(open) {
+                    live.truncate(len);
+                }
+                scopes.truncate(open);
+            }
+            _ => live.push(command),
+        }
+    }
+    live
+}
+
+/// Every top-level action of `program`, in order, including those of popped
+/// scopes: an action's position here does not change when a scope is popped.
 pub(crate) fn gather_global_actions(
     prog: &[ResolvedNCommand],
 ) -> impl Iterator<Item = &GenericAction<ResolvedCall, crate::ast::ResolvedVar>> {
@@ -60,35 +84,6 @@ pub(crate) fn gather_global_actions(
             None
         }
     })
-}
-
-/// Run a merge function and return the resulting term, as well as a set of propositions learned.
-pub(crate) fn run_merge(
-    term_dag: &mut TermDag,
-    func_name: &str,
-    prog: &[ResolvedNCommand],
-    globals: &HashMap<String, TermId>,
-    old_term: TermId,
-    new_term: TermId,
-) -> Result<(TermId, HashSet<Proposition>), ProofCheckError> {
-    for cmd in prog {
-        if let GenericNCommand::Function(func_decl) = cmd
-            && func_decl.name == func_name
-        {
-            // run the merge function for this function using eval_expr. The proof checker only
-            // evaluates the merged value; action-block merges aren't used under proofs.
-            let merge = func_decl.merge.as_ref().ok_or_else(|| {
-                ProofCheckError::from(ProofCheckErrorKind::FunctionNotFound {
-                    function_name: func_name.to_string(),
-                })
-            })?;
-            return eval_merge_expr(term_dag, &merge.result, globals, old_term, new_term);
-        }
-    }
-    Err(ProofCheckErrorKind::FunctionNotFound {
-        function_name: func_name.to_string(),
-    }
-    .into())
 }
 
 /// Evaluate a merge using only its referenced bindings, so each merge proof
@@ -548,45 +543,89 @@ pub enum ProofCheckErrorKind {
     ContainerPrimitiveNotSideCondition { rule_name: String, prim: String },
 }
 
-/// Source axioms and global bindings shared by checks over one term dag.
-pub struct ProofCheckContext {
+/// The rules, functions, and top-level actions in effect at the end of a
+/// program, for checks over one term dag. A command inside a scope that a
+/// later `pop` closed is not in effect.
+pub struct ProofCheckContext<'p> {
     /// Set of equalities established by global union/set actions
     /// Each entry is a pair (lhs, rhs) that was unified
     /// This includes reflexive equalities (term, term) for all globals
     global_equalities: HashSet<Proposition>,
     /// Map of global variable names to their TermIds
     global_bindings: HashMap<String, TermId>,
+    rules: HashMap<&'p str, &'p ResolvedRule>,
+    functions: HashMap<&'p str, &'p ResolvedFunctionDecl>,
 }
 
-impl ProofCheckContext {
-    /// Create a new proof check context by analyzing the program.
-    /// This gathers all equalities established by global actions (unions and sets).
-    pub fn new(prog: &[ResolvedNCommand], term_dag: &mut TermDag) -> Result<Self, ProofCheckError> {
-        // Check for duplicate rule names
-        let mut seen_rule_names: HashSet<&str> = HashSet::default();
-        for cmd in prog {
-            if let GenericNCommand::NormRule { rule } = cmd
-                && !seen_rule_names.insert(&rule.name)
-            {
-                return Err(ProofCheckErrorKind::DuplicateRuleName {
-                    rule_name: rule.name.clone(),
+impl<'p> ProofCheckContext<'p> {
+    /// Gather what is in effect at the end of `prog`, evaluating its
+    /// top-level actions in `term_dag`. Errors if two rules in effect share a
+    /// name.
+    pub fn new(
+        prog: &'p [ResolvedNCommand],
+        term_dag: &mut TermDag,
+    ) -> Result<Self, ProofCheckError> {
+        let mut rules = HashMap::default();
+        let mut functions = HashMap::default();
+        let mut actions = Vec::new();
+        for command in live_commands(prog) {
+            match command {
+                GenericNCommand::NormRule { rule } => {
+                    if rules.insert(rule.name.as_str(), rule).is_some() {
+                        return Err(ProofCheckErrorKind::DuplicateRuleName {
+                            rule_name: rule.name.clone(),
+                        }
+                        .into());
+                    }
                 }
-                .into());
+                GenericNCommand::Function(function) => {
+                    functions.entry(function.name.as_str()).or_insert(function);
+                }
+                GenericNCommand::CoreAction(action) => actions.push(action),
+                _ => {}
             }
         }
-
-        // Use the new refactored functions
-        let actions: Vec<_> = gather_global_actions(prog).collect();
         let action_ctx = process_actions("global_actions", HashMap::default(), &actions, term_dag)?;
 
         Ok(ProofCheckContext {
             global_equalities: action_ctx.propositions,
             global_bindings: action_ctx.var_bindings,
+            rules,
+            functions,
         })
     }
 
     fn in_globals(&self, lhs: TermId, rhs: TermId) -> bool {
         self.global_equalities.contains(&Proposition::new(lhs, rhs))
+    }
+
+    /// Merge two values of the function named `function`, returning the
+    /// merged term and the propositions evaluating it established.
+    fn run_merge(
+        &self,
+        term_dag: &mut TermDag,
+        function: &str,
+        old_term: TermId,
+        new_term: TermId,
+    ) -> Result<(TermId, HashSet<Proposition>), ProofCheckError> {
+        // The proof checker only evaluates the merged value; action-block
+        // merges aren't used under proofs.
+        let merge = self
+            .functions
+            .get(function)
+            .and_then(|function| function.merge.as_ref())
+            .ok_or_else(|| {
+                ProofCheckError::from(ProofCheckErrorKind::FunctionNotFound {
+                    function_name: function.to_string(),
+                })
+            })?;
+        eval_merge_expr(
+            term_dag,
+            &merge.result,
+            &self.global_bindings,
+            old_term,
+            new_term,
+        )
     }
 }
 
@@ -634,7 +673,7 @@ impl ProofStore {
         program: &[ResolvedNCommand],
     ) -> Result<Proposition, ProofCheckError> {
         let ctx = ProofCheckContext::new(program, &mut self.term_dag)?;
-        self.check_proof_with_context(proof_id, program, &ctx, &mut HashMap::default())
+        self.check_proof_with_context(proof_id, &ctx, &mut HashMap::default())
     }
 
     /// Check proofs in order against one program, sharing the checked-proof cache.
@@ -647,7 +686,7 @@ impl ProofStore {
         let mut checked = HashMap::default();
         proof_ids
             .iter()
-            .map(|&proof_id| self.check_proof_with_context(proof_id, program, &ctx, &mut checked))
+            .map(|&proof_id| self.check_proof_with_context(proof_id, &ctx, &mut checked))
             .collect()
     }
 
@@ -655,16 +694,15 @@ impl ProofStore {
     fn check_proof_with_context(
         &mut self,
         proof_id: ProofId,
-        program: &[ResolvedNCommand],
-        ctx: &ProofCheckContext,
+        ctx: &ProofCheckContext<'_>,
         checked: &mut HashMap<ProofId, Proposition>,
     ) -> Result<Proposition, ProofCheckError> {
         if let Some(prop) = checked.get(&proof_id) {
             return Ok(prop.clone());
         }
         let proof = self.id_to_proof[proof_id].clone();
-        let result = self.check_step(proof_id, &proof, program, ctx, |store, premise| {
-            store.check_proof_with_context(premise, program, ctx, checked)
+        let result = self.check_step(proof_id, &proof, ctx, |store, premise| {
+            store.check_proof_with_context(premise, ctx, checked)
         });
         if let Ok(ref prop) = result {
             checked.insert(proof_id, prop.clone());
@@ -674,16 +712,15 @@ impl ProofStore {
 
     /// Check one ordinary step, delegating its premise proofs to `check_premise`.
     /// The callback must validate each requested premise in the same theory.
-    /// `ctx` must come from `program` and this store's term dag; all term IDs in
-    /// the step and returned propositions must belong to that dag.
+    /// `ctx` must come from this store's term dag; all term IDs in the step
+    /// and returned propositions must belong to that dag.
     /// Callers must ensure terms and substitutions are well-typed and respect
     /// the rule's variable scopes; this method does not recheck those properties.
     pub fn check_step(
         &mut self,
         proof_id: ProofId,
         proof: &Proof,
-        program: &[ResolvedNCommand],
-        ctx: &ProofCheckContext,
+        ctx: &ProofCheckContext<'_>,
         mut check_premise: impl FnMut(&mut Self, ProofId) -> Result<Proposition, ProofCheckError>,
     ) -> Result<Proposition, ProofCheckError> {
         match &proof.justification {
@@ -715,18 +752,11 @@ impl ProofStore {
                 premise_proofs,
                 substitution,
             } => {
-                // Find the rule in the program
-                let rule = program
-                    .iter()
-                    .find_map(|cmd| match cmd {
-                        GenericNCommand::NormRule { rule } if &rule.name == name => Some(rule),
-                        _ => None,
+                let rule = *ctx.rules.get(name.as_str()).ok_or_else(|| {
+                    ProofCheckError::from(ProofCheckErrorKind::RuleNotFound {
+                        rule_name: name.clone(),
                     })
-                    .ok_or_else(|| {
-                        ProofCheckError::from(ProofCheckErrorKind::RuleNotFound {
-                            rule_name: name.clone(),
-                        })
-                    })?;
+                })?;
 
                 // Check premise count
                 if rule.body.len() != premise_proofs.len() {
@@ -860,14 +890,8 @@ impl ProofStore {
                     };
 
                 // Run the merge function to get the expected result
-                let (merged_term_child, mut merged_props) = run_merge(
-                    &mut self.term_dag,
-                    function,
-                    program,
-                    &ctx.global_bindings,
-                    old_term,
-                    new_term,
-                )?;
+                let (merged_term_child, mut merged_props) =
+                    ctx.run_merge(&mut self.term_dag, function, old_term, new_term)?;
                 // Add f(inputs..., merged_term) to merged_props
                 let mut merged_view_args = input_args.clone();
                 merged_view_args.push(merged_term_child);
@@ -1387,5 +1411,113 @@ impl ProofStore {
             substitution: format_substitution(&self.term_dag, substitution),
         }
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EGraph, span};
+
+    /// The program proofs are checked against after running `source`.
+    fn program(source: &str) -> Vec<ResolvedNCommand> {
+        let mut graph = EGraph::new_with_proofs();
+        graph.parse_and_run_program(None, source).unwrap();
+        graph.proof_checking_program().to_vec()
+    }
+
+    fn store() -> ProofStore {
+        ProofStore::new(TermDag::default(), Default::default(), Default::default())
+    }
+
+    fn constant(store: &mut ProofStore, name: &str) -> TermId {
+        store.term_dag.app(name.into(), vec![])
+    }
+
+    fn fiat(store: &mut ProofStore, lhs: TermId, rhs: TermId) -> ProofId {
+        store
+            .id_to_proof
+            .push(Proof::new(Proposition::new(lhs, rhs), Justification::Fiat))
+    }
+
+    #[test]
+    fn live_commands_drop_popped_scopes() {
+        let mark = |name: &str| ResolvedNCommand::AddRuleset(span!(), name.into());
+        let pop = |levels| ResolvedNCommand::Pop(span!(), levels);
+        let program = [
+            mark("a"),
+            // Nothing is open, so this closes nothing.
+            pop(1),
+            mark("b"),
+            ResolvedNCommand::Push(2),
+            mark("c"),
+            pop(1),
+            mark("d"),
+            // One scope is open; the other two levels close nothing.
+            pop(3),
+            mark("e"),
+            ResolvedNCommand::Push(1),
+            mark("f"),
+        ];
+        let live: Vec<_> = live_commands(&program)
+            .into_iter()
+            .map(|command| match command {
+                ResolvedNCommand::AddRuleset(_, name) => name.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(live, ["a", "b", "e", "f"]);
+    }
+
+    #[test]
+    fn a_union_is_an_axiom_until_its_scope_is_popped() {
+        let open = "(datatype E (A) (B)) (A) (B) (push) (union (A) (B))";
+        let mut store = store();
+        let (a, b) = (constant(&mut store, "A"), constant(&mut store, "B"));
+        let union = fiat(&mut store, a, b);
+        let exists = fiat(&mut store, a, a);
+
+        store.check_proof(union, &program(open)).unwrap();
+        let popped = program(&format!("{open} (pop)"));
+        assert!(matches!(
+            *store.check_proof(union, &popped).unwrap_err().0,
+            ProofCheckErrorKind::InvalidFiat { .. }
+        ));
+        // What the enclosing scope stated is still an axiom.
+        store.check_proof(exists, &popped).unwrap();
+    }
+
+    #[test]
+    fn a_rule_is_usable_until_its_scope_is_popped() {
+        let open = "(datatype E (A) (B)) (A) (push)
+                    (rule ((= x (A))) ((union x (B))) :name \"r\")";
+        let mut store = store();
+        let (a, b) = (constant(&mut store, "A"), constant(&mut store, "B"));
+        let exists = fiat(&mut store, a, a);
+        let step = |store: &mut ProofStore, rhs| {
+            store.id_to_proof.push(Proof::new(
+                Proposition::new(a, rhs),
+                Justification::Rule {
+                    name: "r".into(),
+                    premise_proofs: vec![exists],
+                    substitution: [("x".to_string(), a)].into_iter().collect(),
+                },
+            ))
+        };
+        let to_b = step(&mut store, b);
+        let to_a = step(&mut store, a);
+
+        store.check_proof(to_b, &program(open)).unwrap();
+        let popped = format!("{open} (pop)");
+        assert!(matches!(
+            *store.check_proof(to_b, &program(&popped)).unwrap_err().0,
+            ProofCheckErrorKind::RuleNotFound { .. }
+        ));
+        // The name is free again, and names the rule now in effect.
+        let reused = program(&format!(
+            "{popped} (rule ((= x (A))) ((union x x)) :name \"r\")"
+        ));
+        store.check_proof(to_a, &reused).unwrap();
+        assert!(store.check_proof(to_b, &reused).is_err());
     }
 }

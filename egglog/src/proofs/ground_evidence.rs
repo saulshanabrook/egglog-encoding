@@ -50,7 +50,7 @@ impl<'program> Proofs<'program> {
             .provenance_registry
             .as_ref()
             .ok_or_else(|| fail("no recorded provenance"))?;
-        let program = egraph.proof_check_program.as_slice();
+        let program = egraph.proof_checking_program();
         let mut store = ProofStore::new(TermDag::default(), normalizers, value_heads);
         let globals = global_bindings(program, &mut store.term_dag)
             .unwrap_or_else(|_| panic!("failed to gather globals from program"));

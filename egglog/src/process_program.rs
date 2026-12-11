@@ -228,15 +228,17 @@ impl EGraph {
                             desugared.extend(resolved.desugared.clone());
                         }
                         for processed in resolved.desugared {
+                            let scope_command = matches!(
+                                processed,
+                                ResolvedNCommand::Push(_) | ResolvedNCommand::Pop(_, _)
+                            );
                             // even in desugar mode we still run push and pop
-                            if run_commands
-                                || matches!(
-                                    processed,
-                                    ResolvedNCommand::Push(_) | ResolvedNCommand::Pop(_, _)
-                                )
-                            {
+                            if run_commands || scope_command {
                                 let result = self.run_command(processed, Some(pending))?;
                                 outputs.extend(result);
+                            }
+                            if scope_command {
+                                self.replay_scope_command();
                             }
                         }
                     }

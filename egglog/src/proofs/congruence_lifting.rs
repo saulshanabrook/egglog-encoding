@@ -6,7 +6,7 @@ use super::{
     proof_builder::{ProofBuilder, reflexive_at_lhs, reflexive_at_rhs},
     proof_checker::{
         ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
-        is_container_side_condition,
+        is_container_side_condition, live_commands,
     },
     proof_encoding_helpers::{holds_sort, recomputable_premises},
     proof_format::{Justification, Proof, ProofId, Proposition},
@@ -40,13 +40,14 @@ fn is_custom_func_fact(fact: &ResolvedFact) -> bool {
     matches!(call, ResolvedCall::Func(ft) if ft.subtype == FunctionSubtype::Custom)
 }
 
-/// Evaluate top-level let definitions in declaration order.
+/// Evaluate the top-level let definitions in effect at the end of `program`,
+/// in declaration order.
 pub(in crate::proofs) fn global_bindings(
     program: &[ResolvedNCommand],
     dag: &mut TermDag,
 ) -> Result<HashMap<String, TermId>, ProofCheckError> {
     let mut bindings = HashMap::default();
-    for command in program {
+    for command in live_commands(program) {
         if let ResolvedNCommand::CoreAction(GenericAction::Let(_, var, expr)) = command {
             let term = eval_expr("global_action", expr, dag, &bindings)?;
             bindings.insert(var.name.clone(), term);
@@ -91,15 +92,15 @@ struct FlatBody {
     recomputable: Vec<bool>,
 }
 
-/// The rules of `program` by name.
+/// The rules in effect at the end of `program`, by name.
 pub(super) fn rules_by_name(program: &[ResolvedNCommand]) -> HashMap<&str, &ResolvedRule> {
-    let mut rules = HashMap::default();
-    for command in program {
-        if let ResolvedNCommand::NormRule { rule } = command {
-            rules.entry(rule.name.as_str()).or_insert(rule);
-        }
-    }
-    rules
+    live_commands(program)
+        .into_iter()
+        .filter_map(|command| match command {
+            ResolvedNCommand::NormRule { rule } => Some((rule.name.as_str(), rule)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Lift derivations of a lowered program to proofs about `source` with its
@@ -127,8 +128,8 @@ pub(super) fn lift(
         derivations,
         lifted: Vec::with_capacity(derivations.nodes.len()),
         rules: rules_by_name(source),
-        functions: source
-            .iter()
+        functions: live_commands(source)
+            .into_iter()
             .filter_map(|command| match command {
                 ResolvedNCommand::Function(function) => Some((function.name.as_str(), function)),
                 _ => None,

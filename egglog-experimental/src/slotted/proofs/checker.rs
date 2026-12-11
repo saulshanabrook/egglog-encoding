@@ -231,7 +231,7 @@ fn check_one(
     {
         // Ordinary primitive guards use Unit reflexivity as their result premise.
         let proposition = ordinary
-            .check_step(id, proof, &[], context, |_, _| {
+            .check_step(id, proof, context, |_, _| {
                 unreachable!("Fiat has no premises")
             })
             .map_err(|e| step("literal", e.to_string()))?;
@@ -256,13 +256,13 @@ fn check_one(
         )
     {
         ordinary
-            .check_step(id, proof, &[], context, |_, p| Ok(checked[&p].clone()))
+            .check_step(id, proof, context, |_, p| Ok(checked[&p].clone()))
             .map_err(|e| step("equality", e.to_string()))?;
     }
     let dag = ordinary.term_dag_mut();
     let derived = match proof {
         SlottedProof::Rule(proof) => {
-            return check_rule(ordinary, context, program, id, proof, checked);
+            return check_rule(ordinary, program, id, proof, checked);
         }
         SlottedProof::Alpha { proof, .. } => {
             let p = premise(proof);
@@ -328,7 +328,6 @@ fn check_one(
 
 fn check_rule(
     ordinary: &mut ProofStore,
-    context: &ProofCheckContext,
     program: &ProofContext,
     id: ProofId,
     proof: &RuleProof,
@@ -512,8 +511,10 @@ fn check_rule(
             premise_proofs: (0..premises.len()).map(ProofId::from_usize).collect(),
         },
     );
+    let context = ProofCheckContext::new(&rule.normal.commands, ordinary.term_dag_mut())
+        .expect("a single rule has no invalid axioms");
     let proven = ordinary
-        .check_step(id, &native_proof, &rule.normal.commands, context, |_, p| {
+        .check_step(id, &native_proof, &context, |_, p| {
             Ok(premises[p.index()].clone())
         })
         .map_err(|e| fail(e.to_string()))?;

@@ -9,7 +9,10 @@ use crate::{EGraph, Error, ResolvedCall, Value};
 impl EGraph {
     /// The original resolved commands used to check proofs in this graph.
     pub fn proof_checking_program(&self) -> &[ResolvedNCommand] {
-        &self.proof_check_program
+        match self.proof_replay_reached {
+            Some(reached) => &self.proof_check_program[..reached],
+            None => &self.proof_check_program,
+        }
     }
     /// Prove a query while visiting its recorded source positions during lifting.
     /// The visitor borrows temporary lifting state; returned proof IDs are stable.
@@ -131,7 +134,7 @@ impl EGraph {
         // Check the proof before simplification
         if self.proof_state.verify_proofs
             && let Result::Err(e) =
-                proof_store.check_proof(extra_rule_removed, &self.proof_check_program)
+                proof_store.check_proof(extra_rule_removed, self.proof_checking_program())
         {
             log::debug!(
                 "failing existence proof:\n{}",
@@ -150,7 +153,7 @@ impl EGraph {
         // Check the proof after simplification
         if self.proof_state.verify_proofs {
             proof_store
-                .check_proof(simplified_proof, &self.proof_check_program)
+                .check_proof(simplified_proof, self.proof_checking_program())
                 .expect("simplified existence proof should still be valid");
         }
 
