@@ -1285,11 +1285,10 @@ mod tests {
         }
     }
 
-    /// The encoding reads `@UF` from rule actions under
-    /// `:unsafe-seminaive` — in user rule heads and in the indexed rebuild
-    /// rule. Assert this produces the same database as the safe baseline (the
-    /// same rules annotated `:naive`), for a hardcoded handful of files
-    /// (running it across all tests would be too slow).
+    /// The lowered program's rebuild rules read tables from their actions
+    /// under `:unsafe-seminaive`. Assert this produces the same database as
+    /// the safe baseline (the same rules annotated `:naive`), for a hardcoded
+    /// handful of files (running it across all tests would be too slow).
     #[test]
     fn unsafe_seminaive_matches_naive() {
         let files = [
