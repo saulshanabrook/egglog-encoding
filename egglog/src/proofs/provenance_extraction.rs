@@ -18,6 +18,8 @@ pub(super) type Evidence = (Value, Value);
 
 /// The derivation of one row a firing wrote.
 pub(super) struct Derivation {
+    /// The ID of the firing that wrote the row.
+    pub firing: Value,
     /// The number of the action list that fired.
     pub list: usize,
     /// The row's position among that list's writes.
@@ -128,6 +130,7 @@ impl Derivations {
                         .collect();
                     let id = DerivationId(nodes.len());
                     nodes.push(Derivation {
+                        firing: top.evidence.0,
                         list: top.list,
                         write: top.write,
                         swapped: top.swapped,

@@ -55,12 +55,6 @@ pub(in crate::proofs) fn global_bindings(
     Ok(bindings)
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum WalkKey {
-    Rule(String, Vec<ProofId>),
-    Action(usize),
-}
-
 /// The rows a head's actions looked up, which replaying the head needs.
 #[derive(Default)]
 struct HeadEvidence {
@@ -167,8 +161,8 @@ struct Lifter<'a> {
     /// number.
     plans: HashMap<usize, Rc<HeadPlan>>,
     bodies: HashMap<&'a str, Rc<FlatBody>>,
-    /// The furthest replay of each firing, shared by all its proof columns.
-    walks: HashMap<WalkKey, HeadWalk>,
+    /// The furthest replay of each firing so far, by the firing's ID.
+    walks: HashMap<Value, HeadWalk>,
 }
 
 impl<'a> Lifter<'a> {
@@ -397,8 +391,7 @@ impl<'a> Lifter<'a> {
 
         // This row carries on the walk the last row of the same firing left
         // off at, which brings the bindings that row seeded it with.
-        let key = WalkKey::Rule(name.to_owned(), premises.clone());
-        let carried = self.walks.remove(&key);
+        let carried = self.walks.remove(&node.firing);
         let bindings = match &carried {
             Some(_) => HashMap::default(),
             None => {
@@ -432,7 +425,7 @@ impl<'a> Lifter<'a> {
         }
         firing.connectors(evidence.connectors(proofs));
         let proof = firing.column(proofs, column);
-        self.walks.insert(key, firing.into_walk());
+        self.walks.insert(node.firing, firing.into_walk());
         Ok(proof)
     }
 
@@ -458,8 +451,7 @@ impl<'a> Lifter<'a> {
             Some(column(&plan, node)?)
         };
         let evidence = self.evidence(node, list, 0)?;
-        let key = WalkKey::Action(action);
-        let carried = self.walks.remove(&key);
+        let carried = self.walks.remove(&node.firing);
         let mut bindings = HashMap::default();
         if carried.is_none() {
             for action in &plan.lowering.actions {
@@ -480,7 +472,7 @@ impl<'a> Lifter<'a> {
             Some(column) => firing.column(proofs, column),
             None => firing.binding(proofs),
         };
-        self.walks.insert(key, firing.into_walk());
+        self.walks.insert(node.firing, firing.into_walk());
         Ok(proof)
     }
 
@@ -687,13 +679,29 @@ impl<'a> Lifter<'a> {
             }
         }
         debug_assert_eq!(consumed, list.matches);
-        let Matching { calls, anchors, .. } = &mut matching;
+        let Matching {
+            calls,
+            anchors,
+            globals,
+        } = &mut matching;
+        // The anchor `name` gives whatever a fact equates with it. A global's
+        // own anchor ends at its definition; anything equal to the global is
+        // the global's class, whose term its row proof starts at.
+        let shared =
+            |proofs: &mut ProofBuilder<'_>, anchors: &HashMap<String, ProofId>, name: &str| {
+                let proof = *anchors.get(name)?;
+                Some(if globals.contains_key(name) {
+                    reflexive_at_lhs(proofs, proof)
+                } else {
+                    proof
+                })
+            };
         for _ in 0..body.len() {
             for fact in body {
                 if let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
                     fact
-                    && let Some(&proof) =
-                        anchors.get(&left.name).or_else(|| anchors.get(&right.name))
+                    && let Some(proof) = shared(proofs, anchors, &left.name)
+                        .or_else(|| shared(proofs, anchors, &right.name))
                 {
                     anchors.entry(left.name.clone()).or_insert(proof);
                     anchors.entry(right.name.clone()).or_insert(proof);
@@ -709,7 +717,7 @@ impl<'a> Lifter<'a> {
                     ) {
                         continue;
                     }
-                    let anchor = if let Some(&anchor) = anchors.get(&other.to_string()) {
+                    let anchor = if let Some(anchor) = shared(proofs, anchors, &other.to_string()) {
                         Some(anchor)
                     } else if let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = other
                     {
