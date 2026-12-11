@@ -1,0 +1,8 @@
+---
+source: egglog/tests/files.rs
+expression: shared_snapshot
+---
+((Num 3)
+ (intern-lo! 1)
+ (lo 1)
+ (view-root-zz 1))

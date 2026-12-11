@@ -436,7 +436,8 @@ impl SlotLifter<'_, NativeProofs<'_>> {
             .project(parent, column)
             .map_err(|e| e.to_string())?;
         let completion = self.edge_memo[&(row, column)].inverse();
-        Ok(self.rename_both(projected, &completion))
+        let projected = self.rename_both(projected, &completion);
+        Ok(self.content_form(projected))
     }
 
     pub(super) fn congr(

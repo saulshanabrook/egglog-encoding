@@ -5,6 +5,7 @@ pub mod ast;
 #[cfg(feature = "bin")]
 mod cli;
 mod command_macro;
+pub(crate) mod congruence;
 pub mod constraint;
 mod core;
 mod exec_state;
@@ -58,6 +59,7 @@ use log::{Level, log_enabled};
 use numeric_id::DenseIdMap;
 use prelude::*;
 use process_program::ProgramSource;
+use proofs::input::lower_inputs;
 #[doc(hidden)]
 pub use proofs::proof_certificate::{CertificateVerdict, check_certificates};
 pub use proofs::proof_encoding_helpers::{
@@ -73,9 +75,10 @@ pub mod proof {
         Justification, Proof, ProofId, ProofStore, Proposition, RecordedProofs,
         proof_term_to_string,
     };
-    pub use crate::proofs::proof_lifting::{ProofOrigin, ProofVisitor};
     pub use crate::proofs::proof_normal_form::proof_form_fact;
+    pub use crate::proofs::proof_origin::{ProofOrigin, ProofVisitor};
 }
+pub mod flatten;
 use scheduler::{SchedulerId, SchedulerRecord};
 pub use serialize::{SerializeConfig, SerializeOutput, SerializedNode};
 use sort::*;
@@ -86,6 +89,7 @@ use std::fs::File;
 use std::hash::Hash;
 use std::io::Write as _;
 use std::iter::once;
+use std::mem::swap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -103,14 +107,19 @@ use util::*;
 
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
+use crate::congruence::{CongruencePass, CongruenceState};
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-use crate::proofs::proof_encoding::{EncodingState, ProofInstrumentor};
+use crate::proofs::congruence_provenance::ProvenanceRegistry;
+use crate::proofs::flatten::flatten_program;
+use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::proof_encoding_helpers::{
     ProofEncodingUnsupportedReason, command_supports_proof_encoding,
 };
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
 use crate::proofs::proof_normal_form::proof_form;
+use crate::proofs::provenance::ProvenanceState;
+use crate::proofs::state::EncodingState;
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
 
@@ -414,6 +423,9 @@ pub struct EGraph {
     /// Registry for command-level macros
     command_macros: CommandMacroRegistry,
     proof_state: EncodingState,
+    congruence_state: Option<CongruenceState>,
+    provenance_state: Option<ProvenanceState>,
+    provenance_registry: Option<ProvenanceRegistry>,
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
     proof_check_program: Vec<ResolvedNCommand>,
 }
@@ -502,10 +514,10 @@ impl Function {
                 TableKind::Function
             },
             input_arity,
-            if rows_are_enodes {
+            if rows_are_enodes || self.is_view() {
                 1
             } else {
-                self.func_type.outputs.len() - usize::from(self.is_fd_view())
+                self.func_type.outputs.len()
             },
         )
     }
@@ -572,6 +584,9 @@ impl EGraph {
             warned_about_global_prefix: false,
             command_macros: Default::default(),
             proof_state,
+            congruence_state: None,
+            provenance_state: None,
+            provenance_registry: None,
             proof_check_program: vec![],
         };
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
@@ -655,35 +670,7 @@ impl EGraph {
             let greater = literal_order(termdag, *a, *b)?.is_gt();
             Some(if greater { *a } else { *b })
         });
-        // Whether `ordering-min`/`ordering-max` swap their arguments: 0 when `a`
-        // is the max, 1 when `b` is. A top-level `union`'s fiat records this so
-        // proof lifting can orient the action's two operands the way the
-        // encoding did, without the row naming either of them.
-        add_primitive!(&mut eg, "ordering-swapped" = |a: #, b: #| -> i64 {
-            if a > b { 0 } else { 1 }
-        });
-
-        // Orientation helpers for the proof-encoding UF/view merges; see
-        // [`crate::proofs::proof_encoding_helpers::OrientProof`].
-        let orient_proof_validator = |take_min: bool| -> PrimitiveValidator {
-            Arc::new(move |_: &mut TermDag, args: &[TermId]| -> Option<TermId> {
-                let [a, a_proof, b, b_proof] = args else {
-                    return None;
-                };
-                let take_first = if take_min { a < b } else { a > b };
-                Some(if take_first { *a_proof } else { *b_proof })
-            })
-        };
-        eg.add_pure_primitive(
-            proofs::proof_encoding_helpers::OrientProof::min(),
-            Some(orient_proof_validator(true)),
-        );
-        eg.add_pure_primitive(
-            proofs::proof_encoding_helpers::OrientProof::max(),
-            Some(orient_proof_validator(false)),
-        );
-        // `select-eq` keeps a custom FD-view merge's proof column stable; see
-        // [`crate::proofs::proof_encoding_helpers::SelectEqProof`].
+        // See [`crate::proofs::proof_encoding_helpers::SelectEqProof`].
         let select_eq_validator: PrimitiveValidator =
             Arc::new(|_: &mut TermDag, args: &[TermId]| -> Option<TermId> {
                 let [test, cand, if_eq, els] = args else {
@@ -694,13 +681,6 @@ impl EGraph {
         eg.add_pure_primitive(
             proofs::proof_encoding_helpers::SelectEqProof,
             Some(select_eq_validator),
-        );
-        // `drop-reflexive-step` narrows a view rebuild's packed-row spelling to
-        // the steps that moved; see
-        // [`crate::proofs::proof_encoding_helpers::DropReflexiveStep`].
-        eg.add_pure_primitive(
-            proofs::proof_encoding_helpers::DropReflexiveStep::default(),
-            None,
         );
 
         eg.rulesets.insert(
@@ -999,21 +979,30 @@ impl EGraph {
         match self.pushed_egraph.take() {
             Some(mut e) => {
                 // Work performed in the popped scope still belongs to this run.
-                std::mem::swap(&mut self.overall_report, &mut e.overall_report);
+                swap(&mut self.overall_report, &mut e.overall_report);
                 // Preserve the symbol generator so that fresh symbols
                 // generated after pop don't collide with ones generated before pop.
-                std::mem::swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
+                swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
                 // Likewise the global-action numbering a fiat names: the program
                 // proof checking reads keeps what the popped scope contributed,
                 // so the count it is an index into must not go back either.
-                std::mem::swap(
+                swap(
                     &mut self.proof_state.global_actions_numbered,
                     &mut e.proof_state.global_actions_numbered,
                 );
                 // And the program itself, for the same reason: a command that
                 // ran is one proof checking has to know about, and dropping it
                 // would renumber everything a later fiat names.
-                std::mem::swap(&mut self.proof_check_program, &mut e.proof_check_program);
+                swap(&mut self.proof_check_program, &mut e.proof_check_program);
+                // Reconstruction metadata describes the emitted program, which
+                // retains commands from popped scopes just like source checking.
+                swap(&mut self.provenance_registry, &mut e.provenance_registry);
+                if let (Some(current), Some(saved)) =
+                    (&mut self.provenance_state, &mut e.provenance_state)
+                {
+                    swap(&mut current.next_list, &mut saved.next_list);
+                    swap(&mut current.next_write, &mut saved.next_write);
+                }
                 *self = *e;
                 Ok(())
             }
@@ -1281,32 +1270,32 @@ impl EGraph {
                 None => MergeFn::AssertEq,
             },
         };
-        // Proof-node relations are write-once records identified by a freshly
-        // minted final id; extraction only scans them.
-        let is_proof_node = decl.role.is_term_node()
+        // A firing relation holds write-once records keyed by a fresh ID;
+        // extraction only scans it.
+        let is_firing_relation = decl.role.is_term_node()
             && input
                 .last()
-                .is_some_and(|sort| sort.name() == self.proof_state.proof_names.proof_datatype);
-        if is_proof_node {
+                .is_some_and(|sort| sort.name() == self.proof_state.proof_datatype);
+        if is_firing_relation {
             assert_eq!(
                 decl.subtype,
                 FunctionSubtype::Custom,
-                "proof-node relation `{}` must be a custom function",
+                "firing relation `{}` must be a custom function",
                 decl.name
             );
             assert!(
                 decl.merge.is_none(),
-                "proof-node relation `{}` cannot declare merge behavior",
+                "firing relation `{}` cannot declare merge behavior",
                 decl.name
             );
             assert!(
                 matches!(outputs.as_slice(), [output] if output.name() == "Unit"),
-                "proof-node relation `{}` must have exactly one Unit output",
+                "firing relation `{}` must have exactly one Unit output",
                 decl.name
             );
             assert!(
                 input.last().is_some_and(|sort| sort.is_eq_sort()),
-                "proof-node relation `{}` must end in an eq-sort id",
+                "firing relation `{}` must end in an eq-sort id",
                 decl.name
             );
         }
@@ -1333,7 +1322,7 @@ impl EGraph {
             backend_id: own_id,
         };
         let (kind, input_arity, output_arity) = function.table_read_projection();
-        let backend_id = if is_proof_node {
+        let backend_id = if is_firing_relation {
             self.backend.add_internal_flat_table(config)
         } else {
             self.backend
@@ -1447,6 +1436,7 @@ impl EGraph {
             .process_program_internal(ProgramSource::from_commands(prog.into_iter()), false)?;
 
         self.proof_check_program = resolved.resolved_before_proofs;
+        self.provenance_registry = proof_check_eg.provenance_registry;
         Ok(())
     }
 
@@ -2194,15 +2184,10 @@ impl EGraph {
     }
 
     fn add_ruleset(&mut self, name: String) {
-        let proof_names = &self.proof_state.proof_names;
-        let timing_role = if [
-            &proof_names.path_compress_ruleset_name,
-            &proof_names.rebuilding_ruleset_name,
-            &proof_names.rebuilding_cleanup_ruleset_name,
-            &proof_names.subsume_ruleset_name,
-        ]
-        .iter()
-        .any(|generated| generated.as_str() == name)
+        let timing_role = if self
+            .congruence_state
+            .as_ref()
+            .is_some_and(|state| state.is_maintenance(&name))
         {
             RulesetTimingRole::Equality
         } else {
@@ -2434,36 +2419,22 @@ impl EGraph {
         Ok(())
     }
 
-    /// Load `(input …)` facts natively into the encoding's tables. Each row gets
-    /// a fresh e-class and goes straight into the function's view, with the fiat
-    /// justifying it when the encoding carries proofs. Rows are plain-inserted
-    /// (no get-or-insert): a duplicate view key is left to the view's
-    /// merge/no-merge handling.
+    /// Load `(input …)` facts into a lowered function's view. A row of a
+    /// constructor or relation gets a fresh e-class; a duplicate key is
+    /// resolved by the view's merge.
     ///
     /// The row shape is read off the view, so this also works when a desugared
-    /// program is replayed in a fresh e-graph. `proof_base` is where
-    /// `lower_inputs` put this input's per-row actions in the program proof
-    /// checking reads: row `i` is justified by naming the action at
-    /// `proof_base + i`.
-    fn native_input(
-        &mut self,
-        span: Span,
-        func_name: &str,
-        file: String,
-        proof_base: Option<usize>,
-    ) -> Result<(), Error> {
+    /// program is replayed in a fresh e-graph.
+    fn native_input(&mut self, span: Span, func_name: &str, file: String) -> Result<(), Error> {
         let view = self
             .functions
             .get(func_name)
             .unwrap_or_else(|| panic!("Unrecognized function name {func_name}"));
         let view_id = view.backend_id;
-        // Proofs are on for this relation iff the view's proof column (its last
-        // output) is not `Unit`; term-encoding-only mode uses `Unit` there.
-        let proofs = view.func_type.outputs.last().unwrap().name() != "Unit";
+        let has_payload = view.func_type.outputs.len() > 1;
         // A constructor's and a relation's output is the e-class the load mints;
         // a function's is a value the rows carry. That is the split the view
-        // records, and it has to agree with the one `input_actions` made when it
-        // built the per-row actions a fiat now names.
+        // records.
         let output_is_minted = view.rows_are_enodes();
         // The CSV columns: the view's children, plus any output they carry.
         let mut csv_sorts: Vec<ArcSort> = view.func_type.input.clone();
@@ -2492,49 +2463,21 @@ impl EGraph {
             })
             .collect();
 
-        // Each row's existence is justified by the per-row action `lower_inputs`
-        // put in the program proof checking reads, named by position like every
-        // other fiat, so nothing here names the term the row built. The encoder
-        // stamped where those actions start onto the command.
-        let fiat_term = proofs.then(|| {
-            let relation = self.proof_state.proof_names.fiat_term_constructor.clone();
-            let table = self
-                .functions
-                .get(&relation)
-                .unwrap_or_else(|| panic!("no fiat-term relation"))
-                .backend_id;
-            let base = proof_base.expect("an encoded input carries where its rows start");
-            // A constructor row is the whole per-row action; a custom row is the
-            // `set`'s row node, which follows its argument and value nodes — one
-            // literal each, so one per CSV column.
-            let node = if output_is_minted { 0 } else { csv_sorts.len() };
-            (table, base, node)
-        });
-
         let num_facts = value_rows.len();
         let mut batch: Vec<(egglog_bridge::FunctionId, Vec<Value>)> = Vec::new();
-        for (row_index, value_row) in value_rows.into_iter().enumerate() {
+        for value_row in value_rows {
             let fv = self.backend.fresh_id();
 
-            let view_proof = if let Some((fiat_id, base, node)) = fiat_term {
-                // `(FiatTerm <this row's action> <node> pf)`.
-                let pf = self.backend.fresh_id();
-                let at = self.backend.base_values().get((base + row_index) as i64);
-                let node = self.backend.base_values().get(node as i64);
-                batch.push((fiat_id, vec![at, node, pf, unit_val]));
-                pf
-            } else {
-                unit_val
-            };
-
-            // View row. A constructor's FD view value-0 is the minted term id; a
-            // custom view stores the base output (already in `value_row`). The
-            // proof column follows (`Unit` when the encoding carries no proofs).
+            // View row. A constructor's view value-0 is the minted term id; a
+            // custom view stores the base output (already in `value_row`). A
+            // second output column, when the view declares one, holds `Unit`.
             let mut vrow = value_row;
             if output_is_minted {
                 vrow.push(fv);
             }
-            vrow.push(view_proof);
+            if has_payload {
+                vrow.push(unit_val);
+            }
             batch.push((view_id, vrow));
         }
         self.backend.add_values(batch);
@@ -2645,28 +2588,56 @@ impl EGraph {
             })
         } else {
             // The proof checker consumes the per-row top-level fiat actions.
-            let per_row_before_proofs =
-                ProofInstrumentor::lower_inputs(self, resolved_before_proofs.clone())?;
+            let per_row_before_proofs = lower_inputs(self, resolved_before_proofs.clone())?;
             // Execution keeps `(input …)` for native loading. Globals use the
             // same desugaring as native execution, on the source type information.
             for command in &resolved_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            let typechecked_no_globals = self.lower_source_globals(resolved_before_proofs);
+            let execution = if self.proof_state.proofs_enabled {
+                per_row_before_proofs.clone()
+            } else {
+                resolved_before_proofs
+            };
+            let flattened = flatten_program(execution);
+            let typechecked_no_globals = self.lower_source_globals(flattened);
             let numbered_before = self.proof_state.global_actions_numbered;
-            let term_encoding_added =
-                ProofInstrumentor::add_term_encoding(self, typechecked_no_globals)?;
-            // A fiat names a global action by index, so the encoder's numbering
-            // has to be the one `gather_global_actions` will walk. It counts the
-            // encoded program's commands while the checker walks the lowered
-            // one; the two agree only because neither lowering changes how many
-            // global actions a command contributes.
-            debug_assert_eq!(
-                self.proof_state.global_actions_numbered - numbered_before,
-                crate::proofs::proof_checker::gather_global_actions(&per_row_before_proofs).count(),
-                "the encoder numbered a different number of global actions than this command \
-                 contributes to the program proof checking reads"
-            );
+            let state = self
+                .congruence_state
+                .get_or_insert_with(|| CongruenceState::new(&mut self.parser.symbol_gen));
+            let types = &self
+                .proof_state
+                .original_typechecking
+                .as_ref()
+                .unwrap()
+                .type_info;
+            let lowered = CongruencePass::lower(
+                &mut self.parser,
+                types,
+                state,
+                typechecked_no_globals,
+                numbered_before,
+            )?;
+            self.proof_state.global_actions_numbered +=
+                gather_global_actions(&per_row_before_proofs).count();
+            let term_encoding_added = if self.proof_state.proofs_enabled {
+                if self.provenance_state.is_none() {
+                    self.provenance_state = Some(ProvenanceState::new(
+                        self.proof_state.proof_datatype.clone(),
+                        &mut self.parser.symbol_gen,
+                    ));
+                    self.provenance_registry = Some(ProvenanceRegistry::default());
+                }
+                self.provenance_state.as_mut().unwrap().force_naive =
+                    self.proof_state.force_proof_naive;
+                self.provenance_registry.as_mut().unwrap().instrument(
+                    lowered,
+                    &mut self.parser,
+                    self.provenance_state.as_mut().unwrap(),
+                )
+            } else {
+                lowered.into_iter().map(|item| item.command).collect()
+            };
             let mut new_typechecked = vec![];
             for new_cmd in term_encoding_added {
                 let desugared =
@@ -3952,32 +3923,6 @@ mod tests {
     }
 
     #[test]
-    fn orient_proof_primitives_have_working_validators() {
-        let egraph = EGraph::default();
-        let validator = |name: &str| {
-            egraph.type_info.get_prims(name).unwrap()[0]
-                .validator
-                .clone()
-                .unwrap_or_else(|| panic!("primitive `{name}` has no validator"))
-        };
-        let mut term_dag = TermDag::default();
-        let a = term_dag.var("a".to_string());
-        let a_proof = term_dag.var("a-proof".to_string());
-        let b = term_dag.var("b".to_string());
-        let b_proof = term_dag.var("b-proof".to_string());
-        let args = [a, a_proof, b, b_proof];
-
-        assert_eq!(
-            validator("proof-of-min")(&mut term_dag, &args),
-            Some(a_proof)
-        );
-        assert_eq!(
-            validator("proof-of-max")(&mut term_dag, &args),
-            Some(b_proof)
-        );
-    }
-
-    #[test]
     fn test_user_defined_primitive() {
         let mut egraph = EGraph::default();
         egraph
@@ -4505,14 +4450,16 @@ mod tests {
 
     #[test]
     fn test_combined_ruleset_with_mixed_responsibilities_errors() {
-        let mut egraph = EGraph::default();
+        let mut egraph = EGraph::new_with_term_encoding();
+        egraph.parse_and_run_program(None, "(sort S)").unwrap();
+        let state = egraph.congruence_state.as_ref().unwrap();
         let maintenance = egraph
-            .proof_state
-            .proof_names
-            .rebuilding_ruleset_name
+            .rulesets
+            .keys()
+            .find(|name| state.is_maintenance(name))
+            .unwrap()
             .clone();
         egraph.add_ruleset("program".into());
-        egraph.add_ruleset(maintenance.clone());
 
         let err = egraph
             .add_combined_ruleset(

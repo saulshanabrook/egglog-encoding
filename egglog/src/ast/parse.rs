@@ -202,22 +202,25 @@ fn parse_container_rebuild_spec(sexp: &Sexp<'_>) -> Result<ContainerRebuildSpec,
     if head != "container-rebuild-spec" {
         return error!(span, "expected (container-rebuild-spec ...)");
     }
-    let (prim, proof_prim) = match items {
+    let (prim, trace) = match items {
         [prim] => (prim, None),
-        [prim, proof_prim] => (
+        [prim, flag, trace, sort] if flag.expect_atom("read trace flag")? == ":reads" => (
             prim,
-            Some(proof_prim.expect_atom("container rebuild proof primitive name")?),
+            Some((
+                trace.expect_atom("trace primitive")?,
+                sort.expect_atom("trace sort")?,
+            )),
         ),
         _ => {
             return error!(
                 span,
-                "container-rebuild-spec needs a primitive name and an optional proof primitive name"
+                "container-rebuild-spec needs a primitive name and an optional read trace"
             );
         }
     };
     Ok(ContainerRebuildSpec {
         internal_rebuild_prim: prim.expect_atom("container rebuild primitive name")?,
-        internal_rebuild_proof_prim: proof_prim,
+        internal_read_trace: trace.map(Box::new),
     })
 }
 
@@ -391,17 +394,6 @@ impl Parser {
             || self.ensure_no_reserved_symbols && COMMAND_ONLY_KEYWORDS.contains(&head))
     }
 
-    /// Sharing generated terms changes how many internal expressions are parsed.
-    /// Keep the ordinary encoding when a parser hook could observe that change.
-    pub(crate) fn can_share_generated_terms(&self) -> bool {
-        self.exprs.is_empty()
-            && ["begin", "let", "set", "function"].iter().all(|head| {
-                !self.commands.contains_key(*head)
-                    && !self.actions.contains_key(*head)
-                    && !self.user_defined.contains(*head)
-            })
-    }
-
     // currently only used for testing, but no reason it couldn't be used elsewhere later
     pub fn get_expr_from_string(
         &mut self,
@@ -481,7 +473,6 @@ impl Parser {
                 // Parse sort - the :internal-* annotations and container sorts are mutually exclusive
                 // (sort <name>)
                 // (sort <name> :internal-uf <uf-function>)
-                // (sort <name> :internal-proof-names <congr> <congr-all> <trans> <sym> <normalize> <fiat> <proj> <proj-prim>)
                 // (sort <name> (<container sort> <argument sort>*))
                 match tail {
                     [name] => vec![Command::Sort {
@@ -490,7 +481,6 @@ impl Parser {
                         presort_and_args: None,
                         uf: None,
                         container_rebuild: None,
-                        proof_constructors: None,
                         unionable: true,
                     }],
                     [name, call @ Sexp::List(..), rest @ ..] => {
@@ -520,15 +510,12 @@ impl Parser {
                             )),
                             uf: None,
                             container_rebuild,
-                            proof_constructors: None,
                             unionable: true,
                         }]
                     }
                     [name, rest @ ..] => {
-                        // Parse :internal-uf and the :internal-proof-names global
-                        // proof-constructor record.
+                        // Parse :internal-uf.
                         let mut uf: Option<(String, Option<String>)> = None;
-                        let mut proof_constructors = None;
                         for (key, val) in self.parse_options(rest)? {
                             match (key, val) {
                                 (":internal-uf", [uf_ctor]) => {
@@ -540,37 +527,10 @@ impl Parser {
                                         Some(uf_index.expect_atom("uf index function name")?),
                                     ));
                                 }
-                                (
-                                    ":internal-proof-names",
-                                    [
-                                        congr,
-                                        congr_all,
-                                        trans,
-                                        sym,
-                                        normalize,
-                                        fiat,
-                                        proj,
-                                        proj_prim,
-                                    ],
-                                ) => {
-                                    proof_constructors = Some(ProofConstructorNames {
-                                        congr: congr.expect_atom("congr constructor")?,
-                                        congr_all: congr_all
-                                            .expect_atom("congr-all constructor")?,
-                                        trans: trans.expect_atom("trans constructor")?,
-                                        sym: sym.expect_atom("sym constructor")?,
-                                        normalize: normalize
-                                            .expect_atom("container-normalize constructor")?,
-                                        fiat: fiat.expect_atom("fiat constructor")?,
-                                        proj: proj.expect_atom("proj constructor")?,
-                                        proj_prim: proj_prim
-                                            .expect_atom("proj-prim constructor")?,
-                                    });
-                                }
                                 _ => {
                                     return error!(
                                         span,
-                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-index>])\n(sort <name> :internal-proof-names <congr> <congr-all> <trans> <sym> <normalize> <fiat> <proj> <proj-prim>)\n(sort <name> (<container sort> <argument sort>*))"
+                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-index>])\n(sort <name> (<container sort> <argument sort>*))"
                                     );
                                 }
                             }
@@ -581,7 +541,6 @@ impl Parser {
                             presort_and_args: None,
                             uf,
                             container_rebuild: None,
-                            proof_constructors,
                             unionable: true,
                         }]
                     }
@@ -1112,21 +1071,7 @@ impl Parser {
                     span,
                     name: name.expect_atom("table name")?,
                     file: file.expect_string("file name")?,
-                    proof_base: None,
                 }],
-                // `:internal-proof-base` survives a re-parse of the encoded
-                // program, which is where the loader reads it (see
-                // `EGraph::native_input`).
-                [name, file, base_kw, base]
-                    if base_kw.expect_atom("keyword")? == ":internal-proof-base" =>
-                {
-                    vec![Command::Input {
-                        span,
-                        name: name.expect_atom("table name")?,
-                        file: file.expect_string("file name")?,
-                        proof_base: Some(base.expect_uint("proof base")?),
-                    }]
-                }
                 _ => return error!(span, "usage: (input <table name> \"<file name>\")"),
             },
             "output" => match tail {
@@ -1773,84 +1718,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_function_hooks_preserve_unshared_proof_encoding() {
-        use std::sync::Mutex;
-
-        fn copy_sexp<'a>(sexp: &Sexp<'a>) -> Sexp<'a> {
-            match sexp {
-                Sexp::Literal(literal, span) => Sexp::Literal(literal.clone(), span.clone()),
-                Sexp::Atom(atom, span) => Sexp::Atom(atom.clone(), span.clone()),
-                Sexp::List(items, span) => {
-                    Sexp::List(items.iter().map(copy_sexp).collect(), span.clone())
-                }
-            }
-        }
-
-        fn lowered(force_legacy: bool) -> (Vec<(String, usize)>, String) {
-            let mut graph = EGraph::new_with_proofs();
-            graph
-                .parse_and_run_program(None, "(datatype E (A) (Pair E E))")
-                .unwrap();
-            let packed = graph.proof_state.proof_names.packed_prefix.clone();
-            if force_legacy {
-                graph.parser.add_expr_macro(Arc::new(SimpleMacro::new(
-                    "unused-parser-hook",
-                    |_, _, _| unreachable!("this hook is never called"),
-                )));
-            }
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let calls = seen.clone();
-            graph.parser.add_command_macro(Arc::new(SimpleMacro::new(
-                "function",
-                move |args, span, parser| {
-                    let (Sexp::Atom(name, _), Sexp::List(inputs, _)) = (&args[0], &args[1]) else {
-                        panic!("expected a generated function declaration");
-                    };
-                    calls.lock().unwrap().push((name.to_string(), inputs.len()));
-                    let form = Sexp::List(
-                        std::iter::once(Sexp::Atom("function".into(), span.clone()))
-                            .chain(args.iter().map(copy_sexp))
-                            .collect(),
-                        span,
-                    );
-                    // Delegate to the builtin parser, preserving its complete
-                    // state and restoring this observer even on a parse error.
-                    let observer = parser.commands.remove("function").unwrap();
-                    let result = parser.parse_command(&form);
-                    parser.commands.insert("function".into(), observer);
-                    result
-                },
-            )));
-            let commands = graph
-                .resolve_program(
-                    None,
-                    "(union (Pair (Pair (A) (A)) (Pair (A) (A)))
-                            (Pair (Pair (A) (A)) (A)))",
-                )
-                .unwrap();
-            let transcript = seen.lock().unwrap().clone();
-            assert!(
-                transcript.iter().any(|(name, _)| name.starts_with(&packed)),
-                "the fixture must exercise a new packed-proof declaration"
-            );
-            let rendered = commands
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            (transcript, rendered)
-        }
-
-        let actual = lowered(false);
-        let legacy = lowered(true);
-        assert_eq!(actual.0, legacy.0, "generated declaration callbacks");
-        assert_eq!(
-            actual.1, legacy.1,
-            "function hooks must retain legacy encoding"
-        );
-    }
-
-    #[test]
     fn streamed_fallback_macros_keep_owned_spans() {
         use std::sync::Mutex;
 
@@ -2330,7 +2197,6 @@ mod tests {
                 span: Span::Panic,
                 name: "f".into(),
                 file: file.into(),
-                proof_base: None,
             },
             Command::Output {
                 span: Span::Panic,

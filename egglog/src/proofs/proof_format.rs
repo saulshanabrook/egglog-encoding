@@ -3,9 +3,8 @@
 use crate::{
     Term, TermDag, TermId,
     ast::ResolvedNCommand,
-    proofs::proof_encoding_helpers::{EncodingNames, Skeleton},
     typechecking::PrimitiveValidator,
-    util::{HashMap, HashSet, IndexMap, IndexSet, SymbolGen},
+    util::{HashMap, HashSet, IndexMap, SymbolGen},
 };
 
 use egglog_ast::generic_ast::Literal;
@@ -15,11 +14,6 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-define_id!(
-    pub(super) RawProofId,
-    u32,
-    "An identifier for a proof in a RawProofStore"
-);
 define_id!(pub ProofId, u32, "An identifier for a proof in a ProofStore");
 
 impl fmt::Display for ProofId {
@@ -45,172 +39,48 @@ pub fn proof_term_to_string(dag: &TermDag, proof: TermId) -> String {
     buffer
 }
 
-/// A rule proof's columns, gathered across the chain of head proofs it is the
-/// last of.
-struct RuleColumns {
-    name: String,
-    /// One per premise the encoder recorded: the rule's written body facts, in
-    /// order, then a lookup per global the head mentions.
-    premises: Vec<TermId>,
-    /// One per subterm the head interned before this row's proof, in construction
-    /// order.
-    bridges: Vec<TermId>,
-    /// Which of the head's proofs the row asked about states, as an `i64` term
-    /// (see [`crate::proofs::proof_head`]); the rows further down the chain state
-    /// proofs from earlier in the head's walk.
-    column: TermId,
-}
-
-/// Raw proofs imported from the e-graph or assembled before lifting.
-pub(super) struct RawProofStore {
-    pub(super) term_dag: TermDag,
-    /// The proof constructor names, used to recognize each extracted proof
-    /// term's head by exact match (rather than substring guessing).
-    names: EncodingNames,
-    /// The proofs parsed so far, hash-consed: a [`RawProofId`] is an index into
-    /// it, and equal ids mean equal trees.
-    store: IndexSet<RawProof>,
-    term_to_proof: HashMap<TermId, RawProofId>,
-}
-
-impl RawProofStore {
-    /// Start a raw proof DAG using the encoded program's constructor names.
-    pub(super) fn new(names: &EncodingNames) -> Self {
-        Self {
-            term_dag: TermDag::default(),
-            names: names.clone(),
-            store: IndexSet::default(),
-            term_to_proof: HashMap::default(),
-        }
-    }
-
-    /// Import an extracted proof term, sharing previously parsed dependencies.
-    /// `term` must identify a valid encoded proof in this store's term DAG.
-    pub(super) fn parse(&mut self, term: TermId) -> RawProofId {
-        self.parse_nested_first(term);
-        self.parse_proof(term)
-    }
-
-    pub(super) fn get(&self, proof: RawProofId) -> &RawProof {
-        &self.store[proof.index()]
-    }
-
-    /// Stored raw operations, including Eval side conditions.
-    pub(super) fn proofs(&self) -> impl Iterator<Item = (RawProofId, &RawProof)> {
-        self.store
-            .iter()
-            .enumerate()
-            .map(|(i, proof)| (RawProofId::from_usize(i), proof))
-    }
-}
-
-/// Recorded evidence that can be lifted against the command history of the
-/// same e-graph. Later commands do not change its checking context.
+/// Proofs captured from an e-graph, with the source positions of the head
+/// conclusions they depend on. Later commands do not change what they prove.
 pub struct RecordedProofs {
     pub(super) program_len: usize,
-    pub(super) raw: RawProofStore,
-    pub(super) roots: Vec<RawProofId>,
-    pub(super) normalizers: HashMap<String, PrimitiveValidator>,
-    pub(super) value_heads: HashSet<String>,
+    pub(super) store: ProofStore,
+    pub(super) roots: Vec<ProofId>,
+    pub(super) conclusions: Vec<(ProofId, HeadConclusion)>,
 }
 
 impl fmt::Debug for RecordedProofs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordedProofs")
             .field("roots", &self.roots)
-            .field("steps", &self.raw.store.len())
+            .field("steps", &self.store.id_to_proof.n_ids())
             .finish_non_exhaustive()
     }
 }
 
 impl RecordedProofs {
-    /// The checking-program prefix against which these inputs were recorded.
+    /// The checking-program prefix against which these proofs were recorded.
     pub fn checking_program<'a>(&self, graph: &'a crate::EGraph) -> &'a [ResolvedNCommand] {
         &graph.proof_check_program[..self.program_len]
     }
 }
 
-/// Justifies a single grounded equality t1 = t2.
-/// Corresponds closely to the proof header in [`proof_encoding_helpers.rs`](crate::proofs::proof_encoding_helpers).
-/// Compared to [`Proof`], a [`RawProof`] leaves out the implicit [`Proposition`] being proven (in some cases) and
-/// leaves off the implicit rule substitution.
-/// Lifting to a [`Proof`] with [`ProofStore::lift`] fills in these details.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(super) enum RawProof {
-    /// Equalities added at the top level are justified by fiat.
-    Fiat(TermId, TermId),
-    /// A top-level `union`, named by which global action it is rather than by
-    /// its two endpoints: the action's index in the program being checked, and
-    /// whether the edge runs against that action's operand order. Lifting
-    /// evaluates the action to recover the equality, so the row stores no term.
-    FiatUnion(usize, bool),
-    /// A term a top-level action builds, named by where it is written rather
-    /// than by the term: which global action, and which node of it in
-    /// `action_exprs` order. States `t = t`; lifting evaluates that node.
-    FiatTerm(usize, usize),
-    /// Given a rule name and proofs for each premise, produces a proof of a
-    /// grounded equality from the head of the rule. The substitution is implicit —
-    /// in [`Justification::Rule`] it is explicit.
-    ///
-    /// The second list holds one *bridge* premise per subterm the head interned —
-    /// the view-row proof that says which e-class it landed in — in construction
-    /// order. The column names which proof of the head's lowering this is (see
-    /// [`crate::proofs::proof_head`]); lifting derives the equality from that
-    /// and the bridges, so the row stores no terms.
-    Rule(String, Vec<RawProofId>, Vec<RawProofId>, i64),
-    /// A term-free merge proof: given proofs `f(…, old) = f(…, old)` and
-    /// `f(…, new) = f(…, new)`, the index `idx` identifies which subexpression of the
-    /// merge body this justifies (a pre-order index over the body tree). The
-    /// conclusion is reconstructed during lifting by evaluating subexpression
-    /// `idx` on the premise outputs; the index distinguishes nested subexpressions
-    /// that share the same premises. Used by the FD custom-function view merge, which
-    /// runs without access to children.
-    MergeFnIdx(String, RawProofId, RawProofId, usize),
-    /// Like [`RawProof::MergeFnIdx`] but for the FD view row (no index). The conclusion
-    /// `f(children) = eval(whole merge body)` is reconstructed during lifting by
-    /// running the whole body on the two premise outputs. Used as the proof column of
-    /// every FD pair-valued view's `:merge`.
-    MergeFnRow(String, RawProofId, RawProofId),
-    Trans(RawProofId, RawProofId),
-    Sym(RawProofId),
-    /// given a proof that t1 = f(..., ci, ...)
-    /// and the child index i of ci in the term f(..., ci, ...)
-    /// and a proof that ci = c2,
-    /// produces a justification that t1 = f(..., c2, ...)
-    Congr(RawProofId, usize, RawProofId),
-    /// Given a proof that `t1 = c` and a child proof `a = b`, produces a
-    /// justification that `t1 = c'` where every child of `c` equal to `a` is
-    /// replaced by `b`. Minted by container rebuilds, which see elements in
-    /// value order rather than the term form's canonical child order.
-    /// Desugared by [`ProofStore::lift`] into positional
-    /// [`Justification::Congr`] steps computed against the actual term.
-    CongrAll(RawProofId, RawProofId),
-    /// given a proof that t1 = f(..., ci, ...) and the child index i,
-    /// produces a justification that ci = ci.
-    Proj(RawProofId, usize),
-    /// A rule body read an element out of a container with a primitive: the
-    /// rule, the call's index in that rule's body, and a proof per argument.
-    /// Justifies that the element equals itself.
-    ///
-    /// The call is named by where it sits rather than by the primitive's name,
-    /// which would not pin down a validator since primitives are overloaded.
-    /// [`ProofStore::lift`] runs that validator on the argument terms and
-    /// desugars this into one or more [`RawProof::Proj`] steps along the path to
-    /// the result.
-    ProjPrim(String, usize, Vec<RawProofId>),
-    /// Given a proof that `t1 = c` for a container term `c`, produces a proof of
-    /// `t1 = normalize(c)` — the container's canonicalization (reorder/dedup/
-    /// merge), which a structural `Congr` chain can't express.
-    ContainerNormalize(RawProofId),
-    /// Marks the proof of a container side condition (a container-producing
-    /// primitive applied in a rule body). It carries nothing: the side condition
-    /// is re-evaluated against the rule body when checked (see
-    /// `check_side_condition`), so the proof needs no term.
-    Eval,
+/// Where a source head states a conclusion: a column of the head's replay
+/// (see [`crate::proofs::proof_head`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum HeadConclusion {
+    /// A column of a top-level action, by the action's index. `union` gives
+    /// the operand order of a `union`'s conclusion.
+    Action {
+        action: usize,
+        column: usize,
+        union: Option<bool>,
+    },
+    /// A column of the head of the rule the proof names.
+    Rule { column: usize },
 }
 
 /// A [`ProofStore`] is similar to a [`TermDag`].
-/// It's a hash-consed arena enabling proofs to share sub-proofs.
+/// It's an arena in which proofs name their sub-proofs by ID, so they can share them.
 /// We refer to proofs with a [`ProofId`] which is an index into the store, used with [`ProofStore::get`] to retrieve the proof.
 #[derive(Clone)]
 pub struct ProofStore {
@@ -279,10 +149,7 @@ pub struct Proof {
 /// Some justifications are axioms of egglog, like Sym, Trans, and Congr.
 /// Other justifications are based on user input, like Fiat, Rule, and MergeFn.
 ///
-/// Compared to the crate-internal `RawProof`, a [`Justification`] is always paired with the
-/// [`Proposition`] being proven (in a [`Proof`]).
-/// Additionally, [`Justification::Rule`] includes the explicit substitution mapping variable names to terms,
-/// while `RawProof::Rule` leaves this implicit.
+/// A [`Justification`] is always paired with the [`Proposition`] being proven (in a [`Proof`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Justification {
     /// Equalities added at the top level are justified by fiat.
@@ -398,334 +265,6 @@ impl Hash for Justification {
             }
             _ => {}
         }
-    }
-}
-
-/// The [`RawProof`] a constructor states, over its arguments and its
-/// already-parsed nested proofs.
-type BuildProof = fn(&RawProofStore, &[TermId], &[RawProofId]) -> RawProof;
-
-/// How one proof constructor is read: how many arguments it takes, which of
-/// them are nested proofs — in the order they are parsed — and what proof it
-/// states over them. The rule and packed-row constructors are variadic and are
-/// not described here; both readers special-case them.
-struct ProofShape {
-    arity: usize,
-    children: &'static [usize],
-    build: BuildProof,
-}
-
-impl RawProofStore {
-    /// Decode an extracted proof term as a [`RawProof`].
-    pub(crate) fn from_extracted(
-        encoding_names: &EncodingNames,
-        term_dag: TermDag,
-        term: TermId,
-    ) -> (Self, RawProofId) {
-        let mut store = RawProofStore {
-            term_dag: term_dag.clone(),
-            names: encoding_names.clone(),
-            store: IndexSet::default(),
-            term_to_proof: HashMap::default(),
-        };
-        store.parse_nested_first(term);
-        let parsed = store.parse_proof(term);
-        (store, parsed)
-    }
-
-    /// Parse the proofs nested in `term_id` deepest first, on an explicit stack,
-    /// visiting them in the order [`Self::parse_proof`] would. It then finds each
-    /// one already parsed, so a deep proof does not need a deep call stack.
-    fn parse_nested_first(&mut self, term_id: TermId) {
-        // `false` means the term's nested proofs still have to be pushed.
-        let mut stack = vec![(term_id, false)];
-        let mut seen: HashSet<TermId> = HashSet::default();
-        while let Some((id, nested_pushed)) = stack.pop() {
-            if nested_pushed {
-                self.parse_proof(id);
-                continue;
-            }
-            if self.term_to_proof.contains_key(&id) || !seen.insert(id) {
-                continue;
-            }
-            stack.push((id, true));
-            // Reversed, so popping visits them in `parse_proof_inner`'s order.
-            stack.extend(
-                self.nested_proofs(id)
-                    .into_iter()
-                    .rev()
-                    .map(|nested| (nested, false)),
-            );
-        }
-    }
-
-    /// The proof terms [`Self::parse_proof_inner`] recurses into, in order. A
-    /// malformed term reports none, leaving the diagnostic to the parse itself.
-    fn nested_proofs(&self, term_id: TermId) -> Vec<TermId> {
-        let Term::App(head, args) = self.term_dag.get(term_id) else {
-            return vec![];
-        };
-        let names = &self.names;
-        if names.fused_rule_arity(head).is_some() || *head == names.rule_link_constructor {
-            let RuleColumns {
-                premises, bridges, ..
-            } = self.rule_columns(term_id);
-            return premises.into_iter().chain(bridges).collect();
-        }
-        if let Some(columns) = names.packed_proof_columns(head)
-            && args.len() == columns + 1
-        {
-            return args[1..].to_vec();
-        }
-        if let Some(arity) = names.proj_prim_args(head)
-            && args.len() == arity + 2
-        {
-            return args[2..].to_vec();
-        }
-        self.shape(head)
-            .filter(|shape| shape.arity == args.len())
-            .map_or(vec![], |shape| {
-                shape.children.iter().map(|&at| args[at]).collect()
-            })
-    }
-
-    /// How the proof constructor `head` names is read, or `None` when `head`
-    /// names none.
-    fn shape(&self, head: &str) -> Option<ProofShape> {
-        let names = &self.names;
-        let shape = |arity, children: &'static [usize], build: BuildProof| {
-            Some(ProofShape {
-                arity,
-                children,
-                build,
-            })
-        };
-        if head == names.fiat_term_constructor {
-            shape(2, &[], |store, args, _| {
-                RawProof::FiatTerm(store.parse_index(args[0]), store.parse_index(args[1]))
-            })
-        } else if head == names.fiat_union_constructor {
-            shape(2, &[], |store, args, _| {
-                RawProof::FiatUnion(store.parse_index(args[0]), store.parse_index(args[1]) != 0)
-            })
-        } else if names.is_fiat(head) {
-            shape(2, &[], |_, args, _| RawProof::Fiat(args[0], args[1]))
-        } else if head == names.merge_fn_idx_constructor {
-            shape(4, &[1, 2], |store, args, kids| {
-                let function = store.parse_string(args[0]);
-                RawProof::MergeFnIdx(function, kids[0], kids[1], store.parse_index(args[3]))
-            })
-        } else if head == names.merge_fn_row_constructor {
-            shape(3, &[1, 2], |store, args, kids| {
-                RawProof::MergeFnRow(store.parse_string(args[0]), kids[0], kids[1])
-            })
-        } else if head == names.eq_trans_constructor {
-            shape(2, &[0, 1], |_, _, kids| RawProof::Trans(kids[0], kids[1]))
-        } else if head == names.eq_sym_constructor {
-            shape(1, &[0], |_, _, kids| RawProof::Sym(kids[0]))
-        } else if head == names.container_normalize_constructor {
-            shape(1, &[0], |_, _, kids| RawProof::ContainerNormalize(kids[0]))
-        } else if head == names.congr_constructor {
-            shape(3, &[0, 2], |store, args, kids| {
-                RawProof::Congr(kids[0], store.parse_index(args[1]), kids[1])
-            })
-        } else if head == names.congr_all_constructor {
-            shape(2, &[0, 1], |_, _, kids| {
-                RawProof::CongrAll(kids[0], kids[1])
-            })
-        } else if head == names.proj_constructor {
-            shape(2, &[0], |store, args, kids| {
-                RawProof::Proj(kids[0], store.parse_index(args[1]))
-            })
-        } else if head == names.eval_constructor {
-            shape(0, &[], |_, _, _| RawProof::Eval)
-        } else {
-            None
-        }
-    }
-
-    /// Read a rule proof's columns, walking the chain of links a head adds one of
-    /// per proof it composes.
-    ///
-    /// The premises and the bridges are told apart structurally rather than by
-    /// counting: the row ending the chain carries every premise inline, and each
-    /// link adds exactly one bridge. The column returned is the outermost row's,
-    /// read at the index that row's own asserted arity fixes.
-    fn rule_columns(&self, term_id: TermId) -> RuleColumns {
-        let mut bridges = vec![];
-        let mut column = None;
-        let mut cell = term_id;
-        loop {
-            let Term::App(head, args) = self.term_dag.get(cell) else {
-                panic!("expected a rule proof term. Proof parsing assumes valid proofs.");
-            };
-            if *head == self.names.rule_link_constructor {
-                assert!(args.len() == 3, "{head} should have 3 args");
-                column.get_or_insert(args[2]);
-                bridges.push(args[1]);
-                cell = args[0];
-                continue;
-            }
-            let Some(arity) = self.names.fused_rule_arity(head) else {
-                panic!(
-                    "expected a rule proof constructor, got {head}. Proof parsing assumes valid proofs."
-                );
-            };
-            assert!(
-                args.len() == arity + 2,
-                "{head} should have {} args",
-                arity + 2
-            );
-            // Recorded newest first, since a subterm's view-row proof is only
-            // readable once the subterm is interned.
-            bridges.reverse();
-            return RuleColumns {
-                name: self.parse_string(args[0]),
-                premises: args[1..arity + 1].to_vec(),
-                bridges,
-                column: *column.get_or_insert(args[arity + 1]),
-            };
-        }
-    }
-
-    fn parse_proof(&mut self, term_id: TermId) -> RawProofId {
-        if let Some(&proof_id) = self.term_to_proof.get(&term_id) {
-            return proof_id;
-        }
-
-        let proof_id = self.parse_proof_inner(term_id);
-        self.term_to_proof.insert(term_id, proof_id);
-        proof_id
-    }
-
-    /// [`Self::parse_proof`] for one of the term's own nested proofs, which
-    /// [`Self::parse_nested_first`] has already parsed. A child that pre-pass
-    /// misses recurses from here instead, at the call depth it exists to avoid.
-    fn child_proof(&mut self, term_id: TermId) -> RawProofId {
-        debug_assert!(
-            self.term_to_proof.contains_key(&term_id),
-            "proof child {term_id:?} was not visited before its parent"
-        );
-        self.parse_proof(term_id)
-    }
-
-    /// The composition `skeleton` states, over the proof columns `columns` of a
-    /// packed row.
-    fn instantiate(&mut self, skeleton: &Skeleton, columns: &[TermId]) -> RawProofId {
-        let proof = match skeleton {
-            Skeleton::Leaf(column) => return self.child_proof(columns[*column]),
-            Skeleton::Sym(inner) => RawProof::Sym(self.instantiate(inner, columns)),
-            Skeleton::Trans(left, right) => {
-                let left = self.instantiate(left, columns);
-                RawProof::Trans(left, self.instantiate(right, columns))
-            }
-            Skeleton::Congr(base, child, step) => {
-                let base = self.instantiate(base, columns);
-                RawProof::Congr(base, *child, self.instantiate(step, columns))
-            }
-            Skeleton::Proj(base, child) => RawProof::Proj(self.instantiate(base, columns), *child),
-        };
-        self.add_proof(proof)
-    }
-
-    fn parse_proof_inner(&mut self, term_id: TermId) -> RawProofId {
-        let term = self.term_dag.get(term_id).clone();
-        let Term::App(head, args) = term else {
-            panic!(
-                "Expected proof term to be an app, got {term:?}. Proof parsing assumes valid proofs."
-            );
-        };
-
-        if let Some(columns) = self.names.packed_proof_columns(&head) {
-            assert!(
-                args.len() == columns + 1,
-                "{head} should have {} args",
-                columns + 1
-            );
-            let spelling = self.parse_string(args[0]);
-            let skeleton = Skeleton::from_spelling(&spelling)
-                .filter(|skeleton| skeleton.width() <= columns)
-                .unwrap_or_else(|| {
-                    panic!("{spelling} is not a composition over {head}'s {columns} columns")
-                });
-            return self.instantiate(&skeleton, &args[1..]);
-        }
-
-        if let Some(arity) = self.names.proj_prim_args(&head) {
-            assert!(
-                args.len() == arity + 2,
-                "{head} should have {} args",
-                arity + 2
-            );
-            let rule = self.parse_string(args[0]);
-            let index = self.parse_index(args[1]);
-            let arg_proofs = args[2..].iter().map(|arg| self.child_proof(*arg)).collect();
-            return self.add_proof(RawProof::ProjPrim(rule, index, arg_proofs));
-        }
-
-        if self.names.fused_rule_arity(&head).is_some() || head == self.names.rule_link_constructor
-        {
-            let RuleColumns {
-                name,
-                premises,
-                bridges,
-                column,
-            } = self.rule_columns(term_id);
-            let premises = premises.iter().map(|arg| self.child_proof(*arg)).collect();
-            let bridges = bridges.iter().map(|arg| self.child_proof(*arg)).collect();
-            let column = self.parse_int(column);
-            return self.add_proof(RawProof::Rule(name, premises, bridges, column));
-        }
-
-        let shape = self.shape(&head).unwrap_or_else(|| {
-            panic!("Unrecognized proof term head: {head}. Proof parsing assumes valid proofs.")
-        });
-        assert!(
-            args.len() == shape.arity,
-            "{head} should have {} args",
-            shape.arity
-        );
-        let children: Vec<RawProofId> = shape
-            .children
-            .iter()
-            .map(|&at| self.child_proof(args[at]))
-            .collect();
-        let proof = (shape.build)(self, &args, &children);
-
-        self.add_proof(proof)
-    }
-
-    fn parse_string(&self, term_id: TermId) -> String {
-        match self.term_dag.get(term_id) {
-            Term::Lit(Literal::String(s)) => s.clone(),
-            other => panic!(
-                "expected string literal in proof term, got {other:?}. Proof parsing expects valid proofs."
-            ),
-        }
-    }
-
-    fn parse_index(&self, term_id: TermId) -> usize {
-        match self.term_dag.get(term_id) {
-            Term::Lit(Literal::Int(i)) if *i >= 0 => *i as usize,
-            other => {
-                panic!("expected non-negative integer literal for congruence index, got {other:?}")
-            }
-        }
-    }
-
-    fn parse_int(&self, term_id: TermId) -> i64 {
-        match self.term_dag.get(term_id) {
-            Term::Lit(Literal::Int(i)) => *i,
-            other => panic!("expected integer literal in proof term, got {other:?}"),
-        }
-    }
-
-    pub(super) fn add_proof(&mut self, proof: RawProof) -> RawProofId {
-        if let Some(id) = self.store.get_index_of(&proof) {
-            return RawProofId::from_usize(id);
-        }
-        self.store.insert(proof);
-        RawProofId::from_usize(self.store.len() - 1)
     }
 }
 
@@ -992,533 +531,28 @@ impl Proof {
     }
 }
 
-/// A packed row unpacks to exactly the composition its skeleton states. The
-/// compositions below are written out by hand rather than generated, so they are
-/// an oracle rather than a second copy of the instantiation.
-///
-/// [`RawProofStore::add_proof`] hash-conses, so the unpacked row and the
-/// hand-written chain land on the same [`RawProofId`] exactly when they are the
-/// same tree, which is where `assert_agree` compares them.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::{
-        proof_encoding_rebuild::rebuild_skeleton,
-        proof_lifting::{ProofBuilder, ProofLifter, Synthesis},
-    };
-    use crate::util::SymbolGen;
-
-    /// One firing of a rebuild rule over a four-child view row, as the proofs
-    /// the rule packs: the row proof `e_old = f(old0 old1 old2 old3)`, a step
-    /// per child column (column 3's is reflexive — that column did not move),
-    /// and the e-class's own move `e_old = e_new`.
-    struct RebuildFiring {
-        raw: RawProofStore,
-        row: TermId,
-        /// `old_j = new_j`, per column.
-        steps: Vec<TermId>,
-        /// `e_old = e_new`.
-        eclass: TermId,
-        old: Vec<TermId>,
-        /// Each column's canonical form; column 3's is its old one.
-        new: Vec<TermId>,
-        e_old: TermId,
-        e_new: TermId,
-    }
-
-    impl RebuildFiring {
-        fn new() -> RebuildFiring {
-            let mut raw = empty_store();
-            let leaf = |raw: &mut RawProofStore, name: String| raw.term_dag.app(name, vec![]);
-            let old: Vec<TermId> = (0..4).map(|j| leaf(&mut raw, format!("old{j}"))).collect();
-            let new: Vec<TermId> = (0..4)
-                .map(|j| match j {
-                    3 => old[3],
-                    _ => leaf(&mut raw, format!("new{j}")),
-                })
-                .collect();
-            let e_old = leaf(&mut raw, "e_old".to_string());
-            let e_new = leaf(&mut raw, "e_new".to_string());
-
-            let row_term = raw.term_dag.app("f".to_string(), old.clone());
-            let row = fiat_term(&mut raw, e_old, row_term);
-            let steps = (0..4)
-                .map(|j| fiat_term(&mut raw, old[j], new[j]))
-                .collect();
-            let eclass = fiat_term(&mut raw, e_old, e_new);
-            RebuildFiring {
-                raw,
-                row,
-                steps,
-                eclass,
-                old,
-                new,
-                e_old,
-                e_new,
-            }
-        }
-
-        /// The proposition `lhs = f(children)`.
-        fn concludes(&mut self, lhs: TermId, children: Vec<TermId>) -> Proposition {
-            let rhs = self.raw.term_dag.app("f".to_string(), children);
-            Proposition::new(lhs, rhs)
-        }
-
-        /// The proof of one of this firing's columns.
-        fn proof(&mut self, column: TermId) -> RawProofId {
-            self.raw.parse_proof(column)
-        }
-
-        /// [`assert_agree`] over this firing's store.
-        fn assert_agree(&self, packed: RawProofId, chain: RawProofId, expected: &Proposition) {
-            assert_agree(&self.raw, packed, chain, expected);
-        }
-    }
-
-    /// Require that the unpacked row `packed` is the same tree as the chain it
-    /// packs, and that the chain proves `expected`.
-    fn assert_agree(
-        raw: &RawProofStore,
-        packed: RawProofId,
-        chain: RawProofId,
-        expected: &Proposition,
-    ) {
-        let mut store =
-            ProofStore::new(raw.term_dag.clone(), HashMap::default(), HashSet::default());
-        let prog = vec![];
-        let globals = HashMap::default();
-        let mut proof_ids = DenseIdMap::new();
-        let mut lifting = ProofLifter::new(&prog, &globals, raw, &mut proof_ids);
-        let mut synthesis = Synthesis::default();
-        let mut lift = |id| {
-            let lifted = lifting.proof(
-                &mut ProofBuilder {
-                    store: &mut store,
-                    synthesis: &mut synthesis,
-                },
-                id,
-            );
-            store.simplify(lifted)
-        };
-        let (packed_proof, chain_proof) = (lift(packed), lift(chain));
-        assert_eq!(store.get(chain_proof).proposition(), expected);
-        assert_eq!(
-            packed,
-            chain,
-            "the unpacked row\n{}\nis not the composition it packs\n{}",
-            store.proof_to_string(packed_proof),
-            store.proof_to_string(chain_proof),
-        );
-    }
-
-    /// A leaf proof of `lhs = rhs`, spelled the way an extracted `Fiat` row is.
-    fn fiat_term(raw: &mut RawProofStore, lhs: TermId, rhs: TermId) -> TermId {
-        let head = raw.names.fiat("Sort");
-        raw.term_dag.app(head, vec![lhs, rhs])
-    }
-
-    /// A reflexive `Fiat` row over a nullary term, as an extracted proof term.
-    fn leaf_proof_term(raw: &mut RawProofStore, name: &str) -> TermId {
-        let value = raw.term_dag.app(name.to_string(), vec![]);
-        fiat_term(raw, value, value)
-    }
-
-    /// An empty store whose names are the ones a packed row is spelled with.
-    fn empty_store() -> RawProofStore {
-        RawProofStore {
-            term_dag: TermDag::default(),
-            names: EncodingNames::new(&mut SymbolGen::new("test".to_string())),
-            store: IndexSet::default(),
-            term_to_proof: HashMap::default(),
-        }
-    }
-
-    /// A packed row over `columns`, as the extracted term of the constructor
-    /// carrying `skeleton`.
-    fn packed_term(raw: &mut RawProofStore, skeleton: &Skeleton, columns: Vec<TermId>) -> TermId {
-        assert!(
-            skeleton.width() <= columns.len(),
-            "one term per column the skeleton names"
-        );
-        let head = raw.names.packed_proof(columns.len());
-        let spelling = raw.term_dag.lit(Literal::String(skeleton.spelling()));
-        let args = std::iter::once(spelling).chain(columns).collect();
-        raw.term_dag.app(head, args)
-    }
-
-    /// Parse one packed row and its nested proofs.
-    fn parse(raw: &mut RawProofStore, term: TermId) -> RawProofId {
-        raw.parse_nested_first(term);
-        raw.parse_proof(term)
-    }
-
-    /// A rebuild row's columns: the row proof, then each canonicalized column's
-    /// step proof, then the e-class's own step when it has one.
-    fn rebuild_columns(
-        row: TermId,
-        steps: &[(usize, TermId)],
-        eclass: Option<TermId>,
-    ) -> Vec<TermId> {
-        let mut columns = vec![row];
-        columns.extend(steps.iter().map(|&(_, step)| step));
-        columns.extend(eclass);
-        columns
-    }
-
-    /// One rebuild row, packed and parsed.
-    fn rebuild(
-        raw: &mut RawProofStore,
-        row: TermId,
-        steps: &[(usize, TermId)],
-        eclass: Option<TermId>,
-    ) -> RawProofId {
-        let children: Vec<usize> = steps.iter().map(|&(child, _)| child).collect();
-        let skeleton = rebuild_skeleton(&children, eclass.is_some());
-        let columns = rebuild_columns(row, steps, eclass);
-        let term = packed_term(raw, &skeleton, columns);
-        parse(raw, term)
-    }
-
-    /// Columns 0 and 2 move, and so does the e-class; column 3's step is
-    /// reflexive.
-    #[test]
-    fn rebuild_unpacks_to_the_chain_it_packs() {
-        let mut firing = RebuildFiring::new();
-        let (row, eclass) = (firing.row, firing.eclass);
-        let steps = firing.steps.clone();
-        let packed = rebuild(
-            &mut firing.raw,
-            row,
-            &[(0, steps[0]), (2, steps[2]), (3, steps[3])],
-            Some(eclass),
-        );
-
-        let row = firing.proof(row);
-        let (step0, step2, step3) = (
-            firing.proof(steps[0]),
-            firing.proof(steps[2]),
-            firing.proof(steps[3]),
-        );
-        let eclass = firing.proof(eclass);
-        let at_0 = firing.raw.add_proof(RawProof::Congr(row, 0, step0));
-        let at_2 = firing.raw.add_proof(RawProof::Congr(at_0, 2, step2));
-        let at_3 = firing.raw.add_proof(RawProof::Congr(at_2, 3, step3));
-        let back = firing.raw.add_proof(RawProof::Sym(eclass));
-        let chain = firing.raw.add_proof(RawProof::Trans(back, at_3));
-
-        let children = vec![firing.new[0], firing.old[1], firing.new[2], firing.old[3]];
-        let expected = firing.concludes(firing.e_new, children);
-        firing.assert_agree(packed, chain, &expected);
-    }
-
-    /// A view whose output is not an e-class: only child columns move.
-    #[test]
-    fn rebuild_without_an_eclass_step_unpacks_to_the_chain() {
-        let mut firing = RebuildFiring::new();
-        let row = firing.row;
-        let steps = firing.steps.clone();
-        let packed = rebuild(&mut firing.raw, row, &[(1, steps[1]), (3, steps[3])], None);
-
-        let row = firing.proof(row);
-        let (step1, step3) = (firing.proof(steps[1]), firing.proof(steps[3]));
-        let at_1 = firing.raw.add_proof(RawProof::Congr(row, 1, step1));
-        let chain = firing.raw.add_proof(RawProof::Congr(at_1, 3, step3));
-
-        let children = vec![firing.old[0], firing.new[1], firing.old[2], firing.old[3]];
-        let expected = firing.concludes(firing.e_old, children);
-        firing.assert_agree(packed, chain, &expected);
-    }
-
-    /// Only the e-class moved, so the fold contributes nothing.
-    #[test]
-    fn rebuild_with_no_child_steps_unpacks_to_the_chain() {
-        let mut firing = RebuildFiring::new();
-        let (row, eclass) = (firing.row, firing.eclass);
-        let packed = rebuild(&mut firing.raw, row, &[], Some(eclass));
-
-        let row = firing.proof(row);
-        let eclass = firing.proof(eclass);
-        let back = firing.raw.add_proof(RawProof::Sym(eclass));
-        let chain = firing.raw.add_proof(RawProof::Trans(back, row));
-
-        let children = firing.old.clone();
-        let expected = firing.concludes(firing.e_new, children);
-        firing.assert_agree(packed, chain, &expected);
-    }
-
-    /// A rebuild lays out a column per canonicalizable column and then drops
-    /// the steps that proved nothing, so the row carries columns its spelling
-    /// never names.
-    #[test]
-    fn rebuild_reads_only_the_columns_its_spelling_names() {
-        let mut firing = RebuildFiring::new();
-        let (row, eclass) = (firing.row, firing.eclass);
-        let steps = firing.steps.clone();
-        // Columns 0 and 2 are laid out; column 2's step and the e-class's turn
-        // out to be reflexive, so the spelling drops columns 2 and 3.
-        let narrowed = rebuild_skeleton(&[0, 2], true)
-            .without_column(2)
-            .and_then(|skeleton| skeleton.without_column(3))
-            .expect("the row proof still stands");
-        let columns = rebuild_columns(row, &[(0, steps[0]), (2, steps[2])], Some(eclass));
-        let term = packed_term(&mut firing.raw, &narrowed, columns);
-        let packed = parse(&mut firing.raw, term);
-
-        let row = firing.proof(row);
-        let step0 = firing.proof(steps[0]);
-        let chain = firing.raw.add_proof(RawProof::Congr(row, 0, step0));
-
-        let children = vec![firing.new[0], firing.old[1], firing.old[2], firing.old[3]];
-        let expected = firing.concludes(firing.e_old, children);
-        firing.assert_agree(packed, chain, &expected);
-    }
-
-    /// The columns a narrowed spelling names need not be contiguous: a column
-    /// dropped from the middle leaves the later ones where they were, since the
-    /// row still carries it.
-    #[test]
-    fn rebuild_narrows_to_a_gap_in_its_columns() {
-        let mut firing = RebuildFiring::new();
-        let (row, eclass) = (firing.row, firing.eclass);
-        let steps = firing.steps.clone();
-        // Children 0 and 2 are laid out at columns 1 and 2; child 0's step turns
-        // out to be reflexive, so the spelling names columns 0, 2 and 3 but not 1.
-        let narrowed = rebuild_skeleton(&[0, 2], true)
-            .without_column(1)
-            .expect("the row proof still stands");
-        assert_eq!(narrowed.spelling(), "trans_sym_p3_congr_p0_2_p2");
-        let columns = rebuild_columns(row, &[(0, steps[0]), (2, steps[2])], Some(eclass));
-        let term = packed_term(&mut firing.raw, &narrowed, columns);
-        let packed = parse(&mut firing.raw, term);
-
-        let row = firing.proof(row);
-        let step2 = firing.proof(steps[2]);
-        let eclass = firing.proof(eclass);
-        let congr = firing.raw.add_proof(RawProof::Congr(row, 2, step2));
-        let back = firing.raw.add_proof(RawProof::Sym(eclass));
-        let chain = firing.raw.add_proof(RawProof::Trans(back, congr));
-
-        let children = vec![firing.old[0], firing.old[1], firing.new[2], firing.old[3]];
-        let expected = firing.concludes(firing.e_new, children);
-        firing.assert_agree(packed, chain, &expected);
-    }
+    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
 
     /// A step that names a child it does not start at is rejected rather than
     /// minting a proof of an equality nothing established.
     #[test]
     #[should_panic(expected = "congruence step 1 does not start at that child")]
-    fn a_rebuild_step_at_the_wrong_child_is_rejected() {
-        let mut firing = RebuildFiring::new();
-        let (row, steps) = (firing.row, firing.steps.clone());
-        let packed = rebuild(&mut firing.raw, row, &[(1, steps[0])], None);
-        let mut store = ProofStore::new(
-            firing.raw.term_dag.clone(),
-            HashMap::default(),
-            HashSet::default(),
-        );
-        let mut proof_ids = DenseIdMap::new();
+    fn a_congruence_step_at_the_wrong_child_is_rejected() {
+        let mut dag = TermDag::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| dag.app(name.to_string(), vec![]));
+        let app = dag.app("f".to_string(), vec![a, b]);
+        let mut store = ProofStore::new(dag, HashMap::default(), HashSet::default());
         let mut synthesis = Synthesis::default();
-        ProofLifter::new(&[], &HashMap::default(), &firing.raw, &mut proof_ids).proof(
-            &mut ProofBuilder {
-                store: &mut store,
-                synthesis: &mut synthesis,
-            },
-            packed,
-        );
-    }
-
-    /// Every column of the row is a proof, including the e-class's past the last
-    /// step. A proof `nested_proofs` misses is still parsed, but by
-    /// `parse_proof`'s recursion rather than by `parse_nested_first`'s heap
-    /// stack, so a deep chain through it overflows.
-    #[test]
-    fn a_rebuild_rows_nested_proofs_are_its_row_and_its_steps() {
-        let mut raw = empty_store();
-        let row = leaf_proof_term(&mut raw, "row");
-        let first = leaf_proof_term(&mut raw, "first");
-        let second = leaf_proof_term(&mut raw, "second");
-        let eclass = leaf_proof_term(&mut raw, "eclass");
-        let steps = [(0, first), (2, second)];
-        for (with_eclass, expected) in [
-            (None, vec![row, first, second]),
-            (Some(eclass), vec![row, first, second, eclass]),
-        ] {
-            let skeleton = rebuild_skeleton(&[0, 2], with_eclass.is_some());
-            let columns = rebuild_columns(row, &steps, with_eclass);
-            let term = packed_term(&mut raw, &skeleton, columns);
-            assert_eq!(
-                raw.nested_proofs(term),
-                expected,
-                "a rebuild row nests its row proof, its step proofs and its e-class proof"
-            );
-        }
-    }
-
-    /// A chain of rebuilds parses without recursing per link, on a stack far
-    /// too small to hold one frame per link — through either proof field a link
-    /// can chain on.
-    #[test]
-    fn a_deep_rebuild_chain_parses_without_a_deep_stack() {
-        for through_eclass in [false, true] {
-            std::thread::Builder::new()
-                .stack_size(512 * 1024)
-                .spawn(move || {
-                    let mut raw = empty_store();
-                    let step = leaf_proof_term(&mut raw, "step");
-                    let leaf = leaf_proof_term(&mut raw, "row");
-                    let skeleton = rebuild_skeleton(&[0], through_eclass);
-                    let mut chain = leaf;
-                    for _ in 0..50_000 {
-                        let (row, eclass) = if through_eclass {
-                            (leaf, Some(chain))
-                        } else {
-                            (chain, None)
-                        };
-                        let columns = rebuild_columns(row, &[(0, step)], eclass);
-                        chain = packed_term(&mut raw, &skeleton, columns);
-                    }
-                    RawProofStore::from_extracted(&raw.names, raw.term_dag.clone(), chain);
-                })
-                .expect("spawn")
-                .join()
-                .expect("a deep rebuild chain should parse");
-        }
-    }
-
-    /// The two compositions a merge collision packs, by which endpoint its two
-    /// carried proofs share: the larger side's is column 0 and the smaller
-    /// side's column 1, and whichever points the wrong way is reversed.
-    fn displaced_skeletons() -> [Skeleton; 2] {
-        [
-            Skeleton::Leaf(0).sym().trans(Skeleton::Leaf(1)),
-            Skeleton::Leaf(0).trans(Skeleton::Leaf(1).sym()),
-        ]
-    }
-
-    /// One merge collision under `skeleton`: the larger side's carried proof,
-    /// the smaller side's, and the `hi = lo` the displaced edge has to state.
-    fn collision(raw: &mut RawProofStore, skeleton: &Skeleton) -> (TermId, TermId, Proposition) {
-        let leaf = |raw: &mut RawProofStore, name: &str| raw.term_dag.app(name.into(), vec![]);
-        let hi_term = leaf(raw, "hi");
-        let lo_term = leaf(raw, "lo");
-        let shared_term = leaf(raw, "shared");
-        // The skeleton reverses whichever side does not already run `hi -> lo`.
-        let shared_on_the_left =
-            matches!(skeleton, Skeleton::Trans(left, _) if matches!(**left, Skeleton::Sym(_)));
-        let (hi, lo) = if shared_on_the_left {
-            (
-                fiat_term(raw, shared_term, hi_term),
-                fiat_term(raw, shared_term, lo_term),
-            )
-        } else {
-            (
-                fiat_term(raw, hi_term, shared_term),
-                fiat_term(raw, lo_term, shared_term),
-            )
+        let mut proofs = ProofBuilder {
+            store: &mut store,
+            synthesis: &mut synthesis,
         };
-        (hi, lo, Proposition::new(hi_term, lo_term))
-    }
-
-    /// Either way the carried proofs point, the row unpacks to the `Sym` + `Trans`
-    /// pair it packs, proving that the displaced side equals the kept one.
-    #[test]
-    fn displaced_unpacks_to_the_pair_it_packs() {
-        for skeleton in displaced_skeletons() {
-            let mut raw = empty_store();
-            let (hi, lo, expected) = collision(&mut raw, &skeleton);
-            let term = packed_term(&mut raw, &skeleton, vec![hi, lo]);
-            let displaced = parse(&mut raw, term);
-            let (hi, lo) = (raw.parse_proof(hi), raw.parse_proof(lo));
-            let pair = match &skeleton {
-                Skeleton::Trans(left, _) if matches!(**left, Skeleton::Sym(_)) => {
-                    let back = raw.add_proof(RawProof::Sym(hi));
-                    raw.add_proof(RawProof::Trans(back, lo))
-                }
-                _ => {
-                    let back = raw.add_proof(RawProof::Sym(lo));
-                    raw.add_proof(RawProof::Trans(hi, back))
-                }
-            };
-            assert_agree(&raw, displaced, pair, &expected);
-        }
-    }
-
-    /// Both carried proofs nest, so neither is left to `parse_proof`'s recursion
-    /// (see [`a_rebuild_rows_nested_proofs_are_its_row_and_its_steps`]).
-    #[test]
-    fn a_displaced_rows_nested_proofs_are_its_two_carried_proofs() {
-        let mut raw = empty_store();
-        let hi = leaf_proof_term(&mut raw, "hi");
-        let lo = leaf_proof_term(&mut raw, "lo");
-        for skeleton in displaced_skeletons() {
-            let term = packed_term(&mut raw, &skeleton, vec![hi, lo]);
-            assert_eq!(
-                raw.nested_proofs(term),
-                vec![hi, lo],
-                "a displaced row nests both carried proofs"
-            );
-        }
-    }
-
-    /// A chain of displaced edges — one collision's proof carried into the next —
-    /// parses without recursing per link, on a stack far too small to hold one
-    /// frame per link, through either carried proof.
-    #[test]
-    fn a_deep_displaced_chain_parses_without_a_deep_stack() {
-        for skeleton in displaced_skeletons() {
-            for through_lo in [false, true] {
-                let skeleton = skeleton.clone();
-                std::thread::Builder::new()
-                    .stack_size(512 * 1024)
-                    .spawn(move || {
-                        let mut raw = empty_store();
-                        let leaf = leaf_proof_term(&mut raw, "carried");
-                        let mut chain = leaf;
-                        for _ in 0..50_000 {
-                            let columns = if through_lo {
-                                vec![leaf, chain]
-                            } else {
-                                vec![chain, leaf]
-                            };
-                            chain = packed_term(&mut raw, &skeleton, columns);
-                        }
-                        RawProofStore::from_extracted(&raw.names, raw.term_dag.clone(), chain);
-                    })
-                    .expect("spawn")
-                    .join()
-                    .expect("a deep displaced chain should parse");
-            }
-        }
-    }
-
-    /// Every composition a packed row can stand for is recovered from the string
-    /// the row carries, so the encoder and unpacking cannot drift apart.
-    #[test]
-    fn a_packed_rows_string_spells_its_skeleton() {
-        let mut skeletons = displaced_skeletons().to_vec();
-        for steps in 0..4 {
-            for eclass in [false, true] {
-                let children: Vec<usize> = (0..steps).map(|step| 2 * step).collect();
-                skeletons.push(rebuild_skeleton(&children, eclass));
-            }
-        }
-        for child in 0..3 {
-            skeletons.push(Skeleton::Leaf(0).proj(child));
-            skeletons.push(Skeleton::Leaf(0).congr(child, Skeleton::Leaf(0).proj(child)));
-        }
-        // A rebuild narrowed to a gapped set of columns, which is what a firing
-        // whose middle column did not move writes.
-        for dropped in 1..4 {
-            skeletons.extend(rebuild_skeleton(&[0, 2, 4], true).without_column(dropped));
-        }
-        for skeleton in skeletons {
-            let spelling = skeleton.spelling();
-            assert_eq!(
-                Skeleton::from_spelling(&spelling),
-                Some(skeleton.clone()),
-                "{spelling} should spell {skeleton:?}"
-            );
-        }
+        let row = proofs.fiat(app, app);
+        let step = proofs.fiat(a, c);
+        proofs.congr(row, 1, step);
     }
 
     /// A store holding one `Fiat` over the term `f(a, b)`, treated as a value
@@ -1613,27 +647,5 @@ mod tests {
             err.contains("not a function application"),
             "a literal has no child to project, got {err}"
         );
-    }
-
-    /// A packed row spelling a projection unpacks to it, over the child the
-    /// spelling names.
-    #[test]
-    fn a_projection_row_unpacks_to_the_projection_it_packs() {
-        let mut raw = empty_store();
-        let children: Vec<TermId> = ["a", "b", "c"]
-            .iter()
-            .map(|name| raw.term_dag.app((*name).to_string(), vec![]))
-            .collect();
-        let app = raw.term_dag.app("f".to_string(), children.clone());
-        let row = fiat_term(&mut raw, app, app);
-
-        let skeleton = Skeleton::Leaf(0).proj(1);
-        let term = packed_term(&mut raw, &skeleton, vec![row]);
-        let packed = parse(&mut raw, term);
-
-        let row = raw.parse_proof(row);
-        let chain = raw.add_proof(RawProof::Proj(row, 1));
-        let expected = Proposition::new(children[1], children[1]);
-        assert_agree(&raw, packed, chain, &expected);
     }
 }

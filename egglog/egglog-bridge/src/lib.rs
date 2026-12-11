@@ -170,6 +170,7 @@ pub struct EGraph {
     /// path re-resolves it per call, so the two agree only because a table
     /// name is bound at most once (the typechecker rejects a redefinition).
     mint_specs: BTreeMap<ExternalFunctionId, MintSpec>,
+    selected_specs: BTreeMap<ExternalFunctionId, SelectedSpec>,
     intern_specs: BTreeMap<ExternalFunctionId, InternSpec>,
     view_col_specs: BTreeMap<ExternalFunctionId, ViewColSpec>,
     fresh_id_funcs: BTreeSet<ExternalFunctionId>,
@@ -304,6 +305,7 @@ impl EGraph {
             action_registry,
             external_write_deps: Default::default(),
             mint_specs: Default::default(),
+            selected_specs: Default::default(),
             intern_specs: Default::default(),
             view_col_specs: Default::default(),
             fresh_id_funcs: Default::default(),
@@ -473,10 +475,9 @@ impl EGraph {
         id
     }
 
-    /// Register a reader for output column `col_idx` of the FD view named
+    /// Register a reader for output column `col_idx` of the view named
     /// `view_name` (`n_keys` key columns): `(keys, fallback) -> column`, returning
-    /// that output column for `keys` or `fallback` when the key is absent. The term
-    /// encoder reads its proof column with `col_idx = 1`.
+    /// that output column for `keys` or `fallback` when the key is absent.
     pub fn register_view_column_read(
         &mut self,
         view_name: String,
@@ -611,6 +612,65 @@ impl EGraph {
         id
     }
 
+    /// Insert the supplied row with its candidate ID only when that ID was
+    /// selected by an interner. Return the selected ID in either case.
+    pub fn register_selected_row(
+        &mut self,
+        table_name: String,
+        n_args: usize,
+        vals: Vec<Value>,
+    ) -> ExternalFunctionId {
+        let spec = SelectedSpec {
+            table_name: table_name.clone(),
+            n_args,
+            vals: vals.clone(),
+        };
+        let registry = self.action_registry.clone();
+        let dependency = table_name.clone();
+        let id = self.register_external_func(Box::new(make_external_func(
+            move |state: &mut ExecutionState, args: &[Value]| {
+                debug_assert_eq!(args.len(), n_args + 2);
+                let [candidate, selected] = [args[0], args[1]];
+                if candidate == selected {
+                    let registry = registry.read();
+                    let action = registry.lookup_table(&table_name)?;
+                    action.insert(
+                        state,
+                        args[2..]
+                            .iter()
+                            .copied()
+                            .chain([candidate])
+                            .chain(vals.iter().copied()),
+                    );
+                }
+                Some(selected)
+            },
+        )));
+        self.external_write_deps.insert(id, dependency);
+        self.selected_specs.insert(id, spec);
+        id
+    }
+
+    pub(crate) fn selected_insert_plan(
+        &self,
+        func: ExternalFunctionId,
+        n_args: usize,
+    ) -> Option<SelectedInsertPlan> {
+        let spec = self.selected_specs.get(&func)?;
+        let registry = self.action_registry.read();
+        let action = registry.lookup_table(&spec.table_name)?;
+        if n_args != spec.n_args + 2
+            || spec.n_args + 1 + spec.vals.len() != action.table_math.func_cols
+        {
+            return None;
+        }
+        Some(SelectedInsertPlan {
+            table: action.table,
+            tail: spec.vals.clone(),
+            math: action.table_math,
+        })
+    }
+
     /// The batched-instruction lowering of a `mint-<Relation>!` primitive
     /// called with `n_args` arguments, or `None` if `func` is not one, its
     /// table is not installed yet, or the call does not fill the row. A `None`
@@ -704,6 +764,7 @@ impl EGraph {
         self.fresh_id_funcs.remove(&func);
         self.external_write_deps.remove(&func);
         self.mint_specs.remove(&func);
+        self.selected_specs.remove(&func);
         self.intern_specs.remove(&func);
         self.view_col_specs.remove(&func);
         self.db.free_external_function(func);
@@ -2701,11 +2762,23 @@ impl TableAction {
         &self,
         state: &ExecutionState,
         value: Value,
+        f: impl FnMut(ScanEntry<'_>),
+    ) {
+        self.for_each_matching_col(state, self.read_projection.input_arity, value, f);
+    }
+
+    /// Call `f` on rows whose function column `col` equals `value`.
+    /// Panics if `col` is outside the function's input and output columns.
+    pub fn for_each_matching_col(
+        &self,
+        state: &ExecutionState,
+        col: usize,
+        value: Value,
         mut f: impl FnMut(ScanEntry<'_>),
     ) {
         let schema_math = self.table_math;
-        let output_col = ColumnId::from_usize(self.read_projection.input_arity);
-        state.for_each_matching_col(self.table, output_col, value, |row| {
+        assert!(col < schema_math.func_cols, "not a function column");
+        state.for_each_matching_col(self.table, ColumnId::from_usize(col), value, |row| {
             let subsumed = schema_math.subsume && row[schema_math.subsume_col()] == SUBSUMED;
             f(ScanEntry {
                 vals: &row[0..schema_math.func_cols],
@@ -3082,9 +3155,8 @@ pub(crate) struct InternPlan {
     pub(crate) counter: CounterId,
 }
 
-/// What a view-column read (`view-proof-<View>`, `@UF_<S>_canon`,
-/// `@UF_<S>_canon_proof`) would do, kept so the rule builder can lower a call
-/// site to the existing `LookupWithDefault` instruction.
+/// A reader [`EGraph::register_view_column_read`] registered: the view, its
+/// number of key columns, and the output column it returns.
 #[derive(Clone)]
 struct ViewColSpec {
     view_name: String,
@@ -3098,6 +3170,19 @@ pub(crate) struct ViewColPlan {
     pub(crate) table: TableId,
     pub(crate) n_keys: usize,
     pub(crate) dst_col: ColumnId,
+}
+
+#[derive(Clone)]
+struct SelectedSpec {
+    table_name: String,
+    n_args: usize,
+    vals: Vec<Value>,
+}
+
+pub(crate) struct SelectedInsertPlan {
+    pub(crate) table: TableId,
+    pub(crate) tail: Vec<Value>,
+    pub(crate) math: SchemaMath,
 }
 
 /// A lowered mint: what the rule builder needs to stage the row.

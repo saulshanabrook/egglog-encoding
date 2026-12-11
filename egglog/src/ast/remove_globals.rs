@@ -1,12 +1,11 @@
 //! Replace global bindings and references with writes and reads of a shared
 //! table for each sort, keyed by the binding name.
 //! This requires type information, so it is done after type checking.
-//! Primitives are translated into functions with a primitive output.
-//! When a globally-bound primitive value is used in the actions of a rule,
-//! we add a new variable to the query bound to the primitive value.
+//! A rule reads each global it mentions once, in a query fact that binds a
+//! fresh variable.
 
 use crate::*;
-use crate::{core::ResolvedCall, typechecking::FuncType};
+use crate::{core::ResolvedCall, typechecking::FuncType, util::IndexMap};
 use egglog_ast::generic_ast::{GenericAction, GenericExpr, GenericFact, GenericRule};
 
 /// Storage assigned by global desugaring. `push`/`pop` clone and restore this
@@ -60,8 +59,19 @@ struct GlobalRemover<'a> {
 /// (set (@Globals_i64 "$x") 3)
 /// (set (@Globals_i64 "$y") (+ (@Globals_i64 "$x") 1))
 /// ```
-/// Globals used in a rule head are bound in its query, so its actions do not
-/// need to look up mutable tables. Names must be checked before this pass.
+/// A rule's query starts with one fact for each global the rule mentions, in
+/// the order it first mentions them, binding a fresh variable to the global's
+/// row. That variable replaces the global throughout the rule, so its actions
+/// do not look up mutable tables:
+///
+/// ```ignore
+/// (rule ((= x (F $g))) ((G x $g)))
+/// ```
+/// becomes
+/// ```ignore
+/// (rule ((= (@Globals_E "$g") g1) (= x (F g1))) ((G x g1)))
+/// ```
+/// Names must be checked before this pass.
 pub(crate) fn remove_globals(
     prog: Vec<ResolvedNCommand>,
     fresh: &mut SymbolGen,
@@ -158,53 +168,61 @@ impl GlobalRemover<'_> {
                 vec![GenericNCommand::CoreActions(GenericActions(new_acts))]
             }
             GenericNCommand::NormRule { rule } => {
-                // A map from the global variables in actions to their new names
-                // in the query.
-                let mut globals = HashMap::default();
-                rule.head.visit_vars(&mut |span, resolved_var| {
-                    // Type checking marks let binders as local, so only references
-                    // to globals contribute query facts.
-                    if resolved_var.is_global_ref {
-                        let new_name = self.fresh.fresh(&resolved_var.name);
-                        globals.insert(
-                            resolved_var.clone(),
-                            GenericExpr::Var(
-                                span.clone(),
-                                ResolvedVar {
-                                    name: new_name,
-                                    sort: resolved_var.sort.clone(),
-                                    is_global_ref: false,
-                                },
-                            ),
+                // The variable bound to each global the rule mentions, by the
+                // global's name, in order of first mention.
+                let mut bound: IndexMap<String, (ResolvedVar, ResolvedExpr)> = IndexMap::default();
+                let mut mention = |var: &ResolvedVar| {
+                    // Type checking marks let binders as local, so only
+                    // references to globals are bound.
+                    if var.is_global_ref && !bound.contains_key(&var.name) {
+                        let local = ResolvedVar {
+                            name: self.fresh.fresh(&var.name),
+                            sort: var.sort.clone(),
+                            is_global_ref: false,
+                        };
+                        bound.insert(
+                            var.name.clone(),
+                            (var.clone(), GenericExpr::Var(rule.span.clone(), local)),
                         );
                     }
-                });
-                let new_facts: Vec<ResolvedFact> = globals
-                    .iter()
-                    .map(|(old, new)| {
-                        GenericFact::Eq(new.span(), self.globals.read(new.span(), old), new.clone())
+                };
+                for fact in &rule.body {
+                    match fact {
+                        GenericFact::Eq(_, lhs, rhs) => {
+                            lhs.vars().chain(rhs.vars()).for_each(|var| mention(&var))
+                        }
+                        GenericFact::Fact(expr) => expr.vars().for_each(|var| mention(&var)),
+                    }
+                }
+                rule.head.visit_vars(&mut |_, var| mention(var));
+                if bound.is_empty() {
+                    return vec![GenericNCommand::NormRule { rule }];
+                }
+                let reads: Vec<ResolvedFact> = bound
+                    .values()
+                    .map(|(global, local)| {
+                        GenericFact::Eq(
+                            local.span(),
+                            self.globals.read(local.span(), global),
+                            local.clone(),
+                        )
                     })
                     .collect();
-
+                let mut localize = |expr: ResolvedExpr| match expr.get_global_var() {
+                    Some(global) => bound[&global.name].1.clone(),
+                    None => expr,
+                };
                 let new_rule = GenericRule {
                     span: rule.span,
-                    // instrument the old facts and add the new facts to the end
-                    body: rule
-                        .body
+                    body: reads
                         .into_iter()
-                        .map(|fact| {
-                            fact.visit_exprs(&mut |expr| self.globals.replace_global_vars(expr))
-                        })
-                        .chain(new_facts)
+                        .chain(
+                            rule.body
+                                .into_iter()
+                                .map(|fact| fact.visit_exprs(&mut localize)),
+                        )
                         .collect(),
-                    // replace references to globals with the newly bound names
-                    head: rule.head.visit_exprs(&mut |expr| {
-                        if let Some(resolved_var) = expr.get_global_var() {
-                            globals.get(&resolved_var).unwrap().clone()
-                        } else {
-                            expr
-                        }
-                    }),
+                    head: rule.head.visit_exprs(&mut localize),
                     name: rule.name,
                     ruleset: rule.ruleset,
                     eval_mode: rule.eval_mode,
@@ -229,6 +247,70 @@ impl GlobalRemover<'_> {
 #[cfg(test)]
 mod tests {
     use crate::EGraph;
+    use crate::ast::{GenericCommand, GenericExpr, GenericFact};
+    use crate::core::ResolvedCall;
+
+    #[test]
+    fn a_rule_reads_each_global_it_mentions_once() {
+        let resolved = EGraph::default()
+            .resolve_program(
+                None,
+                r#"
+                (datatype E (A) (F E) (G E E))
+                (let $g (A))
+                (let $h 3)
+                (function count (E) i64 :no-merge)
+                (rule ((= x (F $g)) (= n (+ $h 1)))
+                      ((G x $g) (set (count $g) (+ n $h))))
+                "#,
+            )
+            .unwrap();
+        let rule = resolved
+            .iter()
+            .find_map(|command| match command {
+                GenericCommand::Rule { rule } => Some(rule),
+                _ => None,
+            })
+            .unwrap();
+        // The reads lead the query, in the order the rule first mentions
+        // each global.
+        let reads: Vec<(String, &str)> = rule
+            .body
+            .iter()
+            .map_while(|fact| match fact {
+                GenericFact::Eq(
+                    _,
+                    GenericExpr::Call(_, ResolvedCall::Func(table), key),
+                    GenericExpr::Var(_, local),
+                ) if table.role.is_global() => Some((key[0].to_string(), local.name.as_str())),
+                _ => None,
+            })
+            .collect();
+        let keys: Vec<&str> = reads.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["\"$g\"", "\"$h\""]);
+        // The rest of the rule uses the variables the reads bind.
+        let rest: Vec<String> = rule.body[reads.len()..]
+            .iter()
+            .map(ToString::to_string)
+            .chain([rule
+                .head
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")])
+            .collect();
+        assert_eq!(rest.len(), 3);
+        for (part, (_, local)) in rest.iter().zip([&reads[0], &reads[1], &reads[0]]) {
+            assert!(!part.contains("Globals_"), "{part} reads a table");
+            assert!(part.contains(local), "{part} does not mention {local}");
+        }
+        assert!(rest[2].contains(reads[1].1));
+        let mut globals = 0;
+        rule.head
+            .visit_vars(&mut |_, var| globals += usize::from(var.is_global_ref));
+        assert_eq!(globals, 0);
+    }
 
     #[test]
     fn globals_in_rule_actions_preserve_local_bindings() {

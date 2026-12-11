@@ -26,7 +26,6 @@ use crate::{
     free_join::{
         CounterId, CounterReservation, Counters, ExternalFunctions, TableId, TableInfo, Variable,
     },
-    offsets::Subset,
     pool::{Clear, Pooled, with_pool_set},
     row_buffer::TaggedRowBuffer,
     table_spec::{ColumnId, Constraint, MutationBuffer},
@@ -705,13 +704,16 @@ impl<'a> ExecutionState<'a> {
             let subset = match index.get().unwrap().get_subset(&value) {
                 Some(subset) => with_pool_set(|ps| subset.to_owned(&ps.get_pool())),
                 // No rows hold this key.
-                None => Subset::empty(),
+                None => return,
             };
             (subset, Vec::new())
         } else {
             (table_info.table.all(), vec![constraint])
         };
 
+        if subset.size() == 0 {
+            return;
+        }
         let imp = &table_info.table;
         let cols: SmallVec<[_; 8]> = (0..imp.spec().arity()).map(ColumnId::from_usize).collect();
         let mut cur = Offset::new(0);
@@ -1118,37 +1120,24 @@ impl ExecutionState<'_> {
                 None => self.stage_rows(*table, vals, mask, bindings),
                 Some((col, dst)) => self.stage_rows_binding(*table, vals, col, dst, mask, bindings),
             },
-            Instr::InsertIfEq { table, l, r, vals } => match (l, r) {
-                (QueryEntry::Var(v1), QueryEntry::Var(v2)) => {
-                    for_each_binding_with_mask!(mask, vals.as_slice(), bindings, |iter| {
-                        iter.zip(&bindings[*v1])
-                            .zip(&bindings[*v2])
-                            .for_each(|((vals, v1), v2)| {
-                                if v1 == v2 {
-                                    self.stage_insert(*table, &vals);
-                                }
-                            })
-                    })
-                }
-                (QueryEntry::Var(v), QueryEntry::Const(c))
-                | (QueryEntry::Const(c), QueryEntry::Var(v)) => {
-                    for_each_binding_with_mask!(mask, vals.as_slice(), bindings, |iter| {
-                        iter.zip(&bindings[*v]).for_each(|(vals, cond)| {
-                            if cond == c {
-                                self.stage_insert(*table, &vals);
-                            }
-                        })
-                    })
-                }
-                (QueryEntry::Const(c1), QueryEntry::Const(c2)) => {
-                    if c1 == c2 {
-                        for_each_binding_with_mask!(mask, vals.as_slice(), bindings, |iter| iter
-                            .for_each(|vals| {
-                                self.stage_insert(*table, &vals);
-                            }))
+            Instr::InsertIfEq { table, l, r, vals } => {
+                let left = value_source(l, bindings);
+                let right = value_source(r, bindings);
+                let sources: SmallVec<[_; 12]> = vals
+                    .iter()
+                    .map(|entry| value_source(entry, bindings))
+                    .collect();
+                let mut row = RowScratch::new();
+                self.stage_batch(*table, |buffer| {
+                    for index in mask.ones() {
+                        if left.at(index) == right.at(index) {
+                            row.clear();
+                            row.extend(sources.iter().map(|source| source.at(index)));
+                            buffer.stage_insert(&row);
+                        }
                     }
-                }
-            },
+                });
+            }
             Instr::Remove { table, args } => {
                 let sources: SmallVec<[_; 12]> = args
                     .iter()

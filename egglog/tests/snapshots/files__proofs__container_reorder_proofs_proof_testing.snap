@@ -113,30 +113,39 @@ expression: proof_snapshot
            )")
           t_2
           (substitution))))
-(let t_3 (set-of t))
+(let t_3 (set-of t_1))
 (let t_4 (HoldsExpr t_3))
-(let t_5 (set-of t_1))
+(let t_5 (set-of t))
+(let t_6 (HoldsExpr t_5))
 (let prf_1
-  (Rule
-          (= t_4 t_4)
-          (name
-            "(rule ((Go))
+  (Congr
+            (= t_6 t_4)
+            (Rule
+              (= t_6 t_6)
+              (name
+                "(rule ((Go))
         ((HoldsExpr (set-of (Add (Num 51) (Num 52)))))
            )")
-          t_2
-          (substitution)))
+              t_2
+              (substitution))
+            (Congr
+              (= t_5 t_3)
+              (Rule
+                (= t_5 t_5)
+                (name
+                  "(rule ((Go))
+        ((HoldsExpr (set-of (Add (Num 51) (Num 52)))))
+           )")
+                t_2
+                (substitution))
+              prf
+              0)
+            0))
 (Rule
   (= (@ExistsConstructor_1) (@ExistsConstructor_1))
   (name "@prove_exists_rule_1")
-  (premises
-    prf
-    (Eval)
-    (Congr
-      (= t_4 (HoldsExpr t_5))
-      prf_1
-      (Congr (= t_3 t_5) (Proj (= t_3 t_3) prf_1 0) prf 0)
-      0))
-  (substitution (@v_3 t_1) (@v_4 t_5)))
+  (premises prf (Eval) (Trans (= t_4 t_4) (Sym (= t_4 t_6) prf_1) prf_1))
+  (substitution (@v_3 t_1) (@v_4 t_3)))
 )
 (
 (let t (premises (Fiat (= (Go) (Go)))))

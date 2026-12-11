@@ -1,34 +1,21 @@
-//! How a rule head lowers, and the flat array of proofs that lowering produces.
+//! Replay a source head to recover its equality conclusions.
 //!
-//! A head that builds a term needs more proofs than it concludes: the term as
-//! the head wrote it, the same term over its children's representatives, and the
-//! edges between them. One walk of the head produces them all, in a fixed order,
-//! so a proof is named by nothing but its position in that array — its *column*.
-//! [`HeadLayout`] is where those columns go. The encoder walks a head to lower
-//! it, naming each row it emits by the column the layout gives it; [`Firing`]
-//! walks the same head to rebuild the array from the substitution, the body
-//! premises, and the rule proof's trailing *bridge* premises — the view-row proof
-//! of each subterm the head interned. A row's column indexes straight into what
-//! comes back.
-//!
-//! [`HeadPlan`] is the head as the encoder lowers it, read by both walks;
-//! [`ProofAlgebra`] holds the compositions they share, and [`Head`] says which
-//! of the encoder's two composing sites it is at (see `proof_encoding.md`).
+//! [`HeadPlan`] shares action normalization with congruence lowering.
+//! [`HeadLayout`] numbers the source conclusions and their connectors;
+//! [`Firing`] reconstructs them from the source substitution and recorded reads.
 
+use crate::congruence::head::{
+    ActionPlan, ConstructInto, constructor_operand, visit_normalized_action,
+};
 use crate::{
     TermId,
-    ast::{
-        FunctionSubtype, GenericAction, GenericExpr, ResolvedAction, ResolvedExpr, ResolvedExprExt,
-        ResolvedVar, Span,
-    },
+    ast::{Change, GenericAction, ResolvedAction, ResolvedExpr, Span},
     core::ResolvedCall,
     proofs::{
-        proof_checker::eval_expr_with_subst,
-        proof_encoding::ProofInstrumentor,
+        proof_builder::{ProofBuilder, RuleFiringId, SynthKey},
+        proof_checker::eval_expr,
         proof_format::{Justification, Proof, ProofId, Proposition},
-        proof_lifting::{ProofBuilder, RuleFiringId, SynthKey},
     },
-    typechecking::FuncType,
     util::{HashMap, HashSet, IndexMap},
 };
 
@@ -69,6 +56,8 @@ pub(crate) enum HeadPosition {
     Union,
     /// A `set`.
     Set,
+    /// A `subsume`, which writes a row and concludes nothing.
+    Subsume,
 }
 
 impl HeadPosition {
@@ -80,7 +69,8 @@ impl HeadPosition {
             HeadPosition::Guest => &[Own, DroppedEdge, GuestView, Connector],
             HeadPosition::Call => &[Own],
             HeadPosition::Union => &[Own, EdgeFromLhs, EdgeFromRhs],
-            HeadPosition::Set => &[Own],
+            HeadPosition::Set => &[Own, Canonical],
+            HeadPosition::Subsume => &[],
         }
     }
 }
@@ -105,15 +95,23 @@ impl HeadRun {
             .unwrap_or_else(|| panic!("a {:?} position holds no {proof:?}", self.position));
         self.first + offset
     }
+
+    /// The column holding the proof of the row this position writes.
+    /// `swapped` says a `union`'s right operand was the row's key.
+    pub(crate) fn row(self, swapped: bool) -> usize {
+        let proof = match self.position {
+            HeadPosition::Built | HeadPosition::Set => HeadProof::Canonical,
+            HeadPosition::Guest => HeadProof::GuestView,
+            HeadPosition::Union if swapped => HeadProof::EdgeFromRhs,
+            HeadPosition::Union => HeadProof::EdgeFromLhs,
+            HeadPosition::Call => panic!("a call writes no row"),
+            HeadPosition::Subsume => panic!("the row a subsume writes has no proof"),
+        };
+        self.column(proof)
+    }
 }
 
-/// Where every column of a rule head goes.
-///
-/// One walk of the [`HeadPlan`] claims a run per position — an action's operands
-/// before the action, a term's children before the term — and that walk is the
-/// authority: the encoder claims runs from it as it lowers, and [`Firing`] fills
-/// them as it walks, each panicking if the position it is at is not the one the
-/// layout has there.
+/// The ordered proof conclusions of a normalized source head.
 #[derive(Clone)]
 pub(crate) struct HeadLayout {
     runs: Vec<HeadRun>,
@@ -139,13 +137,6 @@ impl HeadLayout {
             .runs
             .get(position)
             .unwrap_or_else(|| panic!("a head's walk has no position {position}"))
-    }
-
-    /// What the column at `column` holds, or `None` past the head's last column.
-    #[cfg(test)]
-    pub(crate) fn proof_at(&self, column: usize) -> Option<HeadProof> {
-        let run = self.runs.iter().rev().find(|run| run.first <= column)?;
-        run.position.proofs().get(column - run.first).copied()
     }
 
     fn claim(&mut self, position: HeadPosition) {
@@ -248,152 +239,58 @@ fn visit_head_positions<const PATHS: bool>(
                 );
                 visit(HeadPosition::Set, at, &[]);
             }
-            ResolvedAction::Change(..) | ResolvedAction::Panic(..) => {}
+            ResolvedAction::Change(_, change, _, args) => {
+                for (index, arg) in args.iter().enumerate() {
+                    expr::<PATHS>(
+                        arg,
+                        at,
+                        &mut if PATHS { vec![index] } else { vec![] },
+                        false,
+                        visit,
+                    );
+                }
+                if matches!(change, Change::Subsume) {
+                    visit(HeadPosition::Subsume, at, &[]);
+                }
+            }
+            ResolvedAction::Panic(..) => {}
         }
     }
 }
 
-/// Which of the encoding's two layers the encoder is lowering under (see the
-/// *Proofs* part of `proof_encoding.md`).
-enum ProofSite {
-    /// No rule head to replay: a top-level action, a merge body, or a position
-    /// inside a head that concludes nothing — a `change` argument.
-    Composed,
-    /// A rule head, whose columns `layout` lays out, at its `next_position`th
-    /// position.
-    Skeleton {
-        layout: HeadLayout,
-        next_position: usize,
-    },
-}
-
-/// One block of actions as the encoder lowers it: which layer its statements
-/// are on, and what its next rule proof row chains onto. One is made per block,
-/// so nothing it holds reaches the next.
-pub(crate) struct Head {
-    site: ProofSite,
-    /// The last rule proof row this head minted.
-    last: Option<String>,
-    /// The row minted just before the head's newest interning, carrying every
-    /// bridge before that one, and that interning's bridge — the interned
-    /// subterm's view-row proof. `None` until the head interns something.
-    link: Option<(String, String)>,
-}
-
-impl Head {
-    /// A rule head laid out by `layout`, before its first position.
-    pub(crate) fn skeleton(layout: HeadLayout) -> Head {
-        Head::at(ProofSite::Skeleton {
-            layout,
-            next_position: 0,
-        })
-    }
-
-    /// A block with no rule head to replay, whose proofs are composed on the
-    /// spot.
-    pub(crate) fn composed() -> Head {
-        Head::at(ProofSite::Composed)
-    }
-
-    fn at(site: ProofSite) -> Head {
-        Head {
-            site,
-            last: None,
-            link: None,
-        }
-    }
-
-    /// Whether the proofs here are composed on the spot rather than numbered.
-    pub(crate) fn composes(&self) -> bool {
-        matches!(self.site, ProofSite::Composed)
-    }
-
-    /// Claim the columns of the next position, which must be a `position`, or
-    /// `None` where the head composes instead of numbering.
-    pub(crate) fn claim(&mut self, position: HeadPosition) -> Option<HeadRun> {
-        let ProofSite::Skeleton {
-            layout,
-            next_position,
-        } = &mut self.site
-        else {
-            return None;
-        };
-        let run = layout.run(*next_position);
-        assert_eq!(
-            run.position, position,
-            "the encoder is lowering a {position:?} at position {next_position}, \
-             where the head's layout has a {:?}",
-            run.position
-        );
-        *next_position += 1;
-        Some(run)
-    }
-
-    /// Run `lower` at a position the head concludes nothing about — a `change`
-    /// argument — whose proofs compose rather than claim columns. The head's
-    /// numbering resumes afterwards, over the same chain.
-    pub(crate) fn composing<R>(&mut self, lower: impl FnOnce(&mut Head) -> R) -> R {
-        let numbered = std::mem::replace(&mut self.site, ProofSite::Composed);
-        let lowered = lower(self);
-        self.site = numbered;
-        lowered
-    }
-
-    /// What the next rule proof row chains onto, per [`Self::record_bridge`].
-    pub(crate) fn link(&self) -> Option<(String, String)> {
-        self.link.clone()
-    }
-
-    /// Record `proof` as the head's newest rule proof row.
-    pub(crate) fn minted(&mut self, proof: &str) {
-        self.last = Some(proof.to_string());
-    }
-
-    /// Record a subterm's view-row proof as a bridge premise of the rule proofs
-    /// minted from here on. A composing position records nothing: it has already
-    /// used the proof, and a subterm the head concludes nothing about — a nested
-    /// `change` argument — is not in the array lifting rebuilds.
-    pub(crate) fn record_bridge(&mut self, view_proof: &str) {
-        if self.composes() {
-            return;
-        }
-        let prev = self
-            .last
-            .clone()
-            .expect("a head states the term it is interning before interning it");
-        self.link = Some((prev, view_proof.to_string()));
-    }
-}
-
-/// A rule head as the encoder lowers it.
+/// A lowered action block and the layout used to reconstruct its proofs.
 pub(crate) struct HeadPlan {
-    /// The head with every constructor-application `union` operand lifted into a
-    /// preceding `let`.
-    pub actions: Vec<ResolvedAction>,
-    /// Guest variable -> the variable holding the e-class its constructor is
-    /// built into, instead of a fresh one.
-    pub construct_into: HashMap<String, ConstructInto>,
-    /// Indices into [`Self::actions`] of the `union`s the plan makes redundant.
-    pub dropped: HashSet<usize>,
-    /// Where this head's columns go.
+    pub lowering: ActionPlan,
     pub layout: HeadLayout,
 }
 
 impl HeadPlan {
-    /// Plan `actions`. `fresh` names the lifted `let`s; only their uniqueness
-    /// matters, so a consumer that wants the shape rather than the code can
-    /// supply a local counter.
-    pub(crate) fn new(actions: &[ResolvedAction], fresh: &mut dyn FnMut() -> String) -> Self {
-        let actions = normalize_union_operands(actions, fresh);
-        let (construct_into, dropped) = plan_construct_into(&actions);
-        let layout = HeadLayout::new(&actions, &construct_into, &dropped);
-        HeadPlan {
-            actions,
-            construct_into,
-            dropped,
-            layout,
-        }
+    /// The plan of a source head. The local names it generates do not occur
+    /// in any proof.
+    pub(crate) fn new(actions: &[ResolvedAction]) -> Self {
+        let mut generated = 0usize;
+        let lowering = ActionPlan::new(actions, &mut || {
+            generated += 1;
+            format!("@union-operand-{generated}")
+        });
+        let layout = HeadLayout::new(
+            &lowering.actions,
+            &lowering.construct_into,
+            &lowering.dropped,
+        );
+        HeadPlan { lowering, layout }
     }
+
+    /// The columns of the head's `index`th position that writes a row.
+    pub(crate) fn write(&self, index: usize) -> Option<HeadRun> {
+        self.layout
+            .runs
+            .iter()
+            .filter(|run| run.position != HeadPosition::Call)
+            .nth(index)
+            .copied()
+    }
+
     pub(crate) fn source_position(
         &self,
         column: usize,
@@ -402,9 +299,9 @@ impl HeadPlan {
         let mut next = 0;
         let mut selected = None;
         visit_head_positions::<true>(
-            &self.actions,
-            &self.construct_into,
-            &self.dropped,
+            &self.lowering.actions,
+            &self.lowering.construct_into,
+            &self.lowering.dropped,
             &mut |position, action, path| {
                 let end = next + position.proofs().len();
                 if (next..end).contains(&column) {
@@ -431,18 +328,6 @@ impl HeadPlan {
     }
 }
 
-/// The `(FuncType, args)` of a constructor-application expression, else `None`.
-pub(crate) fn constructor_operand(expr: &ResolvedExpr) -> Option<(&FuncType, &[ResolvedExpr])> {
-    match expr {
-        ResolvedExpr::Call(_, ResolvedCall::Func(func_type), args)
-            if func_type.subtype == FunctionSubtype::Constructor =>
-        {
-            Some((func_type, args.as_slice()))
-        }
-        _ => None,
-    }
-}
-
 /// The row a `set` writes, as a call the head can evaluate: a custom function
 /// stores its output as the last argument.
 fn set_row_expr(
@@ -456,151 +341,12 @@ fn set_row_expr(
     ResolvedExpr::Call(span.clone(), func.clone(), row)
 }
 
-/// Lift each constructor-application `union` operand into a preceding `let`, so
-/// that every `union` operand [`plan_construct_into`] sees is a variable.
-fn normalize_union_operands(
-    actions: &[ResolvedAction],
-    fresh: &mut dyn FnMut() -> String,
-) -> Vec<ResolvedAction> {
-    let mut out = vec![];
-    for action in actions {
-        visit_normalized_action(action, fresh, &mut |_, action| out.push(action));
-    }
-    out
-}
-
-/// Visit a normalized action and the original operand of each lifted `let`.
-pub(crate) fn visit_normalized_action(
-    action: &ResolvedAction,
-    fresh: &mut dyn FnMut() -> String,
-    emit: &mut impl FnMut(Option<usize>, ResolvedAction),
-) {
-    match action {
-        ResolvedAction::Union(span, lhs, rhs) => {
-            let lhs = lift_union_operand(lhs.clone(), fresh, &mut |action| emit(Some(0), action));
-            let rhs = lift_union_operand(rhs.clone(), fresh, &mut |action| emit(Some(1), action));
-            emit(None, ResolvedAction::Union(span.clone(), lhs, rhs));
-        }
-        other => emit(None, other.clone()),
-    }
-}
-
-/// If `operand` is a constructor application, emit a fresh `let` and return
-/// a variable referencing it; otherwise return `operand`
-/// unchanged.
-fn lift_union_operand(
-    operand: ResolvedExpr,
-    fresh: &mut dyn FnMut() -> String,
-    emit: &mut impl FnMut(ResolvedAction),
-) -> ResolvedExpr {
-    if constructor_operand(&operand).is_none() {
-        return operand;
-    }
-    let span = operand.span();
-    let var = ResolvedVar {
-        name: fresh(),
-        sort: operand.output_type(),
-        is_global_ref: false,
-    };
-    emit(ResolvedAction::Let(span.clone(), var.clone(), operand));
-    GenericExpr::Var(span, var)
-}
-
-/// Where a construct-into guest's e-class comes from.
-#[derive(Clone, Debug)]
-pub(crate) struct ConstructInto {
-    /// The variable holding the e-class the guest is built into.
-    pub target: String,
-    /// Whether that variable is the dropped `union`'s left operand. The proof of
-    /// the dropped edge names the action rather than its endpoints, so it has to
-    /// say which way round the edge runs against the action as written.
-    pub target_is_lhs: bool,
-}
-
-/// Plan the construct-into optimization over normalized actions (union operands
-/// are variables). Returns a map from each guest variable — whose constructor is
-/// built into the target's e-class instead of a fresh one — to where that e-class
-/// comes from, and the set of union action indices it makes redundant.
-///
-/// Conservative: only a `union` of two distinct, not-yet-touched variables where
-/// at least one is a constructor-`let` is optimized. The guest is the
-/// later-defined constructor operand (so the target's e-class is already bound
-/// where the guest is built); a matched (un-`let`) variable is always an eligible
-/// target.
-fn plan_construct_into(
-    actions: &[ResolvedAction],
-) -> (HashMap<String, ConstructInto>, HashSet<usize>) {
-    let mut all_def: HashMap<String, usize> = HashMap::default();
-    let mut ctor_def: HashMap<String, usize> = HashMap::default();
-    for (i, action) in actions.iter().enumerate() {
-        if let ResolvedAction::Let(_, v, expr) = action {
-            all_def.insert(v.name.clone(), i);
-            if constructor_operand(expr).is_some() {
-                ctor_def.insert(v.name.clone(), i);
-            }
-        }
-    }
-
-    let mut construct_into: HashMap<String, ConstructInto> = HashMap::default();
-    let mut dropped: HashSet<usize> = HashSet::default();
-    let mut used: HashSet<String> = HashSet::default();
-    for (i, action) in actions.iter().enumerate() {
-        let ResolvedAction::Union(_, lhs, rhs) = action else {
-            continue;
-        };
-        let (GenericExpr::Var(_, va), GenericExpr::Var(_, vb)) = (lhs, rhs) else {
-            continue;
-        };
-        let (a, b) = (va.name.clone(), vb.name.clone());
-        if a == b {
-            // Union of a variable with itself is a no-op.
-            dropped.insert(i);
-            continue;
-        }
-        if used.contains(&a) || used.contains(&b) {
-            // Keep chains of optimized unions out of scope for now.
-            continue;
-        }
-        let (guest, target) = match (ctor_def.get(&a), ctor_def.get(&b)) {
-            (Some(&ia), Some(&ib)) => {
-                if ia >= ib {
-                    (a.clone(), b)
-                } else {
-                    (b, a.clone())
-                }
-            }
-            (Some(_), None) => (a.clone(), b),
-            (None, Some(_)) => (b, a.clone()),
-            (None, None) => continue,
-        };
-        // The target's e-class must be bound where the guest is built: a matched
-        // variable always is; a `let` must precede the guest's.
-        let guest_idx = ctor_def[&guest];
-        if let Some(&target_idx) = all_def.get(&target)
-            && target_idx >= guest_idx
-        {
-            continue;
-        }
-        used.insert(guest.clone());
-        used.insert(target.clone());
-        let target_is_lhs = target == a;
-        construct_into.insert(
-            guest,
-            ConstructInto {
-                target,
-                target_is_lhs,
-            },
-        );
-        dropped.insert(i);
-    }
-    (construct_into, dropped)
-}
-
 /// How far a rule head's walk has got, and everything it produced on the way.
 ///
-/// Each rule proof of a firing walks the head only as far as its own bridges
-/// reach, and hands what it produced to the next one, which carries on from
-/// there. What it holds is what the whole walk would have produced this far.
+/// A head is replayed once for each row of a firing whose proof is wanted.
+/// Each replay goes only as far as that row's bridges reach and leaves its
+/// walk for the next, which carries on from there. What a walk holds is what
+/// a replay of the whole head would have produced this far.
 #[derive(Clone, Default)]
 pub(crate) struct HeadWalk {
     /// Interned lazily at the first own conclusion and retained by continuations.
@@ -624,6 +370,7 @@ pub(crate) struct HeadWalk {
 
 impl HeadWalk {
     /// How far into the head this walk got.
+    #[cfg(test)]
     pub(crate) fn reaches(&self) -> usize {
         self.next_action
     }
@@ -664,22 +411,27 @@ struct ActionStart {
     columns: usize,
 }
 
-/// One firing of a rule head, and the flat array of proofs its lowering produces.
+/// One firing of a rule head, and the flat array of proofs replaying it
+/// produces.
 ///
 /// Each position of the walk fills the run of columns [`HeadLayout`] gives it,
 /// in the order [`HeadPosition::proofs`] lists them. The array lives in a
-/// [`HeadWalk`], which one rule proof of the firing hands on to the next.
+/// [`HeadWalk`], which the replay for one row of the firing hands on to the
+/// next.
 pub(crate) struct Firing<'a> {
     rule_name: &'a str,
+    global_action: Option<usize>,
+    merge: Option<(String, ProofId, ProofId)>,
+    result: Option<ProofId>,
     plan: &'a HeadPlan,
     /// The position being filled, and how many of its columns are filled.
     open: Option<(HeadRun, usize)>,
     /// The premises the rule body matched, one per body fact.
     body_premises: Vec<ProofId>,
     substitution: IndexMap<String, TermId>,
-    /// The bridges the requesting rule proof row carries, in the order the head
+    /// The bridges recorded with the row being proved, in the order the head
     /// interned them, each asked for with the proof of the term being interned.
-    /// The supply runs dry inside the action the row was minted in.
+    /// The supply runs dry inside the action that wrote the row.
     bridges: Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'a>,
     walk: HeadWalk,
     /// Where the action being walked began.
@@ -703,6 +455,9 @@ impl<'a> Firing<'a> {
     ) -> Self {
         Firing {
             rule_name,
+            global_action: None,
+            merge: None,
+            result: None,
             plan,
             open: None,
             body_premises,
@@ -715,6 +470,49 @@ impl<'a> Firing<'a> {
             action_start: ActionStart::default(),
             dry: false,
         }
+    }
+
+    pub(crate) fn global(
+        action: usize,
+        plan: &'a HeadPlan,
+        bindings: HashMap<String, TermId>,
+        bridges: Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'a>,
+    ) -> Self {
+        let mut firing = Self::new(
+            "global action",
+            plan,
+            bindings,
+            Vec::new(),
+            IndexMap::default(),
+            bridges,
+        );
+        firing.global_action = Some(action);
+        firing
+    }
+
+    pub(crate) fn merge(&mut self, function: String, old: ProofId, new: ProofId) {
+        self.merge = Some((function, old, new));
+    }
+
+    pub(crate) fn result(&mut self, store: &mut ProofBuilder<'_>) -> Option<ProofId> {
+        self.fill(store);
+        self.result
+    }
+
+    pub(crate) fn connectors(&mut self, connectors: HashMap<String, ProofId>) {
+        self.walk.connectors.extend(connectors);
+    }
+
+    pub(crate) fn binding(&mut self, store: &mut ProofBuilder<'_>) -> ProofId {
+        self.fill(store);
+        let GenericAction::Let(_, var, _) = &self.plan.lowering.actions[0] else {
+            panic!("a global binding comes from a let action");
+        };
+        if let Some(&connector) = self.walk.connectors.get(&var.name) {
+            return store.sym(connector);
+        }
+        let term = self.walk.bindings[&var.name];
+        store.fiat(term, term)
     }
 
     /// Carry on from `walk`, which an earlier row of this firing left behind.
@@ -739,12 +537,9 @@ impl<'a> Firing<'a> {
         &self.walk.proofs
     }
 
-    /// The proof the e-graph stored in the column `raw` names.
-    pub(crate) fn column(&mut self, store: &mut ProofBuilder<'_>, raw: i64) -> ProofId {
+    /// The proof the head's lowering produces at `column`.
+    pub(crate) fn column(&mut self, store: &mut ProofBuilder<'_>, column: usize) -> ProofId {
         let rule_name = self.rule_name;
-        let column = usize::try_from(raw).unwrap_or_else(|_| {
-            panic!("rule {rule_name} proof was emitted without a column ({raw})")
-        });
         self.fill(store);
         self.walk
             .proofs
@@ -757,19 +552,19 @@ impl<'a> Firing<'a> {
     }
 
     /// Walk the head as far as this row's bridges reach: to the end of the action
-    /// that asks for one past them, which is the action the row was minted in.
+    /// that asks for one past them, which is the action that wrote the row.
     fn fill(&mut self, store: &mut ProofBuilder<'_>) {
         let plan = self.plan;
-        while !self.dry && self.walk.next_action < plan.actions.len() {
+        while !self.dry && self.walk.next_action < plan.lowering.actions.len() {
             self.action_start = self.walk.mark();
             let at = self.walk.next_action;
             self.walk.next_action += 1;
-            if plan.dropped.contains(&at) {
+            if plan.lowering.dropped.contains(&at) {
                 continue;
             }
-            match &plan.actions[at] {
+            match &plan.lowering.actions[at] {
                 GenericAction::Let(_, var, expr) => {
-                    let connector = match self.plan.construct_into.get(&var.name) {
+                    let connector = match self.plan.lowering.construct_into.get(&var.name) {
                         Some(into) => self.guest(store, expr, &into.target),
                         None => self.expr(store, expr),
                     };
@@ -780,7 +575,7 @@ impl<'a> Firing<'a> {
                     }
                 }
                 GenericAction::Expr(_, expr) => {
-                    self.expr(store, expr);
+                    self.result = self.expr(store, expr);
                 }
                 GenericAction::Union(_, lhs, rhs) => {
                     let lhs_connector = self.expr(store, lhs);
@@ -812,17 +607,26 @@ impl<'a> Firing<'a> {
                     });
                 }
                 GenericAction::Set(span, func, args, value) => {
-                    for arg in args {
-                        self.expr(store, arg);
+                    let mut steps = self.args(store, args);
+                    if let Some(connector) = self.expr(store, value) {
+                        steps.push((args.len(), connector));
                     }
-                    self.expr(store, value);
                     let row = set_row_expr(span, func, args, value);
                     let row_term = self.eval(store, &row);
                     self.claim(HeadPosition::Set, |this| {
-                        this.own(store, HeadProof::Own, Proposition::new(row_term, row_term));
+                        let own =
+                            this.own(store, HeadProof::Own, Proposition::new(row_term, row_term));
+                        let canonical = store.canonicalize(own, steps);
+                        this.push(HeadProof::Canonical, Some(canonical));
                     });
                 }
-                GenericAction::Change(..) | GenericAction::Panic(..) => {}
+                GenericAction::Change(_, change, _, args) => {
+                    self.args(store, args);
+                    if matches!(change, Change::Subsume) {
+                        self.claim(HeadPosition::Subsume, |_| ());
+                    }
+                }
+                GenericAction::Panic(..) => {}
             }
         }
     }
@@ -851,7 +655,9 @@ impl<'a> Firing<'a> {
         self.claim(position, |this| {
             let own = this.own(store, HeadProof::Own, Proposition::new(term, term));
             if !builds {
-                return None;
+                let result = store.primitive_result(own, steps);
+                let proposition = store.store.get(result).proposition();
+                return (proposition.lhs() != proposition.rhs()).then_some(result);
             }
             let to_canonical = store.canonicalize(own, steps);
             let canonical_reflexive = store.reflexive(to_canonical);
@@ -931,8 +737,8 @@ impl<'a> Firing<'a> {
             (HeadProof::EdgeFromLhs, lhs_to, rhs_to),
             (HeadProof::EdgeFromRhs, rhs_to, lhs_to),
         ] {
-            let back = sym(store, min_pf);
-            let edge = trans(store, max_pf, back);
+            let back = store.sym(min_pf);
+            let edge = store.trans(max_pf, back);
             self.push(from, Some(edge));
         }
     }
@@ -995,7 +801,46 @@ impl<'a> Firing<'a> {
         proof: HeadProof,
         proposition: Proposition,
     ) -> ProofId {
-        let column = self.walk.proofs.len() as i64;
+        if let Some((function, old, new)) = &self.merge {
+            let id = store.push_shared_proof(
+                SynthKey::Merge(function.clone(), *old, *new, self.walk.proofs.len()),
+                Proof {
+                    proposition,
+                    justification: Justification::MergeFn {
+                        function: function.clone(),
+                        old_proof: *old,
+                        new_proof: *new,
+                    },
+                },
+            );
+            self.push(proof, Some(id));
+            return id;
+        }
+        if let Some(action) = self.global_action {
+            let current = &self.plan.lowering.actions[self.walk.next_action - 1];
+            let union = match proof {
+                HeadProof::DroppedEdge => {
+                    let GenericAction::Let(_, var, _) = current else {
+                        unreachable!()
+                    };
+                    Some(!self.plan.lowering.construct_into[&var.name].target_is_lhs)
+                }
+                HeadProof::EdgeFromLhs => Some(false),
+                HeadProof::EdgeFromRhs => Some(true),
+                HeadProof::Own if matches!(current, GenericAction::Union(..)) => Some(false),
+                _ => None,
+            };
+            let id = store.push_shared_proof(
+                SynthKey::Action(action, self.walk.proofs.len(), union),
+                Proof {
+                    proposition,
+                    justification: Justification::Fiat,
+                },
+            );
+            self.push(proof, Some(id));
+            return id;
+        }
+        let column = self.walk.proofs.len();
         let firing = *self
             .walk
             .firing
@@ -1017,14 +862,13 @@ impl<'a> Firing<'a> {
 
     /// The term `expr` evaluates to under the bindings in effect.
     fn eval(&mut self, store: &mut ProofBuilder<'_>, expr: &ResolvedExpr) -> TermId {
-        eval_expr_with_subst(
+        eval_expr(
             self.rule_name,
             expr,
             &mut store.store.term_dag,
             &self.walk.bindings,
         )
         .unwrap_or_else(|err| panic!("rule {}'s head did not replay: {err}", self.rule_name))
-        .0
     }
 
     /// The next bridge off the supply: the view-row proof the head recorded for
@@ -1039,7 +883,7 @@ impl<'a> Firing<'a> {
             return None;
         };
         // Every proof this read can return — an existing row's, a rebuilt row's, a
-        // construct-into guest view, or the encoder's `can_prf` fallback — ends at
+        // construct-into guest view, or a retained canonical view — ends at
         // the canonical term. A bridge that does not is one aligned to the wrong
         // term, which would otherwise compose into a proof of the wrong equality.
         assert_eq!(
@@ -1052,30 +896,14 @@ impl<'a> Firing<'a> {
     }
 }
 
-/// Layer 1: the equality axioms, plus the four compositions a head's lowering
-/// builds out of them.
-///
-/// Walking a head bottom-up and applying [`Self::canonicalize`],
-/// [`Self::reflexive`], [`Self::connect`] and [`Self::guest_view`] — with
-/// [`Self::union_to_shared`] for a `union`'s two orientations — is the whole of
-/// layer 1.
-pub(super) trait ProofAlgebra {
-    type Proof: Clone;
-
-    /// `p : a = b` reversed to `b = a`.
-    fn sym(&mut self, proof: Self::Proof) -> Self::Proof;
-    /// `a = b` and `b = c` joined into `a = c`.
-    fn trans(&mut self, left: Self::Proof, right: Self::Proof) -> Self::Proof;
-    /// `base`'s right-hand side with the child at `child` rewritten by `step`.
-    fn congr(&mut self, base: Self::Proof, child: usize, step: Self::Proof) -> Self::Proof;
-
+impl ProofBuilder<'_> {
     /// The proof that a term the head wrote equals the same term over its
     /// children's representatives: one `congr` per child the head built.
-    fn canonicalize(
+    pub(super) fn canonicalize(
         &mut self,
-        own: Self::Proof,
-        children: impl IntoIterator<Item = (usize, Self::Proof)>,
-    ) -> Self::Proof {
+        own: ProofId,
+        children: impl IntoIterator<Item = (usize, ProofId)>,
+    ) -> ProofId {
         let mut to_canonical = own;
         for (child, step) in children {
             to_canonical = self.congr(to_canonical, child, step);
@@ -1083,16 +911,10 @@ pub(super) trait ProofAlgebra {
         to_canonical
     }
 
-    /// `t = t` for the term `to_canonical` reaches.
-    fn reflexive(&mut self, to_canonical: Self::Proof) -> Self::Proof {
-        let back = self.sym(to_canonical.clone());
-        self.trans(back, to_canonical)
-    }
-
     /// A built term's connector, from the term as written to the e-class the head
     /// interned it into: `dedup` states that e-class equals the canonical term, so
     /// the connector runs through the canonical term and back.
-    fn connect(&mut self, to_canonical: Self::Proof, dedup: Self::Proof) -> Self::Proof {
+    pub(super) fn connect(&mut self, to_canonical: ProofId, dedup: ProofId) -> ProofId {
         let back = self.sym(dedup);
         self.trans(to_canonical, back)
     }
@@ -1101,12 +923,12 @@ pub(super) trait ProofAlgebra {
     /// edge can be composed in either orientation. `own` states the union's own
     /// conclusion `lhs = rhs`, and an operand's connector is present when the head
     /// built that operand; at least one of them must have been.
-    fn union_to_shared(
+    pub(super) fn union_to_shared(
         &mut self,
-        own: Self::Proof,
-        lhs: Option<Self::Proof>,
-        rhs: Option<Self::Proof>,
-    ) -> (Self::Proof, Self::Proof) {
+        own: ProofId,
+        lhs: Option<ProofId>,
+        rhs: Option<ProofId>,
+    ) -> (ProofId, ProofId) {
         match rhs {
             Some(rhs) => {
                 let lhs_to = match lhs {
@@ -1132,12 +954,12 @@ pub(super) trait ProofAlgebra {
     /// guest's term over its children's representatives. `edge` is the dropped
     /// `union`'s equality stated `target = guest`, and `target` the target's own
     /// connector when the head built it too.
-    fn guest_view(
+    pub(super) fn guest_view(
         &mut self,
-        edge: Self::Proof,
-        to_canonical: Self::Proof,
-        target: Option<Self::Proof>,
-    ) -> Self::Proof {
+        edge: ProofId,
+        to_canonical: ProofId,
+        target: Option<ProofId>,
+    ) -> ProofId {
         let to_dedup = self.trans(edge, to_canonical);
         match target {
             Some(target) => {
@@ -1147,96 +969,4 @@ pub(super) trait ProofAlgebra {
             None => to_dedup,
         }
     }
-}
-
-/// Applying the algebra builds the proof.
-impl ProofAlgebra for ProofBuilder<'_> {
-    type Proof = ProofId;
-
-    fn sym(&mut self, proof: ProofId) -> ProofId {
-        sym(self, proof)
-    }
-
-    fn trans(&mut self, left: ProofId, right: ProofId) -> ProofId {
-        trans(self, left, right)
-    }
-
-    fn congr(&mut self, base: ProofId, child: usize, step: ProofId) -> ProofId {
-        congr(self, base, child, step)
-    }
-}
-
-/// Applying the algebra emits the proof: each step is a row, named by the
-/// variable it binds.
-impl ProofAlgebra for ProofInstrumentor<'_> {
-    type Proof = String;
-
-    fn sym(&mut self, proof: String) -> String {
-        self.mint_sym(&proof)
-    }
-
-    fn trans(&mut self, left: String, right: String) -> String {
-        self.mint_trans(&left, &right)
-    }
-
-    fn congr(&mut self, base: String, child: usize, step: String) -> String {
-        self.mint_congr(&base, child, &step)
-    }
-}
-
-/// `Sym(p)`: `p : a = b` reversed to `b = a`.
-pub(super) fn sym(store: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
-    let prop = store.store.get(proof).proposition().clone();
-    store.push_shared_proof(
-        SynthKey::Sym(proof),
-        Proof {
-            proposition: Proposition::new(prop.rhs, prop.lhs),
-            justification: Justification::Sym(proof),
-        },
-    )
-}
-
-/// `Trans(left, right)`. Panics unless the two meet at the same middle term.
-pub(super) fn trans(store: &mut ProofBuilder<'_>, left: ProofId, right: ProofId) -> ProofId {
-    let lhs = store.store.get(left).lhs();
-    let rhs = store.store.get(right).rhs();
-    assert_eq!(
-        store.store.get(left).rhs(),
-        store.store.get(right).lhs(),
-        "transitivity requires matching middle terms"
-    );
-    store.push_shared_proof(
-        SynthKey::Trans(left, right),
-        Proof {
-            proposition: Proposition::new(lhs, rhs),
-            justification: Justification::Trans(left, right),
-        },
-    )
-}
-
-/// `Congr(base, child_index, child_proof)`: `base`'s right-hand side with the
-/// child at `child_index` rewritten by `child_proof`.
-pub(super) fn congr(
-    store: &mut ProofBuilder<'_>,
-    base: ProofId,
-    child_index: usize,
-    child_proof: ProofId,
-) -> ProofId {
-    let lhs = store.store.get(base).lhs();
-    let base_rhs = store.store.get(base).rhs();
-    let child_rhs = store.store.get(child_proof).rhs();
-    let rhs = store
-        .store
-        .replace_term_child(base_rhs, child_index, child_rhs);
-    store.push_shared_proof(
-        SynthKey::Congr(base, child_index, child_proof),
-        Proof {
-            proposition: Proposition::new(lhs, rhs),
-            justification: Justification::Congr {
-                proof: base,
-                child_index,
-                child_proof,
-            },
-        },
-    )
 }

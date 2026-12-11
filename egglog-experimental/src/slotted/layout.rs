@@ -30,8 +30,8 @@ fn has_kind(graph: &EGraph, function: &Function, kind: FunctionSubtype) -> bool 
 }
 
 fn has_single_output(function: &Function) -> bool {
-    // An encoded view adds a proof column after its source output.
-    function.func_type().outputs.len() == 1 + usize::from(function.is_view())
+    // An encoded view adds two evidence columns after its source output.
+    function.func_type().outputs.len() == 1 + 2 * usize::from(function.is_view())
 }
 
 fn rows(graph: &EGraph, name: &str, sorts: &[&str]) -> Result<Vec<Vec<Value>>, String> {

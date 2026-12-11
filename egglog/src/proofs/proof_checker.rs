@@ -182,6 +182,16 @@ pub(crate) fn process_actions(
 }
 
 /// Evaluate an expression under a substitution.
+pub(crate) fn eval_expr(
+    rule_name: &str,
+    expr: &ResolvedExpr,
+    dag: &mut TermDag,
+    subst: &HashMap<String, TermId>,
+) -> Result<TermId, ProofCheckError> {
+    eval_into(rule_name, expr, dag, subst, &mut None)
+}
+
+/// Evaluate an expression under a substitution.
 /// Returns Ok((TermId, propositions)) if successful, where propositions include
 /// all reflexive equalities for the term and its subterms.
 /// Returns Err(()) if evaluation fails.
@@ -192,7 +202,19 @@ pub(crate) fn eval_expr_with_subst(
     subst: &HashMap<String, TermId>,
 ) -> Result<(TermId, HashSet<Proposition>), ProofCheckError> {
     let mut propositions = HashSet::default();
+    let term_id = eval_into(rule_name, expr, dag, subst, &mut Some(&mut propositions))?;
+    Ok((term_id, propositions))
+}
 
+/// Evaluate `expr`, adding to `propositions` the reflexive equality of every
+/// term evaluated on the way and of its subterms.
+fn eval_into(
+    rule_name: &str,
+    expr: &ResolvedExpr,
+    dag: &mut TermDag,
+    subst: &HashMap<String, TermId>,
+    propositions: &mut Option<&mut HashSet<Proposition>>,
+) -> Result<TermId, ProofCheckError> {
     let term_id = match expr {
         ResolvedExpr::Lit(_, lit) => dag.lit(lit.clone()),
         ResolvedExpr::Var(_, var) => subst.get(&var.name).copied().ok_or_else(|| {
@@ -204,21 +226,17 @@ pub(crate) fn eval_expr_with_subst(
         })?,
         ResolvedExpr::Call(_, head, args) => match head {
             ResolvedCall::Func(_func_type) => {
-                let mut arg_terms = Vec::new();
+                let mut arg_terms = Vec::with_capacity(args.len());
                 for arg in args {
-                    let (arg_term, arg_props) = eval_expr_with_subst(rule_name, arg, dag, subst)?;
-                    arg_terms.push(arg_term);
-                    propositions.extend(arg_props);
+                    arg_terms.push(eval_into(rule_name, arg, dag, subst, propositions)?);
                 }
                 dag.app(head.name().to_string(), arg_terms)
             }
             ResolvedCall::Primitive(specialized_primitive) => {
                 // run validator, throwing error if it fails
-                let mut arg_terms = Vec::new();
+                let mut arg_terms = Vec::with_capacity(args.len());
                 for arg in args {
-                    let (arg_term, arg_props) = eval_expr_with_subst(rule_name, arg, dag, subst)?;
-                    arg_terms.push(arg_term);
-                    propositions.extend(arg_props);
+                    arg_terms.push(eval_into(rule_name, arg, dag, subst, propositions)?);
                 }
                 // checked by earlier code showing this program supports proofs
                 let validator = specialized_primitive
@@ -234,10 +252,11 @@ pub(crate) fn eval_expr_with_subst(
         },
     };
 
-    // Add reflexive equality for this term and all its subterms
-    add_subterm_reflexive_equalities(term_id, dag, &mut propositions);
+    if let Some(propositions) = propositions {
+        add_subterm_reflexive_equalities(term_id, dag, propositions);
+    }
 
-    Ok((term_id, propositions))
+    Ok(term_id)
 }
 
 /// Add reflexive equalities for all subterms of a term.
@@ -1074,7 +1093,7 @@ impl ProofStore {
             // A bare container-primitive fact binds nothing, but must still
             // evaluate under the substitution for the premise to hold.
             ResolvedFact::Fact(expr) => {
-                eval_expr_with_subst(rule_name, expr, &mut self.term_dag, subst)?;
+                eval_expr(rule_name, expr, &mut self.term_dag, subst)?;
                 return Ok(());
             }
         };
@@ -1120,7 +1139,7 @@ impl ProofStore {
         match expr {
             ResolvedExpr::Var(_, v) => Ok(subst.get(&v.name).copied()),
             _ => {
-                let (term, _) = eval_expr_with_subst(rule_name, expr, &mut self.term_dag, subst)?;
+                let term = eval_expr(rule_name, expr, &mut self.term_dag, subst)?;
                 Ok(Some(term))
             }
         }

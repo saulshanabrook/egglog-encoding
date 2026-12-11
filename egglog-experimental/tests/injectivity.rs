@@ -115,7 +115,6 @@ fn markings_require_one_existing_ordinary_constructor_and_supported_sorts() {
                 presort_and_args: None,
                 uf: None,
                 container_rebuild: None,
-                proof_constructors: None,
                 unionable: false,
             }])
             .unwrap();

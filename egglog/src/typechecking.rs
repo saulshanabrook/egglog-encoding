@@ -1,8 +1,12 @@
 use std::hash::Hasher;
 
 use crate::Context;
-use crate::proofs::proof_container_rebuild::register_container_rebuild_from_spec;
-use crate::proofs::proof_fresh::{ExtractFunctionRoot, register_mint, register_view_primitives};
+use crate::proofs::proof_container_rebuild::{
+    register_container_rebuild_from_spec, register_uf_canon,
+};
+use crate::proofs::proof_fresh::{
+    ExtractFunctionRoot, register_selected_row, register_view_primitives, view_root_prim_name,
+};
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
     *,
@@ -839,46 +843,44 @@ impl EGraph {
                 let resolved = self.type_info.typecheck_function(symbol_gen, fdecl)?;
                 // Register view primitives during typechecking so encoded replay
                 // can resolve them before the tables exist.
-                if resolved.role.is_view()
+                if (resolved.role.is_view() || resolved.identity_vals.is_some())
                     && let Some(ft) = self.type_info.get_func_type(&resolved.name)
-                    && ft.outputs.len() >= 2
+                    && (ft.outputs.len() >= 2 || resolved.identity_vals == Some(1))
                 {
                     let (name, input, outputs) =
                         (resolved.name.clone(), ft.input.clone(), ft.outputs.clone());
-                    if resolved.role == FunctionRole::FunctionView && input.is_empty()
-                        || resolved.role == FunctionRole::GlobalView
-                    {
-                        self.add_read_primitive(
-                            ExtractFunctionRoot {
-                                name: format!("view-root-{name}"),
-                                function: self
-                                    .type_info
-                                    .source_types()
-                                    .get_func_type(&name)
-                                    .unwrap(),
-                            },
-                            None,
-                        );
+                    if !resolved.role.is_constructor_view() || resolved.role.is_global() {
+                        let mut source = ft.as_ref().clone();
+                        source.outputs.truncate(1);
+                        let reader = ExtractFunctionRoot {
+                            name: view_root_prim_name(&name),
+                            function: Arc::new(source),
+                        };
+                        if resolved.role.is_global() {
+                            self.add_write_primitive(reader, None);
+                        } else {
+                            self.add_read_primitive(reader, None);
+                        }
                     }
                     register_view_primitives(self, &name, input, outputs);
                 }
-                // Term-node mint primitives must also be available during replay.
+                // A firing relation's primitive must also be available during replay.
                 if resolved.role.is_term_node()
                     && let Some(ft) = self.type_info.get_func_type(&resolved.name)
                     && let Some((id_sort, arg_sorts)) = ft.input.split_last()
                     && id_sort.is_eq_sort()
                 {
-                    // `register_mint` stages one `Unit` value column, so a proof-node
+                    // `register_selected_row` stages one `Unit` value column, so the
                     // relation must declare exactly that.
                     debug_assert!(
                         matches!(ft.outputs.as_slice(), [out] if out.name() == "Unit"),
-                        "proof-node relation `{}` must declare one `Unit` value column, got {:?}",
+                        "firing relation `{}` must declare one `Unit` value column, got {:?}",
                         resolved.name,
                         ft.outputs.iter().map(|out| out.name()).collect::<Vec<_>>(),
                     );
                     let (name, id_sort, arg_sorts) =
                         (resolved.name.clone(), id_sort.clone(), arg_sorts.to_vec());
-                    register_mint(self, &name, arg_sorts, id_sort);
+                    register_selected_row(self, &name, arg_sorts, id_sort);
                 }
                 ResolvedNCommand::Function(resolved)
             }
@@ -893,7 +895,6 @@ impl EGraph {
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => {
                 // Note this is bad since typechecking should be pure and idempotent
@@ -903,40 +904,16 @@ impl EGraph {
                 if !unionable {
                     self.type_info.non_unionable_sorts.insert(name.clone());
                 }
-                // Record this sort's UF table and the global proof-constructor
-                // names in proof_state (as run_command also does) so the
-                // container rebuild registration below can recover them.
+                // Record this sort's UF table in proof_state (as run_command
+                // also does) so the container rebuild registration below can
+                // recover it.
                 if let Some((uf_ctor, _uf_index)) = uf {
                     self.proof_state
                         .uf_parent
                         .insert(name.clone(), uf_ctor.clone());
                     // The rebuild rules canonicalize a term in their action
-                    // through these, derived from the sort's `@UF_<S>` table.
-                    // Proof mode is on exactly when the encoding's `Proof` sort
-                    // has been declared, which the proof header does before any
-                    // encoded sort.
-                    let proofs = self
-                        .type_info
-                        .sorts
-                        .contains_key(&self.proof_state.proof_names.proof_datatype);
-                    crate::proofs::proof_container_rebuild::register_uf_canon(
-                        self, name, uf_ctor, proofs,
-                    );
-                }
-                // The Proof sort records the global proof constructors; restore
-                // them into proof_state so container rebuild can recover them
-                // (the `Proof` datatype name is this sort's own name).
-                if let Some(pc) = proof_constructors {
-                    let names = &mut self.proof_state.proof_names;
-                    names.proof_datatype = name.clone();
-                    names.congr_constructor = pc.congr.clone();
-                    names.congr_all_constructor = pc.congr_all.clone();
-                    names.eq_trans_constructor = pc.trans.clone();
-                    names.eq_sym_constructor = pc.sym.clone();
-                    names.container_normalize_constructor = pc.normalize.clone();
-                    names.fiat_prefix = pc.fiat.clone();
-                    names.proj_constructor = pc.proj.clone();
-                    names.proj_prim_prefix = pc.proj_prim.clone();
+                    // through this, derived from the sort's `@UF_<S>` table.
+                    register_uf_canon(self, name, uf_ctor);
                 }
                 // A container sort under the term/proof encoding carries a spec
                 // for its rebuild primitives; register them here so they are
@@ -951,7 +928,6 @@ impl EGraph {
                     presort_and_args: presort_and_args.clone(),
                     uf: uf.clone(),
                     container_rebuild: container_rebuild.clone(),
-                    proof_constructors: proof_constructors.clone(),
                     unionable: *unionable,
                 }
             }
@@ -1168,16 +1144,10 @@ impl EGraph {
                     exprs,
                 }
             }
-            NCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => ResolvedNCommand::Input {
+            NCommand::Input { span, name, file } => ResolvedNCommand::Input {
                 span: span.clone(),
                 name: name.clone(),
                 file: file.clone(),
-                proof_base: *proof_base,
             },
             NCommand::UserDefined(span, name, exprs) => {
                 ResolvedNCommand::UserDefined(span.clone(), name.clone(), exprs.clone())
@@ -1370,16 +1340,6 @@ impl TypeInfo {
         }
         if self.is_primitive(&fdecl.name) {
             return Err(TypeError::PrimitiveAlreadyBound(
-                fdecl.name.clone(),
-                fdecl.span.clone(),
-            ));
-        }
-        // View tables must have at least one input (the e-class), except the
-        // proof-mode functional-dependency tuple view `(children) -> (eclass, proof)`, which keys on
-        // children only (a 0-arg constructor's view then has no inputs).
-        if fdecl.role.is_view() && fdecl.schema.input.is_empty() && !fdecl.schema.is_tuple_output()
-        {
-            return Err(TypeError::ViewTableNoInputs(
                 fdecl.name.clone(),
                 fdecl.span.clone(),
             ));
@@ -2022,8 +1982,6 @@ pub enum TypeError {
     NonEqsortUnion(ArcSort, Span),
     #[error("{}\nCannot union values of sort {} because it is marked as non-unionable (e.g. from a relation)", .1, .0.name())]
     NonUnionableSort(ArcSort, Span),
-    #[error("{1}\nView table {0} with a view role must have at least one input (the e-class).")]
-    ViewTableNoInputs(String, Span),
     #[error(
         "{span}\nNon-global variable `{name}` must not start with `{}`.",
         crate::GLOBAL_NAME_PREFIX

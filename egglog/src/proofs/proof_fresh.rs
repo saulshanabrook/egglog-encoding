@@ -1,19 +1,7 @@
-//! The term/proof encoding's fresh-id, view-interning, and proof-row primitives.
-//!
-//! User terms are stored directly in source-named FD views, rather than in
-//! separate term relations. Building a term interns it through the view and
-//! mints its e-class only on a miss (`()` is the proof-off payload):
-//!
-//! ```text
-//! (let canonical (intern-Add! a b ()))
-//! ```
-//!
-//! Proof nodes remain append-only relations. Their `mint-<Relation>!` primitive
-//! mints a proof id and writes its row in one statement.
-//!
-//! These primitives carry only type constraints here. Their runtime entrypoints
-//! operate directly on the e-graph's relational storage.
+//! Runtime primitives for views and append-only provenance records.
 
+use crate::constraint::{assign, impossible};
+use crate::exec_state::{Internal, RegistrySealed};
 use crate::*;
 
 /// Read the source output of a custom-function view without creating it.
@@ -42,69 +30,94 @@ impl Primitive for ExtractFunctionRoot {
 
 impl ReadPrim for ExtractFunctionRoot {
     fn apply<'a, 'db>(&self, mut state: ReadState<'a, 'db>, args: &[Value]) -> Option<Value> {
-        crate::exec_state::Internal::apply_resolved_function(&mut state, &self.function, args)
+        Internal::apply_resolved_function(&mut state, &self.function, args)
     }
 }
 
-/// Deterministic name of an FD view's proof-column read primitive. Stable
-/// prefixes survive name sanitization, while embedded view names are rewritten
-/// identically to their declarations when encoded programs are replayed.
+// Global bindings are immutable during a rule firing and may be read by merges.
+impl WritePrim for ExtractFunctionRoot {
+    fn apply<'a, 'db>(&self, state: WriteState<'a, 'db>, args: &[Value]) -> Option<Value> {
+        debug_assert!(self.function.role.is_global());
+        let table = state.registry().lookup_table(&self.function.name)?;
+        table
+            .is_live(state.es())
+            .then(|| table.lookup(state.es(), args))
+            .flatten()
+    }
+}
+
+/// Name of the primitive reading the firing that wrote a view's row. The
+/// prefix survives name sanitization, and the embedded view name is rewritten
+/// as its declaration is when a lowered program is replayed.
 pub(crate) fn view_proof_prim_name(view_name: &str) -> String {
     format!("view-proof-{view_name}")
 }
 
-/// Deterministic name of a proof-node relation's mint primitive. See
-/// [`view_proof_prim_name`] for why the prefix carries no internal marker.
-pub(crate) fn mint_prim_name(relation: &str) -> String {
-    format!("mint-{relation}!")
+/// Name of the primitive returning the e-class of a view's row, adding the row
+/// if it is missing. See [`view_proof_prim_name`].
+pub(crate) fn intern_prim_name(view_name: &str) -> String {
+    format!("intern-{view_name}!")
 }
 
-/// The relation a [`mint_prim_name`] names, or `None` for any other primitive.
-#[cfg(test)]
-pub(crate) fn mint_prim_relation(prim: &str) -> Option<&str> {
-    prim.strip_prefix("mint-")?.strip_suffix('!')
+/// Name of the primitive reading a view's source value. See
+/// [`view_proof_prim_name`].
+pub(crate) fn view_root_prim_name(view_name: &str) -> String {
+    format!("view-root-{view_name}")
 }
 
-/// Register a proof-node relation's mint primitive. `arg_sorts` is the
-/// relation's input columns up to the minted id, whose sort is `id_sort`. The
-/// runtime entrypoint writes the e-graph's storage.
-pub(crate) fn register_mint(
+/// Name of the primitive reading which write of its firing a view's row is.
+/// See [`view_proof_prim_name`].
+pub(crate) fn view_index_prim_name(view_name: &str) -> String {
+    format!("view-index-{view_name}")
+}
+
+/// Name of the primitive recording a firing in `relation` if an interner
+/// kept its ID. See [`view_proof_prim_name`].
+pub(crate) fn selected_row_prim_name(relation: &str) -> String {
+    format!("record-if-selected-{relation}!")
+}
+
+/// Register a firing relation's [`selected_row_prim_name`] primitive.
+/// `arg_sorts` is the relation's input columns up to the firing's ID, whose
+/// sort is `id_sort`.
+pub(crate) fn register_selected_row(
     eg: &mut EGraph,
     relation: &str,
     arg_sorts: Vec<ArcSort>,
     id_sort: ArcSort,
 ) {
     let n_args = arg_sorts.len();
-    let mint = MintRow {
-        name: mint_prim_name(relation),
-        arg_sorts,
+    let selected = SelectedRow {
+        name: selected_row_prim_name(relation),
+        arg_sorts: [id_sort.clone(), id_sort.clone()]
+            .into_iter()
+            .chain(arg_sorts)
+            .collect(),
         id_sort,
     };
-    let name = relation.to_string();
-    eg.add_internal_primitive(mint, WriteState::valid_contexts(), move |egraph, _| {
-        // A proof-node relation's one value column is `Unit`: the row says only
-        // that the node exists.
+    let name = relation.to_owned();
+    eg.add_internal_primitive(selected, WriteState::valid_contexts(), move |egraph, _| {
+        // A firing relation's one value column is `Unit`.
         let unit = egraph.base_values().get(());
-        egraph.register_mint_row(name.clone(), n_args, vec![unit])
+        egraph.register_selected_row(name.clone(), n_args, vec![unit])
     });
 }
 
-/// `mint-<Relation>!`: mint a fresh id of the relation's id column and assert
-/// the row `(relation args… fresh)`. Impure — every call mints a new id, so the
-/// row is always new.
+/// `record-if-selected-<Relation>!`: `(candidate selected args…) -> selected`.
+/// Asserts the row `(relation args… candidate)` when `candidate` is the ID an
+/// interner selected.
 #[derive(Clone)]
-struct MintRow {
+struct SelectedRow {
     name: String,
     arg_sorts: Vec<ArcSort>,
     id_sort: ArcSort,
 }
 
-impl Primitive for MintRow {
+impl Primitive for SelectedRow {
     fn name(&self) -> &str {
         &self.name
     }
     fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
-        // (args…) -> id
         let mut sig = self.arg_sorts.clone();
         sig.push(self.id_sort.clone());
         SimpleTypeConstraint::new(&self.name, sig, span.clone()).into_box()
@@ -115,10 +128,8 @@ impl Primitive for MintRow {
     }
 }
 
-/// Register an FD view's interner and (in proof mode) its proof-column reader,
-/// so the encoding can canonicalize a freshly-built term at insertion time.
-/// `out_sorts` is the view's output tuple `(eclass, proof)` (proof is `Unit`
-/// when proofs are off). The runtime entrypoint reads and writes the view's storage.
+/// Register the interner and optional evidence reader for a view.
+/// The first output is the source value; a second output holds its evidence.
 pub(crate) fn register_view_primitives(
     eg: &mut EGraph,
     view_name: &str,
@@ -129,7 +140,7 @@ pub(crate) fn register_view_primitives(
     let out_arity = out_sorts.len();
     if out_sorts[0].is_eq_sort() {
         let intern = Intern {
-            name: format!("intern-{view_name}!"),
+            name: intern_prim_name(view_name),
             key_sorts: key_sorts.clone(),
             out_sorts: out_sorts.clone(),
         };
@@ -139,20 +150,23 @@ pub(crate) fn register_view_primitives(
         });
     }
 
-    // The proof column reader is only meaningful in proof mode (2-output view).
-    if out_sorts.len() >= 2 {
+    // Evidence columns follow the source value; the backend reads each as an
+    // ordinary column.
+    let readers = [
+        view_proof_prim_name(view_name),
+        view_index_prim_name(view_name),
+    ];
+    for (column, reader) in (1..out_sorts.len()).zip(readers) {
         let view_proof = ViewProof {
-            name: view_proof_prim_name(view_name),
-            key_sorts,
-            proof_sort: out_sorts[1].clone(),
+            name: reader,
+            key_sorts: key_sorts.clone(),
+            proof_sort: out_sorts[column].clone(),
         };
         let name = view_name.to_string();
         eg.add_internal_primitive(
             view_proof,
             WriteState::valid_contexts(),
-            // The proof is output column 1 of the FD view `(eclass, proof)`; the
-            // The e-graph stays proof-agnostic (this is a generic view-column read).
-            move |egraph, _| egraph.register_view_column_read(name.clone(), n_keys, 1),
+            move |egraph, _| egraph.register_view_column_read(name.clone(), n_keys, column),
         );
     }
 }
@@ -183,14 +197,10 @@ impl Primitive for Intern {
     }
 }
 
-/// Reads an FD view's proof column (column 1) by its key, for building the
-/// `fresh = canonical` connector proof after interning.
+/// Reads one evidence column of a view's row by its key.
 ///
-/// Signature `(keys… fallback) -> proof`: returns the committed view proof for
-/// the key, or `fallback` when the key is absent. The fallback lets the caller
-/// build `Trans(own, Sym(view_proof))` uniformly — when the view was just seeded
-/// (empty at read time) the caller passes its own conclusion, so the connector
-/// collapses to a reflexive `fresh = fresh`.
+/// Signature `(keys… fallback) -> evidence`: the column of the row with these
+/// keys, or `fallback` when the view has no such row.
 #[derive(Clone)]
 struct ViewProof {
     name: String,
@@ -278,7 +288,7 @@ impl TypeConstraint for GetFreshTypeConstraint {
     ) -> Vec<Box<dyn crate::constraint::Constraint<crate::core::AtomTerm, ArcSort>>> {
         // `("Sort") -> out`: two signature entries (the string arg and the output).
         let [arg, out] = arguments else {
-            return vec![crate::constraint::impossible(
+            return vec![impossible(
                 crate::constraint::ImpossibleConstraint::ArityMismatch {
                     atom: crate::core::Atom {
                         span: self.span.clone(),
@@ -298,14 +308,14 @@ impl TypeConstraint for GetFreshTypeConstraint {
         if let crate::core::AtomTerm::Literal(_, crate::ast::Literal::String(sort_name)) = arg
             && let Some(out_sort) = typeinfo.get_sort_by_name(sort_name)
         {
-            let mut cs = vec![crate::constraint::assign(out.clone(), out_sort.clone())];
+            let mut cs = vec![assign(out.clone(), out_sort.clone())];
             if let Some(ss) = string_sort {
-                cs.push(crate::constraint::assign(arg.clone(), ss.clone()));
+                cs.push(assign(arg.clone(), ss.clone()));
             }
             return cs;
         }
         match string_sort {
-            Some(ss) => vec![crate::constraint::assign(arg.clone(), ss.clone())],
+            Some(ss) => vec![assign(arg.clone(), ss.clone())],
             None => vec![],
         }
     }

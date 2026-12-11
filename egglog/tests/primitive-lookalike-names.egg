@@ -1,0 +1,14 @@
+; The encodings derive primitive names from table names: `intern-<constructor>!`
+; and `view-root-<function>`. A user name of that shape is an ordinary name
+; when it does not name one of those primitives.
+(datatype Math (Num i64))
+(function lo (Math) i64 :merge (max old new))
+(constructor intern-lo! (Math) Math)
+(constructor view-root-zz (Math) Math)
+(set (lo (Num 1)) 5)
+(rule ((= x (lo e)))
+      ((union (intern-lo! e) (Num 7))
+       (union (view-root-zz e) (Num 8))))
+(run 1)
+(check (= (intern-lo! (Num 1)) (Num 7)))
+(check (= (view-root-zz (Num 1)) (Num 8)))

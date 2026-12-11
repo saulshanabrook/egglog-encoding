@@ -14,6 +14,7 @@ use crate::core_relations::{
     ContainerValue, ExternalFunctionId, Value, ValueRebuilder, make_external_func,
 };
 use crate::numeric_id::NumericId;
+use hashbrown::{HashMap, HashSet};
 use log::debug;
 use num_rational::Rational64;
 use once_cell::sync::Lazy;
@@ -223,6 +224,7 @@ fn matching_columns_preserve_projection_subsumption_and_index_refresh() {
             (vec![keys[2], a, unit], false),
         ];
         egraph.add_values(expected.iter().map(|(row, _)| (table, row.clone())));
+        let action = TableAction::new(&egraph, table);
         for phase in 0..3 {
             if phase == 1 {
                 if !flat {
@@ -261,9 +263,104 @@ fn matching_columns_preserve_projection_subsumption_and_index_refresh() {
                 actual.sort();
                 matching.sort();
                 assert_eq!(actual, matching, "flat={flat}, phase={phase}, col={column}");
+                egraph.with_execution_state(None, |state| {
+                    let mut actual = Vec::new();
+                    action.for_each_matching_col(state, column, value, |row| {
+                        actual.push((row.vals.to_vec(), row.subsumed));
+                    });
+                    actual.sort();
+                    assert_eq!(actual, matching);
+                });
             }
         }
     }
+}
+
+#[test]
+fn selected_records_preserve_ids_and_skip_reused_rows() {
+    let mut egraph = EGraph::default();
+    let int = egraph.base_values_mut().register_type::<i64>();
+    let unit_ty = egraph.base_values_mut().register_type::<()>();
+    let unit = egraph.base_values_mut().get(());
+    let record = egraph.register_selected_row("selected-record".into(), 1, vec![unit]);
+    let records = egraph.add_internal_flat_table(FunctionConfig {
+        schema: vec![ColumnTy::Base(int), ColumnTy::Id, ColumnTy::Base(unit_ty)],
+        n_vals: 1,
+        n_identity_vals: None,
+        default: DefaultVal::Fail,
+        merge: MergeFn::AssertEq,
+        name: "selected-record".into(),
+        can_subsume: false,
+    });
+    let input = egraph.add_table(FunctionConfig {
+        schema: vec![ColumnTy::Base(int), ColumnTy::Id],
+        n_vals: 1,
+        n_identity_vals: None,
+        default: DefaultVal::FreshId,
+        merge: MergeFn::AssertEq,
+        name: "record-input".into(),
+        can_subsume: false,
+    });
+    let fresh = egraph.register_fresh_id();
+    let skipped = egraph.base_value_constant(133i64);
+    let rule = {
+        let mut rb = egraph.new_rule("record selected IDs", true);
+        let x: QueryEntry = rb.new_var(ColumnTy::Base(int)).into();
+        let selected: QueryEntry = rb.new_var(ColumnTy::Id).into();
+        rb.query_table(input, &[x.clone(), selected.clone()], Some(false))
+            .unwrap();
+        rb.check_for_update(slice::from_ref(&x), slice::from_ref(&skipped))
+            .unwrap();
+        let unused = rb.call_external_func(fresh, &[], ColumnTy::Id, String::new);
+        rb.call_external_func(
+            record,
+            &[unused.into(), selected.clone(), x.clone()],
+            ColumnTy::Id,
+            String::new,
+        );
+        rb.call_external_func(
+            record,
+            &[selected.clone(), selected, x],
+            ColumnTy::Id,
+            String::new,
+        );
+        rb.build()
+    };
+    let mut expected = HashMap::new();
+    for i in 0..600i64 {
+        let value = egraph.base_values_mut().get(i);
+        let id = egraph.add_term(input, &[value]);
+        if i != 133 {
+            expected.insert(id, value);
+        }
+    }
+    egraph.run_rules(&[rule], None).unwrap();
+    egraph.for_each(records, |row| {
+        assert_eq!(expected.remove(&row.vals[1]), Some(row.vals[0]));
+        assert_eq!(row.vals[2], unit);
+    });
+    assert!(expected.is_empty());
+    let candidate = egraph.fresh_id();
+    let selected = egraph.fresh_id();
+    let value = egraph.base_values().get(42i64);
+    egraph.with_execution_state(None, |state| {
+        assert_eq!(
+            state.call_external_func(record, &[candidate, selected, value]),
+            Some(selected)
+        );
+        assert_eq!(
+            state.call_external_func(record, &[selected, selected, value]),
+            Some(selected)
+        );
+    });
+    egraph.flush_updates();
+    let mut ids = HashSet::new();
+    egraph.for_each(records, |row| {
+        ids.insert(row.vals[1]);
+    });
+    assert_eq!(ids.len(), 600);
+    assert!(ids.contains(&selected));
+    assert!(!ids.contains(&candidate));
 }
 
 #[test]
