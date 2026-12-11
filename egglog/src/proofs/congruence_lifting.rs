@@ -489,12 +489,7 @@ impl<'a> Lifter<'a> {
         if let Some(plan) = self.plans.get(&list) {
             return plan.clone();
         }
-        // The generated local names affect only the plan, never the proof.
-        let mut minted = 0usize;
-        let plan = Rc::new(HeadPlan::new(actions, &mut || {
-            minted += 1;
-            format!("@union-operand-{minted}")
-        }));
+        let plan = Rc::new(HeadPlan::new(actions));
         self.plans.insert(list, plan.clone());
         plan
     }

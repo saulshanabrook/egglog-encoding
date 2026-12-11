@@ -6,7 +6,7 @@ use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, Re
 use super::proof_head::HeadPlan;
 use crate::{
     EGraph,
-    ast::{ResolvedAction, ResolvedNCommand, ResolvedRule},
+    ast::{ResolvedNCommand, ResolvedRule},
     util::HashMap,
 };
 use std::slice::from_ref;
@@ -71,14 +71,6 @@ pub(super) fn visit_origins(
 ) {
     let actions: Vec<_> = gather_global_actions(program).collect();
     let rules = rules_by_name(program);
-    // The generated local names affect only the plan, never the position.
-    let plan = |actions: &[ResolvedAction]| {
-        let mut minted = 0usize;
-        HeadPlan::new(actions, &mut || {
-            minted += 1;
-            format!("@union-operand-{minted}")
-        })
-    };
     let mut action_plans: HashMap<usize, HeadPlan> = HashMap::default();
     let mut rule_plans: HashMap<&str, HeadPlan> = HashMap::default();
     for &(proof, conclusion) in conclusions {
@@ -104,7 +96,7 @@ pub(super) fn visit_origins(
                 let source = from_ref(actions[action]);
                 let (_, path) = action_plans
                     .entry(action)
-                    .or_insert_with(|| plan(source))
+                    .or_insert_with(|| HeadPlan::new(source))
                     .source_position(column, source);
                 visit(
                     store,
@@ -123,7 +115,7 @@ pub(super) fn visit_origins(
                 let rule = rules[name.as_str()];
                 let (action, path) = rule_plans
                     .entry(rule.name.as_str())
-                    .or_insert_with(|| plan(&rule.head.0))
+                    .or_insert_with(|| HeadPlan::new(&rule.head.0))
                     .source_position(column, &rule.head.0);
                 visit(
                     store,

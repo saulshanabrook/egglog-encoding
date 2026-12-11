@@ -856,11 +856,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let mut next = 0;
-        let plan = HeadPlan::new(&rule.head.0, &mut || {
-            next += 1;
-            format!("@test{next}")
-        });
+        let plan = HeadPlan::new(&rule.head.0);
         let mut dag = TermDag::default();
         let inputs = head_input_bindings(&rule.head.0, &mut dag);
         let mut whole = ProofStore::new(dag.clone(), HashMap::default(), HashSet::default());
@@ -1029,12 +1025,7 @@ mod tests {
             let mut term_dag = TermDag::default();
             let inputs = head_input_bindings(actions, &mut term_dag);
 
-            let mut minted = 0usize;
-            let mut fresh = || {
-                minted += 1;
-                format!("@union-operand-{minted}")
-            };
-            let plan = HeadPlan::new(actions, &mut fresh);
+            let plan = HeadPlan::new(actions);
             let mut store = ProofStore::new(term_dag, HashMap::default(), HashSet::default());
             let mut store_synthesis = Synthesis::default();
             let expected = head_conclusions(&rule.name, actions, inputs.clone(), &mut store);

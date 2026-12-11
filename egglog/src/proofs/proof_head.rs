@@ -265,8 +265,14 @@ pub(crate) struct HeadPlan {
 }
 
 impl HeadPlan {
-    pub(crate) fn new(actions: &[ResolvedAction], fresh: &mut dyn FnMut() -> String) -> Self {
-        let lowering = ActionPlan::new(actions, fresh);
+    /// The plan of a source head. The local names it generates do not occur
+    /// in any proof.
+    pub(crate) fn new(actions: &[ResolvedAction]) -> Self {
+        let mut generated = 0usize;
+        let lowering = ActionPlan::new(actions, &mut || {
+            generated += 1;
+            format!("@union-operand-{generated}")
+        });
         let layout = HeadLayout::new(
             &lowering.actions,
             &lowering.construct_into,
