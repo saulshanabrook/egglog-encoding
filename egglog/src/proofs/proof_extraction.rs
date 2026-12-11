@@ -1,13 +1,9 @@
 #![doc = include_str!("proof_extraction.md")]
 
-use crate::TermDag;
 use crate::ast::{Fact, NCommand, ResolvedNCommand, desugar::desugar_prove};
-use crate::proofs::congruence_lifting::global_bindings;
-use crate::proofs::flatten;
-use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
+use crate::proofs::ground_evidence::Proofs;
 use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
-use crate::proofs::proof_origin::{ProofVisitor, visit_origins};
-use crate::util::HashSet;
+use crate::proofs::proof_origin::ProofVisitor;
 use crate::{EGraph, Error, ResolvedCall, Value};
 
 impl EGraph {
@@ -120,54 +116,10 @@ impl EGraph {
                 constructor: named.clone(),
             })?;
 
-        let container_normalizers = self
-            .type_info
-            .sorts
-            .values()
-            .filter_map(|sort| sort.rebuild_container_normalizer())
-            .collect();
-        // A base sort's value-constructor head is treated by the checker as an
-        // unambiguous value marker, so it must resolve to exactly one primitive
-        // (no overloads) — otherwise ignoring the head would be unsound.
-        let mut prim_value_constructors: HashSet<String> = HashSet::default();
-        for sort in self.type_info.sorts.values() {
-            if let Some(head) = sort.prim_value_constructor() {
-                let count = self.type_info.get_prims(&head).map_or(0, <[_]>::len);
-                assert!(
-                    count == 1,
-                    "sort `{}` declares `{head}` as its primitive value constructor, but `{head}` \
-                     resolves to {count} primitives; a value constructor must name exactly one \
-                     primitive (no overloads)",
-                    sort.name(),
-                );
-                prim_value_constructors.insert(head);
-            }
-        }
-        let registry = self
-            .provenance_registry
-            .as_ref()
-            .unwrap_or_else(|| panic!("no recorded provenance to prove {named} from"));
-        let program = self.proof_check_program.as_slice();
-        let mut proof_store = ProofStore::new(
-            TermDag::default(),
-            container_normalizers,
-            prim_value_constructors,
-        );
-        let globals = global_bindings(program, &mut proof_store.term_dag)
-            .unwrap_or_else(|_| panic!("failed to gather globals from program"));
-        let mut synthesis = Synthesis::default();
-        let mut proofs = ProofBuilder {
-            store: &mut proof_store,
-            synthesis: &mut synthesis,
-        };
-        let proof_id = registry
-            .lift(self, &[evidence], &globals, &mut proofs)
-            .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"))[0];
-        flatten::lift(program, &mut proofs);
-        if let Some(visit) = visit {
-            let conclusions = proofs.conclusions(&[proof_id]);
-            visit_origins(program, &proof_store, &conclusions, visit);
-        }
+        let (proofs, lifted) = Proofs::lift(self, &[evidence])
+            .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"));
+        let proof_id = lifted[0];
+        let mut proof_store = proofs.finish(&[proof_id], visit);
 
         // If the existence proof is a single-premise rule, strip that wrapping rule
         // and use its premise; otherwise use the proof as-is (an existence proof need

@@ -4,8 +4,9 @@ use super::congruence_lifting::global_bindings;
 use super::flatten;
 use super::ground::{Node, Row, fail};
 use super::proof_builder::{ProofBuilder, Synthesis, reflexive_at_rhs};
-use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, RecordedProofs};
+use super::proof_format::{Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_origin::{ProofVisitor, visit_origins};
+use super::provenance_extraction::Evidence;
 use crate::*;
 use std::iter::once;
 
@@ -21,17 +22,19 @@ pub(super) struct Proofs<'program> {
 }
 
 impl<'program> Proofs<'program> {
-    /// Prove the looked-up rows. Returned nodes retain their input order.
-    pub(super) fn import(
+    /// Prove the rows with evidence `rows`, returning their proofs in order.
+    pub(super) fn lift(
         egraph: &'program EGraph,
-        nodes: Vec<Node>,
-    ) -> Result<(Self, Vec<Node<ProofId>>), Error> {
+        rows: &[Evidence],
+    ) -> Result<(Self, Vec<ProofId>), Error> {
         let normalizers: HashMap<_, _> = egraph
             .type_info
             .sorts
             .values()
             .filter_map(|sort| sort.rebuild_container_normalizer())
             .collect();
+        // The checker takes a base sort's value-constructor head as marking a
+        // value, so the head must name exactly one primitive.
         let mut value_heads = HashSet::default();
         for sort in egraph.type_info.sorts.values() {
             if let Some(head) = sort.prim_value_constructor() {
@@ -57,20 +60,29 @@ impl<'program> Proofs<'program> {
             globals,
             program,
         };
-        let values = nodes
-            .iter()
-            .filter_map(|node| node.row)
-            .flat_map(|row| once(row.proof).chain(row.to_leader))
-            .collect::<Vec<_>>();
         let lifted = registry.lift(
             egraph,
-            &values,
+            rows,
             &proofs.globals,
             &mut ProofBuilder {
                 store: &mut proofs.store,
                 synthesis: &mut proofs.synthesis,
             },
         )?;
+        Ok((proofs, lifted))
+    }
+
+    /// Prove the looked-up rows. Returned nodes retain their input order.
+    pub(super) fn import(
+        egraph: &'program EGraph,
+        nodes: Vec<Node>,
+    ) -> Result<(Self, Vec<Node<ProofId>>), Error> {
+        let values = nodes
+            .iter()
+            .filter_map(|node| node.row)
+            .flat_map(|row| once(row.proof).chain(row.to_leader))
+            .collect::<Vec<_>>();
+        let (proofs, lifted) = Self::lift(egraph, &values)?;
         let imported: HashMap<_, _> = values.into_iter().zip(lifted).collect();
         let nodes = nodes
             .into_iter()
@@ -130,19 +142,6 @@ impl<'program> Proofs<'program> {
     /// that child.
     pub(super) fn congr(&mut self, proof: ProofId, child: usize, step: ProofId) -> ProofId {
         self.builder().congr(proof, child, step)
-    }
-
-    /// Normalize a container term, or retain a non-container term.
-    fn normalize(&mut self, term: TermId) -> TermId {
-        let Term::App(head, children) = self.store.term_dag.get(term).clone() else {
-            return term;
-        };
-        match self.store.container_normalizers.get(&head) {
-            Some(validate) => {
-                validate(&mut self.store.term_dag, &children).expect("valid container term")
-            }
-            None => term,
-        }
     }
 
     /// The equalities `roots` depend on, themselves included. The marker of
@@ -249,7 +248,7 @@ impl<'program> Proofs<'program> {
                 .map(|child| self.leader(child, arguments))
                 .collect();
             let term = self.store.term_dag.app(head, children);
-            return self.normalize(term);
+            return self.store.normalize_container(term);
         }
         term
     }
@@ -333,34 +332,32 @@ impl<'program> Proofs<'program> {
         Ok(proof)
     }
 
-    /// Lift the proofs to the checking program as written, and return the
-    /// head conclusions `roots` depend on.
-    fn lift_flattening(&mut self, roots: &[ProofId]) -> Vec<(ProofId, HeadConclusion)> {
-        let program = self.program;
-        let mut builder = self.builder();
-        flatten::lift(program, &mut builder);
-        builder.conclusions(roots)
-    }
-
-    /// Return the proofs, visiting the source positions of the head
-    /// conclusions `roots` depend on.
+    /// Return the proofs, lifted to the checking program as written, visiting
+    /// the source positions of the head conclusions `roots` depend on.
     pub(super) fn finish(
         mut self,
         roots: &[ProofId],
         visit: Option<&mut ProofVisitor<'_>>,
     ) -> ProofStore {
-        let conclusions = self.lift_flattening(roots);
+        let program = self.program;
+        let mut builder = self.builder();
+        flatten::lift(program, &mut builder);
         if let Some(visit) = visit {
-            visit_origins(self.program, &self.store, &conclusions, visit);
+            let conclusions = builder.conclusions(roots);
+            visit_origins(program, &self.store, &conclusions, visit);
         }
         self.store
     }
 
-    /// Capture the proofs `roots` for later use.
+    /// Capture the proofs `roots`, lifted to the checking program as written,
+    /// for later use.
     pub(super) fn record(mut self, roots: Vec<ProofId>) -> RecordedProofs {
-        let conclusions = self.lift_flattening(&roots);
+        let program = self.program;
+        let mut builder = self.builder();
+        flatten::lift(program, &mut builder);
+        let conclusions = builder.conclusions(&roots);
         RecordedProofs {
-            program_len: self.program.len(),
+            program_len: program.len(),
             store: self.store,
             roots,
             conclusions,
