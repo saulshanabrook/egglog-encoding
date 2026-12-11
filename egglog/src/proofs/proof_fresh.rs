@@ -53,6 +53,18 @@ pub(crate) fn view_proof_prim_name(view_name: &str) -> String {
     format!("view-proof-{view_name}")
 }
 
+/// Name of the primitive returning the e-class of a view's row, adding the row
+/// if it is missing. See [`view_proof_prim_name`].
+pub(crate) fn intern_prim_name(view_name: &str) -> String {
+    format!("intern-{view_name}!")
+}
+
+/// Name of the primitive reading a view's source value. See
+/// [`view_proof_prim_name`].
+pub(crate) fn view_root_prim_name(view_name: &str) -> String {
+    format!("view-root-{view_name}")
+}
+
 /// Name of the primitive reading which write of its firing a view's row is.
 /// See [`view_proof_prim_name`].
 pub(crate) fn view_index_prim_name(view_name: &str) -> String {
@@ -128,7 +140,7 @@ pub(crate) fn register_view_primitives(
     let out_arity = out_sorts.len();
     if out_sorts[0].is_eq_sort() {
         let intern = Intern {
-            name: format!("intern-{view_name}!"),
+            name: intern_prim_name(view_name),
             key_sorts: key_sorts.clone(),
             out_sorts: out_sorts.clone(),
         };

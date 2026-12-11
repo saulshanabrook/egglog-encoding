@@ -1,0 +1,28 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (lo (Num 1) 5))
+(Rule
+  (= (intern-lo! (Num 1)) (Num 7))
+  (name
+    "(rule ((= x (lo e)))
+      ((union (intern-lo! e) (Num 7))
+       (union (view-root-zz e) (Num 8)))
+         )")
+  (premises (Fiat (= t t)) (Fiat (= 5 5)))
+  (substitution (e (Num 1)) (@n 5) (x 5)))
+)
+(
+(let t (lo (Num 1) 5))
+(Rule
+  (= (view-root-zz (Num 1)) (Num 8))
+  (name
+    "(rule ((= x (lo e)))
+      ((union (intern-lo! e) (Num 7))
+       (union (view-root-zz e) (Num 8)))
+         )")
+  (premises (Fiat (= t t)) (Fiat (= 5 5)))
+  (substitution (e (Num 1)) (@n 5) (x 5)))
+)

@@ -5,7 +5,7 @@ use crate::proofs::proof_container_rebuild::{
     register_container_rebuild_from_spec, register_uf_canon,
 };
 use crate::proofs::proof_fresh::{
-    ExtractFunctionRoot, register_selected_row, register_view_primitives,
+    ExtractFunctionRoot, register_selected_row, register_view_primitives, view_root_prim_name,
 };
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
@@ -853,7 +853,7 @@ impl EGraph {
                         let mut source = ft.as_ref().clone();
                         source.outputs.truncate(1);
                         let reader = ExtractFunctionRoot {
-                            name: format!("view-root-{name}"),
+                            name: view_root_prim_name(&name),
                             function: Arc::new(source),
                         };
                         if resolved.role.is_global() {

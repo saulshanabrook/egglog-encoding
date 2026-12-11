@@ -9,6 +9,7 @@ use crate::ast::{
     RunConfig, Schedule,
 };
 use crate::core::ResolvedCall;
+use crate::proofs::proof_fresh::intern_prim_name;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
 use crate::{ArcSort, Error};
@@ -235,7 +236,7 @@ impl<'a> CongruencePass<'a> {
                 let args: Vec<_> = args.iter().map(|arg| self.expr(arg, out)).collect();
                 let name = match call {
                     ResolvedCall::Func(func) if func.subtype == FunctionSubtype::Constructor => {
-                        format!("intern-{}!", func.name)
+                        intern_prim_name(&func.name)
                     }
                     _ => call.name().to_owned(),
                 };

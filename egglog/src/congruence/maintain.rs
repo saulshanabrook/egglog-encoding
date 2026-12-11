@@ -1,5 +1,6 @@
 use super::{CongruencePass, LoweredCommand, Origin, View};
 use crate::ast::{Command, FunctionRole, FunctionSubtype, ResolvedFunctionDecl};
+use crate::proofs::proof_container_rebuild::uf_canon_prim_name;
 use crate::typechecking::FuncType;
 use crate::util::FreshGen;
 
@@ -147,7 +148,8 @@ impl CongruencePass<'_> {
                 };
                 let parent = self.parent(ty.name());
                 let after = format!("canonical{column}");
-                actions.push(format!("(let {after} ({parent}_canon {before} {before}))"));
+                let canon = uf_canon_prim_name(&parent);
+                actions.push(format!("(let {after} ({canon} {before} {before}))"));
                 if column == nkeys {
                     value = after;
                 } else {

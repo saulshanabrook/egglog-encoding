@@ -8,7 +8,11 @@ use crate::span;
 use crate::util::{FreshGen, HashMap, HashSet, SymbolGen};
 use std::mem::take;
 
-use super::proof_fresh::{selected_row_prim_name, view_index_prim_name, view_proof_prim_name};
+use super::proof_container_rebuild::uf_canon_prim_name;
+use super::proof_fresh::{
+    intern_prim_name, selected_row_prim_name, view_index_prim_name, view_proof_prim_name,
+    view_root_prim_name,
+};
 
 /// One table row an action list depends on, as its lowered code names it.
 #[derive(Clone)]
@@ -59,19 +63,17 @@ pub(crate) struct RecordedProgram {
 }
 
 #[derive(Clone)]
-struct Table {
-    schema: Schema,
-    interner: bool,
-}
-
-#[derive(Clone)]
 pub(crate) struct ProvenanceState {
     pub sort: String,
     pub missing: String,
     trace_sort: String,
     trace_readers: HashMap<String, String>,
-    tables: HashMap<String, Table>,
+    /// The declared schema of each recorded table.
+    tables: HashMap<String, Schema>,
     indexes: HashMap<String, String>,
+    /// The table each interning primitive writes.
+    interners: HashMap<String, String>,
+    /// The table each reading primitive reads.
     readers: HashMap<String, String>,
     /// Lookups that return their argument when the table has no row for it.
     canonicalizers: HashSet<String>,
@@ -95,6 +97,7 @@ impl ProvenanceState {
             trace_readers: HashMap::default(),
             tables: HashMap::default(),
             indexes: HashMap::default(),
+            interners: HashMap::default(),
             readers: HashMap::default(),
             canonicalizers: HashSet::default(),
             id_sorts: HashSet::default(),
@@ -266,9 +269,7 @@ impl Instrument<'_> {
             if let Fact::Fact(call @ Expr::Call(_, name, _)) = &*fact
                 && let Some(table) = self.state.tables.get(name)
             {
-                unnamed = (0..table.schema.outputs.len())
-                    .map(|_| self.fresh())
-                    .collect();
+                unnamed = (0..table.outputs.len()).map(|_| self.fresh()).collect();
                 let outputs = unnamed.iter().cloned().map(variable).collect();
                 *fact = Fact::Eq(span!(), tuple(outputs), call.clone());
             }
@@ -304,7 +305,7 @@ impl Instrument<'_> {
         evidence: Evidence,
         context: &mut Context,
     ) {
-        let schema = &self.state.tables[&table].schema;
+        let schema = &self.state.tables[&table];
         for (column, sort) in row.iter().zip(schema.input.iter().chain(&schema.outputs)) {
             if let Expr::Var(_, name) = column
                 && !self.state.id_sorts.contains(sort)
@@ -397,16 +398,7 @@ impl Instrument<'_> {
             .into_iter()
             .map(|arg| self.expression(arg, context, out))
             .collect();
-        if let Some(table) = name
-            .strip_prefix("intern-")
-            .and_then(|name| name.strip_suffix('!'))
-            && self
-                .state
-                .tables
-                .get(table)
-                .is_some_and(|table| table.interner)
-        {
-            let table = table.to_owned();
+        if let Some(table) = self.state.interners.get(&name).cloned() {
             let index = int(self.write(&table, context));
             let key = args
                 .iter()
@@ -455,7 +447,6 @@ impl Instrument<'_> {
             context.needs_read_context = true;
         }
         let direct_read = self.state.tables.contains_key(&name);
-        context.needs_read_context |= direct_read || name.starts_with("view-root-");
         let table = if direct_read {
             Some(name.clone())
         } else {
@@ -464,18 +455,20 @@ impl Instrument<'_> {
         let Some(table) = table else {
             return Expr::Call(span, name, args);
         };
-        let key = args[..self.state.tables[&table].schema.input.len()].to_vec();
+        let canonicalizer = self.state.canonicalizers.contains(&name);
+        context.needs_read_context |= !canonicalizer;
+        let key = args[..self.state.tables[&table].input.len()].to_vec();
         let evidence = self.evidence_of(&table, &key, (self.absent(), int(0)), out);
         let value = Expr::Call(
             span.clone(),
             if direct_read {
-                format!("view-root-{name}")
+                view_root_prim_name(&name)
             } else {
                 name.clone()
             },
             args,
         );
-        if !self.state.canonicalizers.contains(&name) {
+        if !canonicalizer {
             self.lookup(table, key, evidence, context);
             return value;
         }
@@ -771,7 +764,7 @@ impl Instrument<'_> {
                 ..
             } => {
                 if let Some((parent, _)) = uf {
-                    let reader = format!("{parent}_canon");
+                    let reader = uf_canon_prim_name(parent);
                     self.state.readers.insert(reader.clone(), parent.clone());
                     self.state.canonicalizers.insert(reader);
                     self.state.id_sorts.insert(name.clone());
@@ -807,14 +800,15 @@ impl Instrument<'_> {
                 identity_vals,
                 ..
             } => {
-                let table = Table {
-                    schema: schema.clone(),
-                    interner: role.is_view(),
-                };
-                self.state.tables.insert(name.clone(), table);
+                self.state.tables.insert(name.clone(), schema.clone());
+                if role.is_view() {
+                    self.state
+                        .interners
+                        .insert(intern_prim_name(name), name.clone());
+                }
                 self.state
                     .readers
-                    .insert(format!("view-root-{name}"), name.clone());
+                    .insert(view_root_prim_name(name), name.clone());
                 let noutputs = schema.outputs.len();
                 schema
                     .outputs
