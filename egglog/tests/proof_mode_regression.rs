@@ -359,3 +359,18 @@ fn unordered_container_reshaped_element_collapse_proof() {
         .parse_and_run_program(None, program)
         .unwrap();
 }
+
+#[test]
+fn a_failed_check_is_reported_where_the_source_wrote_it() {
+    let source = "(datatype E (A) (B) (F E))\n(F (A))\n(check (= (F (A)) (F (B))))";
+    for mut egraph in [EGraph::new_with_term_encoding(), EGraph::new_with_proofs()] {
+        let error = egraph
+            .parse_and_run_program(Some("checks.egg".into()), source)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("In 3:1-27 of checks.egg: (check (= (F (A)) (F (B))))"),
+            "{error}"
+        );
+    }
+}

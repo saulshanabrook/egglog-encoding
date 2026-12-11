@@ -1,0 +1,33 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(Rule
+  (= (T (S "I ❤️ egglog")) (T (S "I ❤️ egglog")))
+  (name
+    "(rule ((= x (S 'I ❤️ egglog')))
+      ((T x))
+         )")
+  (premises (Fiat (= (S "I ❤️ egglog") (S "I ❤️ egglog"))))
+  (substitution (x (S "I ❤️ egglog"))))
+)
+(
+(Rule
+  (= (U (S "café")) (U (S "café")))
+  (name
+    "(rule ((= x (S 'café')))
+      ((U x))
+         )")
+  (premises (Fiat (= (S "café") (S "café"))))
+  (substitution (x (S "café"))))
+)
+(
+(Rule
+  (= (V (S "plain")) (V (S "plain")))
+  (name
+    "a \"quoted\" name	with a tab
+and a second line \\ and a backslash")
+  (premises (Fiat (= (S "plain") (S "plain"))))
+  (substitution (x (S "plain"))))
+)

@@ -4,9 +4,9 @@ pub(crate) mod head;
 mod maintain;
 
 use crate::ast::{
-    Change, Command, ContainerRebuildSpec, FunctionSubtype, Parser, ResolvedAction, ResolvedExpr,
-    ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule, ResolvedSchedule, RunConfig,
-    Schedule,
+    Change, Command, ContainerRebuildSpec, FunctionSubtype, Literal, Parser, ResolvedAction,
+    ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule, ResolvedSchedule,
+    RunConfig, Schedule,
 };
 use crate::core::ResolvedCall;
 use crate::typechecking::TypeInfo;
@@ -387,10 +387,10 @@ impl<'a> CongruencePass<'a> {
             ""
         };
         self.parse(&format!(
-            "(rule ({}) ({}) {ruleset} {eval} {subsumed} :name {:?})",
+            "(rule ({}) ({}) {ruleset} {eval} {subsumed} :name {})",
             facts.join(" "),
             actions.join(" "),
-            rule.name
+            Literal::String(rule.name.clone())
         ))
     }
 
@@ -482,9 +482,14 @@ impl<'a> CongruencePass<'a> {
                 let actions = self.actions(&actions.0);
                 self.parse(&format!("(begin {})", actions.join(" ")))
             }
-            ResolvedNCommand::Check(_, facts) => {
+            ResolvedNCommand::Check(span, facts) => {
                 let facts = self.query(facts);
-                self.parse(&format!("(check {})", facts.join(" ")))
+                let mut check = self.parse(&format!("(check {})", facts.join(" ")));
+                let Some(Command::Check(_, facts)) = check.pop() else {
+                    unreachable!()
+                };
+                // A failure is reported where the source wrote the check.
+                vec![Command::Check(span.clone(), facts)]
             }
             ResolvedNCommand::RunSchedule(schedule) => {
                 vec![Command::RunSchedule(self.schedule(schedule))]
