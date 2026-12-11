@@ -585,12 +585,12 @@ impl EGraph {
             }
 
             ResolvedNCommand::ProveExists(span, resolved_call) => {
-                let (proof_store, proof_id) =
-                    self.prove_exists(&resolved_call)
-                        .map_err(|error| Error::ProofError {
-                            span: span.clone(),
-                            error,
-                        })?;
+                let (proof_store, proof_id) = self
+                    .prove_exists_with(&resolved_call, None)
+                    .map_err(|error| Error::ProofError {
+                        span: span.clone(),
+                        error,
+                    })?;
                 if let Some(summary) = self.extension_state::<crate::proof_summary::ProofSummary>()
                 {
                     summary.certificates(1, self.proof_state.verify_proofs);

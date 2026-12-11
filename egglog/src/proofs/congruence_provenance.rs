@@ -7,7 +7,7 @@ use super::proof_format::ProofId;
 use super::provenance::{ActionList, ProvenanceState, instrument};
 use super::provenance_extraction::{Derivations, Evidence};
 use crate::ast::{Command, Parser};
-use crate::congruence::{Origin, Program};
+use crate::congruence::{LoweredCommand, Origin};
 use crate::util::HashMap;
 use crate::{EGraph, Error, TermId};
 
@@ -29,7 +29,7 @@ impl ProvenanceRegistry {
     /// Instrument the next commands of the program this registry describes.
     pub(crate) fn instrument(
         &mut self,
-        program: Program,
+        program: Vec<LoweredCommand>,
         parser: &mut Parser,
         state: &mut ProvenanceState,
     ) -> Vec<Command> {
@@ -38,7 +38,6 @@ impl ProvenanceRegistry {
             (state.next_list, state.next_write)
         );
         let (commands, origins): (Vec<_>, Vec<_>) = program
-            .commands
             .into_iter()
             .map(|item| (item.command, item.origin))
             .unzip();

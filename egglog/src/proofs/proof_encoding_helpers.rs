@@ -208,11 +208,11 @@ fn bind_vars(expr: &ResolvedExpr, bound: &mut HashSet<String>) {
     }
 }
 
-/// Which of a rule body's facts the encoding stores no premise proof for: the
-/// premise is a reflexive fiat over a base value, which proof lifting
-/// recomputes by evaluating the fact against the bindings the earlier facts
-/// give. Answered per fact, in body order, since a fact is only recomputable
-/// once one of its sides reads nothing but variables the body has already bound.
+/// Which of a rule body's facts match no row: the fact computes a base value,
+/// so its premise is a reflexive fiat that proof lifting builds by evaluating
+/// the fact against the bindings the earlier facts give. Answered per fact, in
+/// body order, since a fact is only recomputable once one of its sides reads
+/// nothing but variables the body has already bound.
 ///
 /// `is_global` says which variables name globals. A fact that reads one is
 /// not recomputable: its premise comes from the global's row.
@@ -290,8 +290,7 @@ fn query_built_containers(body: &[ResolvedFact]) -> Vec<String> {
 }
 
 /// One value a rule body binds: a variable, or one occurrence of a call the
-/// query evaluates. Two occurrences of the same call are two values, as they
-/// are to the encoder.
+/// query evaluates. Two occurrences of the same call are two values.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum BodyValue {
     Var(String),
@@ -496,9 +495,8 @@ impl BodyAnchorScan {
     /// Whether an anchor for `value` can be projected out of a view row the body
     /// reads: one naming it, or one naming a container it was read out of.
     ///
-    /// The encoder resolves an alias class to a single source and picks among
-    /// several container reads arbitrarily, so a class of reads counts as
-    /// anchored only when every read in it is.
+    /// Which read of an alias class proof lifting uses is not fixed, so a
+    /// class of reads counts as anchored only when every read in it is.
     fn anchored(&self, value: &BodyValue, visiting: &mut HashSet<BodyValue>) -> bool {
         if !visiting.insert(value.clone()) {
             return false;
@@ -518,8 +516,8 @@ impl BodyAnchorScan {
     }
 }
 
-/// Why the encoding cannot prove a rule's body, if it cannot: a premise reads
-/// the reflexive anchor of a value the query computed, which no view row names.
+/// Why a rule's body cannot be proved, if it cannot: a premise reads the
+/// reflexive anchor of a value the query computed, which no view row names.
 fn body_premise_without_anchor(body: &[ResolvedFact]) -> Option<ProofEncodingUnsupportedReason> {
     let scan = BodyAnchorScan::scan(body);
     // Proof lifting projects an element out of one container, so a read whose

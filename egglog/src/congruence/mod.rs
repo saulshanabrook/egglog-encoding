@@ -51,15 +51,10 @@ pub(crate) struct LoweredCommand {
     pub origin: Option<Origin>,
 }
 
-/// An ordinary program with explicit equality tables and its source correspondence.
-pub(crate) struct Program {
-    pub commands: Vec<LoweredCommand>,
-}
-
 #[derive(Clone)]
 pub(crate) struct CongruenceState {
-    pub parents: HashMap<String, String>,
-    pub containers: HashMap<String, String>,
+    parents: HashMap<String, String>,
+    containers: HashMap<String, String>,
     markers: HashMap<String, String>,
     compression: String,
     rebuilding: String,
@@ -68,7 +63,6 @@ pub(crate) struct CongruenceState {
     declared: bool,
 }
 
-#[derive(Clone)]
 struct View {
     columns: Vec<ArcSort>,
     eclass: bool,
@@ -117,7 +111,7 @@ impl<'a> CongruencePass<'a> {
         state: &'a mut CongruenceState,
         commands: Vec<ResolvedNCommand>,
         first_action: usize,
-    ) -> Result<Program, Error> {
+    ) -> Result<Vec<LoweredCommand>, Error> {
         let mut pass = Self {
             parser,
             syntax_parser: Parser::default(),
@@ -163,7 +157,7 @@ impl<'a> CongruencePass<'a> {
                 });
             }
         }
-        Ok(Program { commands: out })
+        Ok(out)
     }
 
     fn fresh(&mut self) -> String {
@@ -628,7 +622,6 @@ mod tests {
         )
         .unwrap();
         let emitted = program
-            .commands
             .iter()
             .map(|item| item.command.to_string())
             .collect::<Vec<_>>()
@@ -637,13 +630,7 @@ mod tests {
         lowered.parser.symbol_gen = source_graph.parser.symbol_gen.clone();
         lowered.parser.ensure_no_reserved_symbols = false;
         lowered
-            .run_program(
-                program
-                    .commands
-                    .into_iter()
-                    .map(|item| item.command)
-                    .collect(),
-            )
+            .run_program(program.into_iter().map(|item| item.command).collect())
             .unwrap();
         let mut finalize = EGraph::default();
         finalize.parser.symbol_gen = source_graph.parser.symbol_gen.clone();

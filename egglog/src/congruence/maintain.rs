@@ -121,6 +121,13 @@ impl CongruencePass<'_> {
         let keys: Vec<_> = (0..nkeys).map(|i| format!("c{i}")).collect();
         let key_string = keys.join(" ");
         let mut commands = Vec::new();
+        // The columns holding an e-class, which rebuilding canonicalizes.
+        let rebuilt: Vec<usize> = (0..view.columns.len())
+            .filter(|&column| {
+                let ty = &view.columns[column];
+                ty.is_eq_sort() && !ty.is_eq_container_sort() && (column != nkeys || view.eclass)
+            })
+            .collect();
         for (index, sort) in &view.indexes {
             let parent = self.parent(sort);
             let facts = [
@@ -131,13 +138,8 @@ impl CongruencePass<'_> {
             let mut actions = Vec::new();
             let mut updated = keys.clone();
             let mut value = "value".to_owned();
-            for (column, ty) in view.columns.iter().enumerate() {
-                if !ty.is_eq_sort()
-                    || ty.is_eq_container_sort()
-                    || (column == nkeys && !view.eclass)
-                {
-                    continue;
-                }
+            for &column in &rebuilt {
+                let ty = &view.columns[column];
                 let before = if column == nkeys {
                     "value"
                 } else {
@@ -155,16 +157,7 @@ impl CongruencePass<'_> {
             actions.push(format!("(delete ({name} {key_string}))"));
             actions.push(format!("(set ({name} {}) {value})", updated.join(" ")));
             let rules = self.maintenance_rule(&facts, &actions, true);
-            let columns = view
-                .columns
-                .iter()
-                .enumerate()
-                .filter_map(|(i, ty)| {
-                    (ty.is_eq_sort() && !ty.is_eq_container_sort() && (i != nkeys || view.eclass))
-                        .then_some(i)
-                })
-                .collect();
-            self.mark_rebuild(&rules, name, columns);
+            self.mark_rebuild(&rules, name, rebuilt.clone());
             commands.extend(rules);
         }
         for (column, ty) in view.columns.iter().enumerate() {

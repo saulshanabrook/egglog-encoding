@@ -337,9 +337,10 @@ fn set_row_expr(
 
 /// How far a rule head's walk has got, and everything it produced on the way.
 ///
-/// Each rule proof of a firing walks the head only as far as its own bridges
-/// reach, and hands what it produced to the next one, which carries on from
-/// there. What it holds is what the whole walk would have produced this far.
+/// A head is replayed once for each row of a firing whose proof is wanted.
+/// Each replay goes only as far as that row's bridges reach and leaves its
+/// walk for the next, which carries on from there. What a walk holds is what
+/// a replay of the whole head would have produced this far.
 #[derive(Clone, Default)]
 pub(crate) struct HeadWalk {
     /// Interned lazily at the first own conclusion and retained by continuations.
@@ -404,11 +405,13 @@ struct ActionStart {
     columns: usize,
 }
 
-/// One firing of a rule head, and the flat array of proofs its lowering produces.
+/// One firing of a rule head, and the flat array of proofs replaying it
+/// produces.
 ///
 /// Each position of the walk fills the run of columns [`HeadLayout`] gives it,
 /// in the order [`HeadPosition::proofs`] lists them. The array lives in a
-/// [`HeadWalk`], which one rule proof of the firing hands on to the next.
+/// [`HeadWalk`], which the replay for one row of the firing hands on to the
+/// next.
 pub(crate) struct Firing<'a> {
     rule_name: &'a str,
     global_action: Option<usize>,
@@ -420,9 +423,9 @@ pub(crate) struct Firing<'a> {
     /// The premises the rule body matched, one per body fact.
     body_premises: Vec<ProofId>,
     substitution: IndexMap<String, TermId>,
-    /// The bridges the requesting rule proof row carries, in the order the head
+    /// The bridges recorded with the row being proved, in the order the head
     /// interned them, each asked for with the proof of the term being interned.
-    /// The supply runs dry inside the action the row was minted in.
+    /// The supply runs dry inside the action that wrote the row.
     bridges: Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'a>,
     walk: HeadWalk,
     /// Where the action being walked began.
@@ -543,7 +546,7 @@ impl<'a> Firing<'a> {
     }
 
     /// Walk the head as far as this row's bridges reach: to the end of the action
-    /// that asks for one past them, which is the action the row was minted in.
+    /// that asks for one past them, which is the action that wrote the row.
     fn fill(&mut self, store: &mut ProofBuilder<'_>) {
         let plan = self.plan;
         while !self.dry && self.walk.next_action < plan.lowering.actions.len() {

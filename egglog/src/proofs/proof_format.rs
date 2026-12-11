@@ -80,7 +80,7 @@ pub(super) enum HeadConclusion {
 }
 
 /// A [`ProofStore`] is similar to a [`TermDag`].
-/// It's a hash-consed arena enabling proofs to share sub-proofs.
+/// It's an arena in which proofs name their sub-proofs by ID, so they can share them.
 /// We refer to proofs with a [`ProofId`] which is an index into the store, used with [`ProofStore::get`] to retrieve the proof.
 #[derive(Clone)]
 pub struct ProofStore {

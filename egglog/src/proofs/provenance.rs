@@ -1080,7 +1080,6 @@ mod tests {
         let mut target = EGraph::default();
         target.parser.symbol_gen = graph.parser.symbol_gen.clone();
         let (commands, origins) = program
-            .commands
             .into_iter()
             .map(|item| (item.command, item.origin))
             .unzip();

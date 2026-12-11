@@ -74,14 +74,8 @@ fn wrapped_premise(store: &ProofStore, proof_id: ProofId) -> Option<ProofId> {
 impl EGraph {
     /// Prove that a row of `call`'s view exists, or fail if no proof can be
     /// found. Any encoded function has such a view, so this reaches a custom
-    /// function's rows too, not only a constructor's.
-    pub(crate) fn prove_exists(
-        &mut self,
-        call: &ResolvedCall,
-    ) -> Result<(ProofStore, ProofId), ProveExistsError> {
-        self.prove_exists_with(call, None)
-    }
-
+    /// function's rows too, not only a constructor's. `visit` receives the
+    /// source positions of the head conclusions the proof depends on.
     pub(crate) fn prove_exists_with(
         &mut self,
         call: &ResolvedCall,

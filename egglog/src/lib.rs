@@ -1270,32 +1270,32 @@ impl EGraph {
                 None => MergeFn::AssertEq,
             },
         };
-        // Proof-node relations are write-once records identified by a freshly
-        // minted final id; extraction only scans them.
-        let is_proof_node = decl.role.is_term_node()
+        // A firing relation holds write-once records keyed by a fresh ID;
+        // extraction only scans it.
+        let is_firing_relation = decl.role.is_term_node()
             && input
                 .last()
                 .is_some_and(|sort| sort.name() == self.proof_state.proof_datatype);
-        if is_proof_node {
+        if is_firing_relation {
             assert_eq!(
                 decl.subtype,
                 FunctionSubtype::Custom,
-                "proof-node relation `{}` must be a custom function",
+                "firing relation `{}` must be a custom function",
                 decl.name
             );
             assert!(
                 decl.merge.is_none(),
-                "proof-node relation `{}` cannot declare merge behavior",
+                "firing relation `{}` cannot declare merge behavior",
                 decl.name
             );
             assert!(
                 matches!(outputs.as_slice(), [output] if output.name() == "Unit"),
-                "proof-node relation `{}` must have exactly one Unit output",
+                "firing relation `{}` must have exactly one Unit output",
                 decl.name
             );
             assert!(
                 input.last().is_some_and(|sort| sort.is_eq_sort()),
-                "proof-node relation `{}` must end in an eq-sort id",
+                "firing relation `{}` must end in an eq-sort id",
                 decl.name
             );
         }
@@ -1322,7 +1322,7 @@ impl EGraph {
             backend_id: own_id,
         };
         let (kind, input_arity, output_arity) = function.table_read_projection();
-        let backend_id = if is_proof_node {
+        let backend_id = if is_firing_relation {
             self.backend.add_internal_flat_table(config)
         } else {
             self.backend
@@ -2636,11 +2636,7 @@ impl EGraph {
                     self.provenance_state.as_mut().unwrap(),
                 )
             } else {
-                lowered
-                    .commands
-                    .into_iter()
-                    .map(|item| item.command)
-                    .collect()
+                lowered.into_iter().map(|item| item.command).collect()
             };
             let mut new_typechecked = vec![];
             for new_cmd in term_encoding_added {
