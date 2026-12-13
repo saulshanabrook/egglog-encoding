@@ -90,6 +90,29 @@ pub(crate) fn remove_globals(
     remover.declarations
 }
 
+/// The globals a rule with query `body` and actions `head` mentions, in the
+/// order it first mentions them.
+pub(crate) fn mentioned_globals(body: &[ResolvedFact], head: &ResolvedActions) -> Vec<ResolvedVar> {
+    let mut globals: IndexMap<String, ResolvedVar> = IndexMap::default();
+    let mut mention = |var: &ResolvedVar| {
+        // Type checking marks let binders as local, so only references to
+        // globals are kept.
+        if var.is_global_ref && !globals.contains_key(&var.name) {
+            globals.insert(var.name.clone(), var.clone());
+        }
+    };
+    for fact in body {
+        match fact {
+            GenericFact::Eq(_, lhs, rhs) => {
+                lhs.vars().chain(rhs.vars()).for_each(|var| mention(&var))
+            }
+            GenericFact::Fact(expr) => expr.vars().for_each(|var| mention(&var)),
+        }
+    }
+    head.visit_vars(&mut |_, var| mention(var));
+    globals.into_values().collect()
+}
+
 impl GlobalRemover<'_> {
     fn bind(&mut self, span: &Span, name: &ResolvedVar) -> (ResolvedCall, Vec<ResolvedExpr>) {
         let sort = name.sort.name().to_owned();
@@ -170,32 +193,20 @@ impl GlobalRemover<'_> {
             }
             GenericNCommand::NormRule { rule } => {
                 // The variable bound to each global the rule mentions, by the
-                // global's name, in order of first mention.
-                let mut bound: IndexMap<String, (ResolvedVar, ResolvedExpr)> = IndexMap::default();
-                let mut mention = |var: &ResolvedVar| {
-                    // Type checking marks let binders as local, so only
-                    // references to globals are bound.
-                    if var.is_global_ref && !bound.contains_key(&var.name) {
-                        let local = ResolvedVar {
-                            name: self.fresh.fresh(&var.name),
-                            sort: var.sort.clone(),
-                            is_global_ref: false,
-                        };
-                        bound.insert(
-                            var.name.clone(),
-                            (var.clone(), GenericExpr::Var(rule.span.clone(), local)),
-                        );
-                    }
-                };
-                for fact in &rule.body {
-                    match fact {
-                        GenericFact::Eq(_, lhs, rhs) => {
-                            lhs.vars().chain(rhs.vars()).for_each(|var| mention(&var))
-                        }
-                        GenericFact::Fact(expr) => expr.vars().for_each(|var| mention(&var)),
-                    }
-                }
-                rule.head.visit_vars(&mut |_, var| mention(var));
+                // global's name.
+                let bound: IndexMap<String, (ResolvedVar, ResolvedExpr)> =
+                    mentioned_globals(&rule.body, &rule.head)
+                        .into_iter()
+                        .map(|global| {
+                            let local = ResolvedVar {
+                                name: self.fresh.fresh(&global.name),
+                                sort: global.sort.clone(),
+                                is_global_ref: false,
+                            };
+                            let local = GenericExpr::Var(rule.span.clone(), local);
+                            (global.name.clone(), (global, local))
+                        })
+                        .collect();
                 if bound.is_empty() {
                     return vec![GenericNCommand::NormRule { rule }];
                 }

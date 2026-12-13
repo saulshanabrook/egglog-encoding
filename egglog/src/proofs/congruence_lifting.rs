@@ -8,9 +8,9 @@ use super::{
         ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
         is_container_side_condition,
     },
-    proof_support::{holds_sort, recomputable_premises},
     proof_format::{Justification, Proof, ProofId, Proposition},
     proof_head::{Firing, HeadPlan, HeadWalk},
+    proof_support::{holds_sort, recomputable_premises},
     provenance::ActionList,
     provenance_extraction::{Derivation, Derivations},
 };
@@ -18,7 +18,7 @@ use crate::{
     ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId, Value,
     ast::{
         Expr, FunctionSubtype, GenericAction, Literal, ResolvedAction, ResolvedExpr, ResolvedFact,
-        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule,
+        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule, remove_globals::mentioned_globals,
     },
     congruence::Origin,
     core::SpecializedPrimitive,
@@ -184,7 +184,7 @@ impl<'a> Lifter<'a> {
             Origin::ParentCollision => self.collision(proofs, node, true),
             Origin::ViewCollision => self.collision(proofs, node, false),
             Origin::Merge(function) => self.merge(proofs, node, list, function),
-            Origin::Rule { name, body } => self.rule(proofs, node, list, name, body),
+            Origin::Rule(name) => self.rule(proofs, node, list, name),
             Origin::Action(action) => self.action(proofs, node, list, *action),
         }
     }
@@ -367,14 +367,13 @@ impl<'a> Lifter<'a> {
         })
     }
 
-    /// The source rule `name` fired, matching `body`, its lowered query.
+    /// The source rule `name` fired.
     fn rule(
         &mut self,
         proofs: &mut ProofBuilder<'_>,
         node: &Derivation,
         list: &ActionList,
         name: &str,
-        body: &[ResolvedFact],
     ) -> Result<ProofId, Error> {
         let globals = self.globals;
         let rule = self
@@ -385,7 +384,7 @@ impl<'a> Lifter<'a> {
         let plan = self.plan(node.list, &rule.head.0);
         let column = column(&plan, node)?;
         let flat = self.flat_body(rule);
-        let matched = self.matched(proofs, rule, &flat, body, node, list)?;
+        let matched = self.matched(proofs, rule, &flat, node, list)?;
         let (premises, substitution) = rule_premises(proofs, rule, &flat, &matched)?;
         let evidence = self.evidence(node, list, list.matches)?;
 
@@ -566,55 +565,44 @@ impl<'a> Lifter<'a> {
     /// The proof of each fact of `flat`, `rule`'s flat body, that lifting
     /// does not recompute, from the rows a firing matched.
     ///
-    /// `body` is the query congruence lowering received for the rule: a read
-    /// of each global the rule mentions, then `flat` with each global
-    /// replaced by the variable its read binds.
+    /// The lowered rule matches the row binding each global `rule` mentions,
+    /// in the order of [`mentioned_globals`], then the rows of `flat`.
     fn matched(
         &mut self,
         proofs: &mut ProofBuilder<'_>,
         rule: &ResolvedRule,
         flat: &FlatBody,
-        body: &[ResolvedFact],
         node: &Derivation,
         list: &ActionList,
     ) -> Result<Vec<ProofId>, Error> {
-        let reads = body
-            .len()
-            .checked_sub(flat.facts.len())
-            .ok_or_else(|| fail(format!("rule {} lost a fact in lowering", rule.name)))?;
-        let (reads, body) = body.split_at(reads);
+        let body = &flat.facts;
         let mut matching = Matching::default();
         let mut consumed = 0;
-        // The proof of the next row the firing matched, which is of `table`.
-        let mut next_row = |lifted: &[ProofId], table: &str| {
+        // The next row the firing matched, and its proof.
+        let mut next_row = |lifted: &[ProofId]| {
             let row = &list.reads[consumed];
-            assert_eq!(row.table, table);
             let proof = node.premises[consumed]
                 .map(|premise| lifted[premise.0])
                 .ok_or_else(|| fail("a matched row has no derivation"))?;
             consumed += 1;
             Ok::<_, Error>((row, proof))
         };
-        for read in reads {
-            let ResolvedFact::Eq(
-                _,
-                ResolvedExpr::Call(_, ResolvedCall::Func(table), _),
-                ResolvedExpr::Var(_, var),
-            ) = read
-            else {
-                return Err(fail(format!("rule {} reads a global oddly", rule.name)));
-            };
-            let (row, proof) = next_row(&self.lifted, &table.name)?;
+        for global in mentioned_globals(body, &rule.head) {
+            let (row, proof) = next_row(&self.lifted)?;
+            if !self.graph.functions[&row.table].decl.role.is_global() {
+                return Err(fail(format!(
+                    "rule {} does not read {} where expected",
+                    rule.name, global.name
+                )));
+            }
             let value =
-                self.value_witness(proofs, node, list, row.row.last().unwrap(), table.output());
+                self.value_witness(proofs, node, list, row.row.last().unwrap(), &global.sort);
             if value.is_none() {
-                matching.globals.insert(var.name.clone(), proof);
+                matching.globals.insert(global.name.clone(), proof);
             }
             // The row proves the global's class equals its definition, the
             // term the rule's facts mean by it.
-            matching
-                .anchors
-                .insert(var.name.clone(), value.unwrap_or(proof));
+            matching.anchors.insert(global.name, value.unwrap_or(proof));
         }
         fn collect<'e>(expr: &'e ResolvedExpr, calls: &mut Vec<&'e ResolvedExpr>) {
             if let ResolvedExpr::Call(_, call, args) = expr {
@@ -640,7 +628,8 @@ impl<'a> Lifter<'a> {
                 let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
                     unreachable!()
                 };
-                let (row, proof) = next_row(&self.lifted, &function.name)?;
+                let (row, proof) = next_row(&self.lifted)?;
+                assert_eq!(row.table, function.name);
                 matching.calls.insert(expr.to_string(), proof);
                 output = row.row.last();
                 for (index, arg) in args.iter().enumerate() {
@@ -784,16 +773,15 @@ impl<'a> Lifter<'a> {
     }
 }
 
-/// What the rows a firing matched prove about its rule's lowered query.
+/// What the rows a firing matched prove about its rule's flat body.
 #[derive(Default)]
 struct Matching {
     /// The row each call matched, by the call's text.
     calls: HashMap<String, ProofId>,
     /// A proof ending at the term of each variable and argument, by its text.
     anchors: HashMap<String, ProofId>,
-    /// The row a variable was read from, for each variable bound to a global
-    /// whose value is not a plain base value. It proves the global's class
-    /// equals its definition.
+    /// The row binding each global whose value is not a plain base value, by
+    /// the global's name. It proves the global's class equals its definition.
     globals: HashMap<String, ProofId>,
 }
 
@@ -812,7 +800,7 @@ fn matching_output(
     }
 }
 
-/// A proof ending at the term `expr`, an expression of `rule`'s lowered query
+/// A proof ending at the term `expr`, an expression of `rule`'s flat body
 /// `body`, matched.
 fn body_expr(
     proofs: &mut ProofBuilder<'_>,
@@ -872,7 +860,7 @@ fn body_expr(
     })
 }
 
-/// The base value `expr`, a primitive computation in `rule`'s lowered query
+/// The base value `expr`, a primitive computation in `rule`'s flat body
 /// `body`, has in a firing.
 fn body_value(
     proofs: &mut ProofBuilder<'_>,

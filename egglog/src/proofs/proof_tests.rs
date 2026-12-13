@@ -1141,7 +1141,7 @@ mod tests {
                     .base_values()
                     .unwrap::<i64>(row.vals[evidence + 1]);
                 let (list, _) = registry.writes[index as usize / 2];
-                if let Some(Origin::Rule { name, .. }) = &registry.origins[list]
+                if let Some(Origin::Rule(name)) = &registry.origins[list]
                     && expected.contains(&name.as_str())
                 {
                     covered.insert(name.clone());

@@ -15,18 +15,14 @@ use crate::{ArcSort, Error};
 use head::ActionPlan;
 use std::iter::once;
 use std::slice::from_ref;
-use std::sync::Arc;
 
 /// What a firing of a generated command's actions means for the program this
 /// pass lowered. Rules, functions, and actions are named as that program
 /// names them.
 #[derive(Clone)]
 pub(crate) enum Origin {
-    /// A rule fired. `body` is the query this pass lowered for it.
-    Rule {
-        name: String,
-        body: Arc<[ResolvedFact]>,
-    },
+    /// The rule with this name fired.
+    Rule(String),
     /// The top-level action at this index among the program's actions ran.
     Action(usize),
     /// One term was given two parents.
@@ -433,10 +429,7 @@ impl<'a> CongruencePass<'a> {
         let ran =
             matches!(source, ResolvedNCommand::CoreAction(_)).then_some(Origin::Action(action));
         let mut fired = match source {
-            ResolvedNCommand::NormRule { rule } => Some(Origin::Rule {
-                name: rule.name,
-                body: rule.body.into(),
-            }),
+            ResolvedNCommand::NormRule { rule } => Some(Origin::Rule(rule.name)),
             _ => None,
         };
         lowered
