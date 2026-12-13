@@ -1,0 +1,8 @@
+; `fail` catches an input whose file cannot be read, and rolls back the rows
+; of an input that was read before the failure.
+(relation R (i64 i64))
+(fail (input R "no-such-file.csv"))
+(fail (input R "rows.csv") (input R "no-such-file.csv"))
+(fail (check (R 1 2)))
+(input R "rows.csv")
+(check (R 1 2) (R 3 4))

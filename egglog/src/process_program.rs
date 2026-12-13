@@ -526,16 +526,7 @@ impl EGraph {
                 };
             }
             ResolvedNCommand::Input { span, name, file } => {
-                // An encoded program (term/proof mode, or a replayed desugared
-                // program) declares nothing under the function's own name, so the
-                // name resolving to a view is what says the rows go into the
-                // encoded tables; a plain program targets a user
-                // relation/constructor loaded by the relation loader.
-                if self.functions.get(&name).is_some_and(|f| f.is_view()) {
-                    self.native_input(span, &name, file)?;
-                } else {
-                    self.input_file(span, &name, file)?;
-                }
+                self.input_file(span, &name, file)?;
             }
             ResolvedNCommand::Output { span, file, exprs } => {
                 let mut filename = self.fact_directory.clone().unwrap_or_default();

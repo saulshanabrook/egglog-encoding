@@ -2294,18 +2294,6 @@ impl EGraph {
         if function_type.subtype == FunctionSubtype::Custom {
             row_schema.extend(function_type.outputs.iter().cloned());
         }
-        Self::read_input_rows(fact_directory, &row_schema, span, file)
-    }
-
-    /// Read a TSV `file` into literal rows matching `row_schema` (one column per
-    /// sort). A `Unit` column contributes `Literal::Unit` without consuming a
-    /// field; `i64`/`f64`/`String` columns are parsed from the next field.
-    fn read_input_rows(
-        fact_directory: Option<&std::path::Path>,
-        row_schema: &[ArcSort],
-        span: &Span,
-        file: &str,
-    ) -> Result<Vec<Vec<Literal>>, Error> {
         let mut filename = fact_directory.map_or_else(PathBuf::new, PathBuf::from);
         filename.push(file);
 
@@ -2317,7 +2305,7 @@ impl EGraph {
         for line in contents.lines() {
             let mut fields = line.split('\t').map(str::trim);
             let mut row = Vec::with_capacity(row_schema.len());
-            for sort in row_schema {
+            for sort in &row_schema {
                 if sort.name() == "Unit" {
                     row.push(Literal::Unit);
                     continue;
@@ -2370,6 +2358,10 @@ impl EGraph {
         let parsed_contents =
             Self::read_input_file(self.fact_directory.as_deref(), &function_type, &span, &file)?;
         let func = self.functions.get_mut(func_name).unwrap();
+        debug_assert!(
+            !func.is_view(),
+            "the encodings load a file as one action per row"
+        );
         let unit_val = self.backend.base_values().get(());
         let parsed_contents = parsed_contents
             .into_iter()
@@ -2416,72 +2408,6 @@ impl EGraph {
         self.backend.flush_updates();
 
         log::info!("Read {num_facts} facts into {func_name} from '{file}'.");
-        Ok(())
-    }
-
-    /// Load `(input …)` facts into a lowered function's view. A row of a
-    /// constructor or relation gets a fresh e-class; a duplicate key is
-    /// resolved by the view's merge.
-    ///
-    /// The row shape is read off the view, so this also works when a desugared
-    /// program is replayed in a fresh e-graph.
-    fn native_input(&mut self, span: Span, func_name: &str, file: String) -> Result<(), Error> {
-        let view = self
-            .functions
-            .get(func_name)
-            .unwrap_or_else(|| panic!("Unrecognized function name {func_name}"));
-        let view_id = view.backend_id;
-        let has_payload = view.func_type.outputs.len() > 1;
-        // A constructor's and a relation's output is the e-class the load mints;
-        // a function's is a value the rows carry. That is the split the view
-        // records.
-        let output_is_minted = view.rows_are_enodes();
-        // The CSV columns: the view's children, plus any output they carry.
-        let mut csv_sorts: Vec<ArcSort> = view.func_type.input.clone();
-        if !output_is_minted {
-            csv_sorts.push(view.func_type.outputs[0].clone());
-        }
-
-        let rows = Self::read_input_rows(self.fact_directory.as_deref(), &csv_sorts, &span, &file)?;
-        let unit_val = self.backend.base_values().get(());
-        // Convert literals to values up front (ends the `&backend` borrow before minting).
-        let value_rows: Vec<Vec<Value>> = rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|lit| match lit {
-                        Literal::Int(v) => self.backend.base_values().get(*v),
-                        Literal::Float(v) => self
-                            .backend
-                            .base_values()
-                            .get::<F>(core_relations::Boxed::new(*v)),
-                        Literal::String(v) => self.backend.base_values().get::<S>(v.clone().into()),
-                        Literal::Unit => unit_val,
-                        Literal::Bool(_) => unreachable!(),
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let num_facts = value_rows.len();
-        let mut batch: Vec<(egglog_bridge::FunctionId, Vec<Value>)> = Vec::new();
-        for value_row in value_rows {
-            let fv = self.backend.fresh_id();
-
-            // View row. A constructor's view value-0 is the minted term id; a
-            // custom view stores the base output (already in `value_row`). A
-            // second output column, when the view declares one, holds `Unit`.
-            let mut vrow = value_row;
-            if output_is_minted {
-                vrow.push(fv);
-            }
-            if has_payload {
-                vrow.push(unit_val);
-            }
-            batch.push((view_id, vrow));
-        }
-        self.backend.add_values(batch);
-        log::info!("Natively loaded {num_facts} facts into {func_name} from '{file}'.");
         Ok(())
     }
 
@@ -2587,19 +2513,15 @@ impl EGraph {
                 desugared_before_proofs: vec![],
             })
         } else {
-            // The proof checker consumes the per-row top-level fiat actions.
-            let per_row_before_proofs = lower_inputs(self, resolved_before_proofs.clone())?;
-            // Execution keeps `(input …)` for native loading. Globals use the
-            // same desugaring as native execution, on the source type information.
-            for command in &resolved_before_proofs {
+            // Each loaded row is a top-level action, for execution and for
+            // the proof checker alike.
+            let per_row_before_proofs = lower_inputs(self, resolved_before_proofs)?;
+            for command in &per_row_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            let execution = if self.proof_state.proofs_enabled {
-                per_row_before_proofs.clone()
-            } else {
-                resolved_before_proofs
-            };
-            let flattened = flatten_program(execution);
+            // Globals use the same desugaring as native execution, on the
+            // source type information.
+            let flattened = flatten_program(per_row_before_proofs.clone());
             let typechecked_no_globals = self.lower_source_globals(flattened);
             let numbered_before = self.proof_state.global_actions_numbered;
             let state = self

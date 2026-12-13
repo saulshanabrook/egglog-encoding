@@ -1,27 +1,42 @@
-//! Materialize the source assertions used to check loaded facts.
+//! Loading `(input …)` files as source actions.
 
 use crate::ast::{FunctionSubtype, ResolvedAction, ResolvedExpr, ResolvedNCommand, Span};
 use crate::core::ResolvedCall;
 use crate::{EGraph, Error};
 
+/// Replace each `(input …)` command with one top-level action per row of its
+/// file. An input inside `fail` whose file cannot be read becomes a `panic`
+/// with the error, so the failure happens where `fail` catches it.
 pub(crate) fn lower_inputs(
     egraph: &EGraph,
     program: Vec<ResolvedNCommand>,
 ) -> Result<Vec<ResolvedNCommand>, Error> {
+    lower(egraph, program, false)
+}
+
+fn lower(
+    egraph: &EGraph,
+    program: Vec<ResolvedNCommand>,
+    failing: bool,
+) -> Result<Vec<ResolvedNCommand>, Error> {
     let mut lowered = Vec::with_capacity(program.len());
     for command in program {
-        if let ResolvedNCommand::Input { span, name, file } = &command {
-            lowered.extend(
-                input_actions(egraph, span, name, file)?
-                    .into_iter()
-                    .map(ResolvedNCommand::CoreAction),
-            );
-        } else if let ResolvedNCommand::Fail(span, nested) = command {
-            // Input errors belong to execution, where `fail` catches them.
-            let commands = lower_inputs(egraph, nested.clone()).unwrap_or(nested);
-            lowered.push(ResolvedNCommand::Fail(span, commands));
-        } else {
-            lowered.push(command);
+        match command {
+            ResolvedNCommand::Input { span, name, file } => {
+                match input_actions(egraph, &span, &name, &file) {
+                    Ok(actions) => {
+                        lowered.extend(actions.into_iter().map(ResolvedNCommand::CoreAction));
+                    }
+                    Err(error) if failing => lowered.push(ResolvedNCommand::CoreAction(
+                        ResolvedAction::Panic(span, error.to_string()),
+                    )),
+                    Err(error) => return Err(error),
+                }
+            }
+            ResolvedNCommand::Fail(span, nested) => {
+                lowered.push(ResolvedNCommand::Fail(span, lower(egraph, nested, true)?));
+            }
+            command => lowered.push(command),
         }
     }
     Ok(lowered)
