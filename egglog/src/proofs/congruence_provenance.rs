@@ -59,7 +59,7 @@ impl ProvenanceRegistry {
         graph: &EGraph,
         roots: &[Evidence],
         globals: &HashMap<String, TermId>,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
     ) -> Result<Vec<ProofId>, Error> {
         let (derivations, roots) =
             Derivations::extract(graph, &self.lists, &self.writes, &self.missing, roots)?;

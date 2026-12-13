@@ -70,13 +70,13 @@ impl HeadEvidence {
     fn bridges_after<'e>(
         &'e self,
         taken: usize,
-    ) -> Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'e> {
+    ) -> Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'e> {
         let mut rest = self.bridges.iter().copied().skip(taken);
         Box::new(move |_, _| rest.next())
     }
 
     /// Each global's connector, from its term as written to the row binding it.
-    fn connectors(&self, proofs: &mut ProofBuilder<'_>) -> HashMap<String, ProofId> {
+    fn connectors(&self, proofs: &mut ProofBuilder) -> HashMap<String, ProofId> {
         self.globals
             .iter()
             .map(|(name, proof)| (name.clone(), proofs.sym(*proof)))
@@ -117,7 +117,7 @@ pub(super) fn lift(
     origins: &[Option<Origin>],
     globals: &HashMap<String, TermId>,
     derivations: &Derivations,
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
 ) -> Result<Vec<ProofId>, Error> {
     let mut lifter = Lifter {
         graph,
@@ -167,7 +167,7 @@ struct Lifter<'a> {
 
 impl<'a> Lifter<'a> {
     /// The proof of the row `node` derives. Its premises are already lifted.
-    fn node(&mut self, proofs: &mut ProofBuilder<'_>, node: &Derivation) -> Result<ProofId, Error> {
+    fn node(&mut self, proofs: &mut ProofBuilder, node: &Derivation) -> Result<ProofId, Error> {
         let list = &self.lists[node.list];
         let origins = self.origins;
         let origin = origins[node.list]
@@ -206,7 +206,7 @@ impl<'a> Lifter<'a> {
     /// One term's two rows were merged: `hi` was displaced and `lo` kept.
     fn collision(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         node: &Derivation,
         parent: bool,
     ) -> Result<ProofId, Error> {
@@ -227,7 +227,7 @@ impl<'a> Lifter<'a> {
     /// A row of `function` was rewritten over the representatives of `columns`.
     fn rebuild(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         node: &Derivation,
         list: &ActionList,
         function: &String,
@@ -298,7 +298,7 @@ impl<'a> Lifter<'a> {
     /// The merge expression of `function` ran on two colliding rows.
     fn merge(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         node: &Derivation,
         list: &ActionList,
         function: &String,
@@ -331,7 +331,7 @@ impl<'a> Lifter<'a> {
         let mut firing = Firing::new(
             function,
             &plan,
-            bindings,
+            HeadWalk::new(bindings),
             Vec::new(),
             IndexMap::default(),
             evidence.bridges_after(0),
@@ -370,7 +370,7 @@ impl<'a> Lifter<'a> {
     /// The source rule `name` fired.
     fn rule(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         node: &Derivation,
         list: &ActionList,
         name: &str,
@@ -388,40 +388,24 @@ impl<'a> Lifter<'a> {
         let (premises, substitution) = rule_premises(proofs, rule, &flat, &matched)?;
         let evidence = self.evidence(node, list, list.matches)?;
 
-        // This row carries on the walk the last row of the same firing left
-        // off at, which brings the bindings that row seeded it with.
-        let carried = self.walks.remove(&node.firing);
-        let bindings = match &carried {
-            Some(_) => HashMap::default(),
-            None => {
-                // Keep only the globals this head reads, rather than copying
-                // every program global into every firing.
-                let mut bindings = HashMap::default();
-                rule.head.visit_vars(&mut |_, var| {
-                    if let Some(&term) = globals.get(&var.name) {
-                        bindings.insert(var.name.clone(), term);
-                    }
-                });
-                bindings.extend(substitution.iter().map(|(var, term)| (var.clone(), *term)));
-                bindings
-            }
-        };
+        let walk = self.walk(node, || {
+            // Keep only the globals this head reads, rather than copying
+            // every program global into every firing.
+            let mut bindings = HashMap::default();
+            rule.head.visit_vars(&mut |_, var| {
+                if let Some(&term) = globals.get(&var.name) {
+                    bindings.insert(var.name.clone(), term);
+                }
+            });
+            bindings.extend(substitution.iter().map(|(var, term)| (var.clone(), *term)));
+            bindings
+        });
         // A global's value is in every substitution, so recording it in the
         // proof would only repeat the program.
         let mut recorded = substitution;
         recorded.retain(|var, _term| !globals.contains_key(var));
-        let taken = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
-        let mut firing = Firing::new(
-            &rule.name,
-            &plan,
-            bindings,
-            premises,
-            recorded,
-            evidence.bridges_after(taken),
-        );
-        if let Some(walk) = carried {
-            firing.carry_on(walk);
-        }
+        let bridges = evidence.bridges_after(walk.bridges_taken());
+        let mut firing = Firing::new(&rule.name, &plan, walk, premises, recorded, bridges);
         firing.connectors(evidence.connectors(proofs));
         let proof = firing.column(proofs, column);
         self.walks.insert(node.firing, firing.into_walk());
@@ -431,7 +415,7 @@ impl<'a> Lifter<'a> {
     /// The top-level action at index `action` ran.
     fn action(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         node: &Derivation,
         list: &ActionList,
         action: usize,
@@ -450,20 +434,17 @@ impl<'a> Lifter<'a> {
             Some(column(&plan, node)?)
         };
         let evidence = self.evidence(node, list, 0)?;
-        let carried = self.walks.remove(&node.firing);
-        let mut bindings = HashMap::default();
-        if carried.is_none() {
+        let walk = self.walk(node, || {
+            let mut bindings = HashMap::default();
             source.visit_vars(&mut |_, var| {
                 if let Some(&term) = globals.get(&var.name) {
                     bindings.insert(var.name.clone(), term);
                 }
             });
-        }
-        let taken = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
-        let mut firing = Firing::global(action, &plan, bindings, evidence.bridges_after(taken));
-        if let Some(walk) = carried {
-            firing.carry_on(walk);
-        }
+            bindings
+        });
+        let bridges = evidence.bridges_after(walk.bridges_taken());
+        let mut firing = Firing::global(action, &plan, walk, bridges);
         firing.connectors(evidence.connectors(proofs));
         let proof = match column {
             Some(column) => firing.column(proofs, column),
@@ -471,6 +452,17 @@ impl<'a> Lifter<'a> {
         };
         self.walks.insert(node.firing, firing.into_walk());
         Ok(proof)
+    }
+
+    /// The walk of the firing `node` belongs to: the one the last row of the
+    /// same firing left behind, or a new one over the bindings `seed` gives.
+    fn walk(
+        &mut self,
+        node: &Derivation,
+        seed: impl FnOnce() -> HashMap<String, TermId>,
+    ) -> HeadWalk {
+        let carried = self.walks.remove(&node.firing);
+        carried.unwrap_or_else(|| HeadWalk::new(seed()))
     }
 
     /// The plan of `actions`, the source head the action list `list` lowers.
@@ -531,7 +523,7 @@ impl<'a> Lifter<'a> {
     /// proof. `None` for sorts whose values are equality classes.
     fn value_witness(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         node: &Derivation,
         list: &ActionList,
         column: &Expr,
@@ -567,7 +559,7 @@ impl<'a> Lifter<'a> {
     /// in the order of [`mentioned_globals`], then the rows of `flat`.
     fn matched(
         &mut self,
-        proofs: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         rule: &ResolvedRule,
         flat: &FlatBody,
         node: &Derivation,
@@ -674,15 +666,14 @@ impl<'a> Lifter<'a> {
         // The anchor `name` gives whatever a fact equates with it. A global's
         // own anchor ends at its definition; anything equal to the global is
         // the global's class, whose term its row proof starts at.
-        let shared =
-            |proofs: &mut ProofBuilder<'_>, anchors: &HashMap<String, ProofId>, name: &str| {
-                let proof = *anchors.get(name)?;
-                Some(if globals.contains_key(name) {
-                    reflexive_at_lhs(proofs, proof)
-                } else {
-                    proof
-                })
-            };
+        let shared = |proofs: &mut ProofBuilder, anchors: &HashMap<String, ProofId>, name: &str| {
+            let proof = *anchors.get(name)?;
+            Some(if globals.contains_key(name) {
+                reflexive_at_lhs(proofs, proof)
+            } else {
+                proof
+            })
+        };
         for _ in 0..body.len() {
             for fact in body {
                 if let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
@@ -786,7 +777,7 @@ struct Matching {
 /// A proof ending at the output of the row `proof` proves `function` has,
 /// whose output follows `inputs` arguments.
 fn matching_output(
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
     function: &FuncType,
     inputs: usize,
     proof: ProofId,
@@ -801,7 +792,7 @@ fn matching_output(
 /// A proof ending at the term `expr`, an expression of `rule`'s flat body
 /// `body`, matched.
 fn body_expr(
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
     rule: &ResolvedRule,
     body: &[ResolvedFact],
     matching: &Matching,
@@ -861,7 +852,7 @@ fn body_expr(
 /// The base value `expr`, a primitive computation in `rule`'s flat body
 /// `body`, has in a firing.
 fn body_value(
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
     rule: &ResolvedRule,
     body: &[ResolvedFact],
     matching: &Matching,
@@ -904,7 +895,7 @@ fn body_value(
 /// `rule`'s body read an element out of a container with `primitive`. Proves
 /// the element exists, from the proofs ending at the primitive's arguments.
 fn element_read(
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
     rule: &ResolvedRule,
     primitive: &SpecializedPrimitive,
     arguments: &[ProofId],
@@ -981,7 +972,7 @@ fn column(plan: &HeadPlan, node: &Derivation) -> Result<usize, Error> {
 /// `f(inputs.., output)`: the view head, the shared inputs, and the two
 /// outputs.
 fn merge_premise_view(
-    proofs: &ProofBuilder<'_>,
+    proofs: &ProofBuilder,
     old: ProofId,
     new: ProofId,
 ) -> (String, Vec<TermId>, TermId, TermId) {
@@ -1004,7 +995,7 @@ fn merge_premise_view(
 /// The premise of a [`recomputable_premises`] fact: a fact needing no
 /// premise, over the base value `fact` evaluates to under `substitution`.
 fn recomputed_premise(
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
     rule_name: &str,
     fact: &ResolvedFact,
     substitution: &IndexMap<String, TermId>,
@@ -1044,7 +1035,7 @@ fn recomputed_premise(
 /// body order. A recomputable fact's premise is rebuilt by evaluating the
 /// fact against the bindings the earlier facts gave.
 fn rule_premises(
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
     rule: &ResolvedRule,
     flat: &FlatBody,
     matched: &[ProofId],

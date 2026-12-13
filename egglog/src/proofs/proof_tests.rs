@@ -7,11 +7,11 @@ mod tests {
     use crate::congruence::Origin;
     use crate::proofs::congruence_lifting::global_bindings;
     use crate::proofs::flatten::{self, flat_body, flatten_program};
-    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
+    use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
-    use crate::proofs::proof_head::{Firing, HeadPlan};
+    use crate::proofs::proof_head::{Firing, HeadPlan, HeadWalk};
     use crate::util::{HashMap, HashSet, IndexMap, SymbolGen};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
@@ -834,7 +834,7 @@ mod tests {
     /// A bridge supply for a firing where every term the head builds is new, so
     /// each one interns into itself. It never runs dry, so a walk drawing on it
     /// reaches the end of the head.
-    fn interns_into_itself(store: &mut ProofBuilder<'_>, to_canonical: ProofId) -> Option<ProofId> {
+    fn interns_into_itself(store: &mut ProofBuilder, to_canonical: ProofId) -> Option<ProofId> {
         Some(store.reflexive(to_canonical))
     }
 
@@ -859,30 +859,28 @@ mod tests {
         let plan = HeadPlan::new(&rule.head.0);
         let mut dag = TermDag::default();
         let inputs = head_input_bindings(&rule.head.0, &mut dag);
-        let mut whole = ProofStore::new(dag.clone(), HashMap::default(), HashSet::default());
-        let mut whole_synthesis = Synthesis::default();
+        let mut whole = ProofBuilder::new(ProofStore::new(
+            dag.clone(),
+            HashMap::default(),
+            HashSet::default(),
+        ));
         let mut uninterrupted = Firing::new(
             &rule.name,
             &plan,
-            inputs.clone(),
+            HeadWalk::new(inputs.clone()),
             vec![],
             IndexMap::default(),
             Box::new(interns_into_itself),
         );
-        let expected = uninterrupted
-            .proofs(&mut ProofBuilder {
-                store: &mut whole,
-                synthesis: &mut whole_synthesis,
-            })
-            .to_vec();
+        let expected = uninterrupted.proofs(&mut whole).to_vec();
 
-        let mut resumed = ProofStore::new(dag, HashMap::default(), HashSet::default());
-        let mut resumed_synthesis = Synthesis::default();
+        let mut resumed =
+            ProofBuilder::new(ProofStore::new(dag, HashMap::default(), HashSet::default()));
         let mut remaining = 1;
         let mut partial = Firing::new(
             &rule.name,
             &plan,
-            inputs,
+            HeadWalk::new(inputs),
             vec![],
             IndexMap::default(),
             Box::new(move |store, proof| {
@@ -893,30 +891,20 @@ mod tests {
                 interns_into_itself(store, proof)
             }),
         );
-        partial.proofs(&mut ProofBuilder {
-            store: &mut resumed,
-            synthesis: &mut resumed_synthesis,
-        });
+        partial.proofs(&mut resumed);
         let walk = partial.into_walk();
         assert!(walk.reaches() > 0);
         let mut continuation = Firing::new(
             &rule.name,
             &plan,
-            HashMap::default(),
+            walk,
             vec![],
             IndexMap::default(),
             Box::new(interns_into_itself),
         );
-        continuation.carry_on(walk);
-        assert_eq!(
-            continuation.proofs(&mut ProofBuilder {
-                store: &mut resumed,
-                synthesis: &mut resumed_synthesis
-            }),
-            expected
-        );
-        assert_eq!(resumed.id_to_proof, whole.id_to_proof);
-        assert_eq!(resumed.term_dag, whole.term_dag);
+        assert_eq!(continuation.proofs(&mut resumed), expected);
+        assert_eq!(resumed.store.id_to_proof, whole.store.id_to_proof);
+        assert_eq!(resumed.store.term_dag, whole.store.term_dag);
     }
 
     /// Stand a distinct constant in for every variable a rule head reads but
@@ -1027,31 +1015,28 @@ mod tests {
 
             let plan = HeadPlan::new(actions);
             let mut store = ProofStore::new(term_dag, HashMap::default(), HashSet::default());
-            let mut store_synthesis = Synthesis::default();
             let expected = head_conclusions(&rule.name, actions, inputs.clone(), &mut store);
+            let mut proofs = ProofBuilder::new(store);
             // No premises, and every term the head builds interns into itself, so
             // each column states the head's conclusion there rather than one about
             // an e-class it interned into — and the walk reaches the whole head.
             let mut firing = Firing::new(
                 &rule.name,
                 &plan,
-                inputs,
+                HeadWalk::new(inputs),
                 vec![],
                 IndexMap::default(),
                 Box::new(interns_into_itself),
             );
             let columns: Vec<_> = firing
-                .proofs(&mut ProofBuilder {
-                    store: &mut store,
-                    synthesis: &mut store_synthesis,
-                })
+                .proofs(&mut proofs)
                 .iter()
                 .flatten()
                 .copied()
                 .collect();
             let stated: HashSet<_> = columns
                 .into_iter()
-                .map(|proof| store.get(proof).proposition().clone())
+                .map(|proof| proofs.store.get(proof).proposition().clone())
                 .collect();
             for (what, prop) in expected {
                 assert!(
@@ -1158,17 +1143,14 @@ mod tests {
         let program = graph.proof_checking_program();
         let mut store = ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
         let globals = global_bindings(program, &mut store.term_dag).unwrap();
-        let mut synthesis = Synthesis::default();
-        let mut proofs = ProofBuilder {
-            store: &mut store,
-            synthesis: &mut synthesis,
-        };
+        let mut proofs = ProofBuilder::new(store);
         let roots = registry
             .lift(&graph, &roots, &globals, &mut proofs)
             .unwrap();
         flatten::lift(program, &mut proofs);
         for proof in roots {
-            store
+            proofs
+                .store
                 .check_proof(proof, graph.proof_checking_program())
                 .unwrap();
         }

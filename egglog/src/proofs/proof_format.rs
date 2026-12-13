@@ -534,7 +534,7 @@ impl Proof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
+    use crate::proofs::proof_builder::ProofBuilder;
 
     /// A step that names a child it does not start at is rejected rather than
     /// minting a proof of an equality nothing established.
@@ -544,12 +544,8 @@ mod tests {
         let mut dag = TermDag::default();
         let [a, b, c] = ["a", "b", "c"].map(|name| dag.app(name.to_string(), vec![]));
         let app = dag.app("f".to_string(), vec![a, b]);
-        let mut store = ProofStore::new(dag, HashMap::default(), HashSet::default());
-        let mut synthesis = Synthesis::default();
-        let mut proofs = ProofBuilder {
-            store: &mut store,
-            synthesis: &mut synthesis,
-        };
+        let store = ProofStore::new(dag, HashMap::default(), HashSet::default());
+        let mut proofs = ProofBuilder::new(store);
         let row = proofs.fiat(app, app);
         let step = proofs.fiat(a, c);
         proofs.congr(row, 1, step);

@@ -3,7 +3,7 @@
 use super::congruence_lifting::global_bindings;
 use super::flatten;
 use super::ground::{Node, Row, fail};
-use super::proof_builder::{ProofBuilder, Synthesis, reflexive_at_rhs};
+use super::proof_builder::{ProofBuilder, reflexive_at_rhs};
 use super::proof_format::{Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_origin::{ProofVisitor, visit_origins};
 use super::provenance_extraction::Evidence;
@@ -14,8 +14,7 @@ use std::iter::once;
 /// [`Proofs::record`] they are about the checking program with its queries
 /// flattened.
 pub(super) struct Proofs<'program> {
-    pub(super) store: ProofStore,
-    synthesis: Synthesis,
+    pub(super) builder: ProofBuilder,
     /// The term the checking program binds each global to.
     pub(super) globals: HashMap<String, TermId>,
     program: &'program [ResolvedNCommand],
@@ -55,20 +54,11 @@ impl<'program> Proofs<'program> {
         let globals = global_bindings(program, &mut store.term_dag)
             .unwrap_or_else(|_| panic!("failed to gather globals from program"));
         let mut proofs = Self {
-            store,
-            synthesis: Synthesis::default(),
+            builder: ProofBuilder::new(store),
             globals,
             program,
         };
-        let lifted = registry.lift(
-            egraph,
-            rows,
-            &proofs.globals,
-            &mut ProofBuilder {
-                store: &mut proofs.store,
-                synthesis: &mut proofs.synthesis,
-            },
-        )?;
+        let lifted = registry.lift(egraph, rows, &proofs.globals, &mut proofs.builder)?;
         Ok((proofs, lifted))
     }
 
@@ -98,50 +88,43 @@ impl<'program> Proofs<'program> {
         Ok((proofs, nodes))
     }
 
-    fn builder(&mut self) -> ProofBuilder<'_> {
-        ProofBuilder {
-            store: &mut self.store,
-            synthesis: &mut self.synthesis,
-        }
-    }
-
     pub(super) fn lhs(&self, proof: ProofId) -> TermId {
-        self.store.get(proof).lhs()
+        self.builder.store.get(proof).lhs()
     }
 
     pub(super) fn rhs(&self, proof: ProofId) -> TermId {
-        self.store.get(proof).rhs()
+        self.builder.store.get(proof).rhs()
     }
 
     /// `term = term`, for a term that needs no evidence.
     pub(super) fn fiat(&mut self, term: TermId) -> ProofId {
-        self.builder().fiat(term, term)
+        self.builder.fiat(term, term)
     }
 
     /// Reverse an equality.
     pub(super) fn sym(&mut self, proof: ProofId) -> ProofId {
-        self.builder().sym(proof)
+        self.builder.sym(proof)
     }
 
     /// Compose equalities. Panics unless their middle terms agree.
     pub(super) fn trans(&mut self, left: ProofId, right: ProofId) -> ProofId {
-        self.builder().trans(left, right)
+        self.builder.trans(left, right)
     }
 
     /// Establish reflexivity at a proof's right endpoint.
     fn reflexive(&mut self, proof: ProofId) -> ProofId {
-        reflexive_at_rhs(&mut self.builder(), proof)
+        reflexive_at_rhs(&mut self.builder, proof)
     }
 
     /// Establish reflexivity at a child of the right endpoint. The child must exist.
     pub(super) fn project(&mut self, proof: ProofId, child: usize) -> ProofId {
-        self.builder().push_projection(proof, child)
+        self.builder.push_projection(proof, child)
     }
 
     /// Rewrite a child of the right endpoint. Panics unless `step` starts at
     /// that child.
     pub(super) fn congr(&mut self, proof: ProofId, child: usize, step: ProofId) -> ProofId {
-        self.builder().congr(proof, child, step)
+        self.builder.congr(proof, child, step)
     }
 
     /// The equalities `roots` depend on, themselves included. The marker of
@@ -154,7 +137,7 @@ impl<'program> Proofs<'program> {
             if !seen.insert(id) {
                 continue;
             }
-            let justification = self.store.get(id).justification();
+            let justification = self.builder.store.get(id).justification();
             if !matches!(justification, Justification::Eval) {
                 result.push(id);
             }
@@ -209,7 +192,7 @@ impl<'program> Proofs<'program> {
             if !seen.insert(term) {
                 continue;
             }
-            if let Term::App(_, children) = self.store.term_dag.get(term) {
+            if let Term::App(_, children) = self.builder.store.term_dag.get(term) {
                 for (index, &child) in children.iter().enumerate().rev() {
                     let mut path = path.clone();
                     path.push(index);
@@ -225,10 +208,10 @@ impl<'program> Proofs<'program> {
 
     /// Whether reflexivity is justified by a literal or a base value constructor.
     fn value_term(&self, term: TermId) -> bool {
-        match self.store.term_dag.get(term) {
+        match self.builder.store.term_dag.get(term) {
             Term::Lit(_) => true,
             Term::App(head, children) => {
-                self.store.prim_value_constructors.contains(head)
+                self.builder.store.prim_value_constructors.contains(head)
                     && children.iter().all(|&child| self.value_term(child))
             }
             Term::Var(_) => false,
@@ -240,15 +223,15 @@ impl<'program> Proofs<'program> {
         if let Some(&proof) = arguments.iter().find(|&&proof| self.lhs(proof) == term) {
             return self.rhs(proof);
         }
-        if let Term::App(head, children) = self.store.term_dag.get(term).clone()
-            && self.store.container_normalizers.contains_key(&head)
+        if let Term::App(head, children) = self.builder.store.term_dag.get(term).clone()
+            && self.builder.store.container_normalizers.contains_key(&head)
         {
             let children = children
                 .into_iter()
                 .map(|child| self.leader(child, arguments))
                 .collect();
-            let term = self.store.term_dag.app(head, children);
-            return self.store.normalize_container(term);
+            let term = self.builder.store.term_dag.app(head, children);
+            return self.builder.store.normalize_container(term);
         }
         term
     }
@@ -281,9 +264,9 @@ impl<'program> Proofs<'program> {
             // at every occurrence, then normalize the resulting container.
             let mut proof = self.reflexive(anchor);
             for &argument in arguments {
-                proof = self.store.expand_congr_all(proof, argument);
+                proof = self.builder.store.expand_congr_all(proof, argument);
             }
-            let proof = self.builder().normalize(proof);
+            let proof = self.builder.normalize(proof);
             if self.rhs(proof) != rhs {
                 return Err(mismatch());
             }
@@ -292,10 +275,10 @@ impl<'program> Proofs<'program> {
         let anchor = self.witness(rhs, evidence).ok_or_else(|| {
             fail(format!(
                 "Could not find term {} in the e-graph",
-                self.store.term_dag.to_string(lhs)
+                self.builder.store.term_dag.to_string(lhs)
             ))
         })?;
-        let Term::App(_, selected) = self.store.term_dag.get(lhs).clone() else {
+        let Term::App(_, selected) = self.builder.store.term_dag.get(lhs).clone() else {
             return Err(fail(
                 "a non-container primitive result needs an existing equality",
             ));
@@ -304,7 +287,7 @@ impl<'program> Proofs<'program> {
             .into_iter()
             .map(|term| Some((term, self.leader(term, arguments))))
             .collect::<Vec<_>>();
-        let Term::App(_, actual) = self.store.term_dag.get(self.rhs(anchor)).clone() else {
+        let Term::App(_, actual) = self.builder.store.term_dag.get(self.rhs(anchor)).clone() else {
             return Err(fail("a container witness must end at an application"));
         };
         let mut proof = self.reflexive(anchor);
@@ -321,12 +304,12 @@ impl<'program> Proofs<'program> {
             let step = self.sym(step);
             proof = self.congr(proof, index, step);
         }
-        let proof = self.store.normalize_step(proof);
+        let proof = self.builder.store.normalize_step(proof);
         let proof = self.sym(proof);
         if targets.iter().any(Option::is_some) || self.lhs(proof) != lhs || self.rhs(proof) != rhs {
             return Err(fail(format!(
                 "Could not find term {} in the e-graph",
-                self.store.term_dag.to_string(lhs)
+                self.builder.store.term_dag.to_string(lhs)
             )));
         }
         Ok(proof)
@@ -340,25 +323,23 @@ impl<'program> Proofs<'program> {
         visit: Option<&mut ProofVisitor<'_>>,
     ) -> ProofStore {
         let program = self.program;
-        let mut builder = self.builder();
-        flatten::lift(program, &mut builder);
+        flatten::lift(program, &mut self.builder);
         if let Some(visit) = visit {
-            let conclusions = builder.conclusions(roots);
-            visit_origins(program, &self.store, &conclusions, visit);
+            let conclusions = self.builder.conclusions(roots);
+            visit_origins(program, &self.builder.store, &conclusions, visit);
         }
-        self.store
+        self.builder.store
     }
 
     /// Capture the proofs `roots`, lifted to the checking program as written,
     /// for later use.
     pub(super) fn record(mut self, roots: Vec<ProofId>) -> RecordedProofs {
         let program = self.program;
-        let mut builder = self.builder();
-        flatten::lift(program, &mut builder);
-        let conclusions = builder.conclusions(&roots);
+        flatten::lift(program, &mut self.builder);
+        let conclusions = self.builder.conclusions(&roots);
         RecordedProofs {
             program_len: program.len(),
-            store: self.store,
+            store: self.builder.store,
             roots,
             conclusions,
         }

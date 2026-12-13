@@ -243,14 +243,22 @@ pub(crate) struct HeadWalk {
     /// The columns filled so far. `None` at a column the walk numbers but the
     /// head produces no proof for.
     proofs: Vec<Option<ProofId>>,
-    /// What the head's variables stand for, as the walk binds them. Empty until
-    /// the first walk, which seeds it with the globals and the substitution.
+    /// What the head's variables stand for, as the walk binds them.
     bindings: HashMap<String, TermId>,
     /// A variable holding a term the head built -> that term's connector.
     connectors: HashMap<String, ProofId>,
 }
 
 impl HeadWalk {
+    /// A walk yet to start. `bindings` must resolve every variable the head
+    /// reads: the globals and the body's substitution.
+    pub(crate) fn new(bindings: HashMap<String, TermId>) -> Self {
+        HeadWalk {
+            bindings,
+            ..HeadWalk::default()
+        }
+    }
+
     /// How far into the head this walk got.
     #[cfg(test)]
     pub(crate) fn reaches(&self) -> usize {
@@ -314,7 +322,7 @@ pub(crate) struct Firing<'a> {
     /// The bridges recorded with the row being proved, in the order the head
     /// interned them, each asked for with the proof of the term being interned.
     /// The supply runs dry inside the action that wrote the row.
-    bridges: Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'a>,
+    bridges: Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'a>,
     walk: HeadWalk,
     /// Where the action being walked began.
     action_start: ActionStart,
@@ -323,17 +331,16 @@ pub(crate) struct Firing<'a> {
 }
 
 impl<'a> Firing<'a> {
-    /// `bindings` must resolve every variable the head reads — the globals plus
-    /// the body's substitution — unless a walk is handed to [`Self::carry_on`],
-    /// which brings its own. `bridges` hands them over one at a time, starting
-    /// where that walk stopped taking.
+    /// `walk` is a new walk or the one an earlier row of this firing left
+    /// behind. `bridges` hands them over one at a time, starting where `walk`
+    /// stopped taking.
     pub(crate) fn new(
         rule_name: &'a str,
         plan: &'a HeadPlan,
-        bindings: HashMap<String, TermId>,
+        walk: HeadWalk,
         body_premises: Vec<ProofId>,
         substitution: IndexMap<String, TermId>,
-        bridges: Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'a>,
+        bridges: Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'a>,
     ) -> Self {
         Firing {
             rule_name,
@@ -345,10 +352,7 @@ impl<'a> Firing<'a> {
             body_premises,
             substitution,
             bridges,
-            walk: HeadWalk {
-                bindings,
-                ..HeadWalk::default()
-            },
+            walk,
             action_start: ActionStart::default(),
             dry: false,
         }
@@ -357,13 +361,13 @@ impl<'a> Firing<'a> {
     pub(crate) fn global(
         action: usize,
         plan: &'a HeadPlan,
-        bindings: HashMap<String, TermId>,
-        bridges: Box<dyn FnMut(&mut ProofBuilder<'_>, ProofId) -> Option<ProofId> + 'a>,
+        walk: HeadWalk,
+        bridges: Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'a>,
     ) -> Self {
         let mut firing = Self::new(
             "global action",
             plan,
-            bindings,
+            walk,
             Vec::new(),
             IndexMap::default(),
             bridges,
@@ -376,8 +380,8 @@ impl<'a> Firing<'a> {
         self.merge = Some((function, old, new));
     }
 
-    pub(crate) fn result(&mut self, store: &mut ProofBuilder<'_>) -> Option<ProofId> {
-        self.fill(store);
+    pub(crate) fn result(&mut self, proofs: &mut ProofBuilder) -> Option<ProofId> {
+        self.fill(proofs);
         self.result
     }
 
@@ -385,21 +389,16 @@ impl<'a> Firing<'a> {
         self.walk.connectors.extend(connectors);
     }
 
-    pub(crate) fn binding(&mut self, store: &mut ProofBuilder<'_>) -> ProofId {
-        self.fill(store);
+    pub(crate) fn binding(&mut self, proofs: &mut ProofBuilder) -> ProofId {
+        self.fill(proofs);
         let Some(GenericAction::Let(_, var, _)) = self.plan.head.actions.last() else {
             panic!("a global binding comes from a let action");
         };
         if let Some(&connector) = self.walk.connectors.get(&var.name) {
-            return store.sym(connector);
+            return proofs.sym(connector);
         }
         let term = self.walk.bindings[&var.name];
-        store.fiat(term, term)
-    }
-
-    /// Carry on from `walk`, which an earlier row of this firing left behind.
-    pub(crate) fn carry_on(&mut self, walk: HeadWalk) {
-        self.walk = walk;
+        proofs.fiat(term, term)
     }
 
     /// The walk to hand the next row of this firing. The action the supply ran
@@ -414,15 +413,15 @@ impl<'a> Firing<'a> {
     /// Every proof the head's lowering produces, by column. `None` at a column
     /// the walk numbers but the head produces no proof for.
     #[cfg(test)]
-    pub(crate) fn proofs(&mut self, store: &mut ProofBuilder<'_>) -> &[Option<ProofId>] {
-        self.fill(store);
+    pub(crate) fn proofs(&mut self, proofs: &mut ProofBuilder) -> &[Option<ProofId>] {
+        self.fill(proofs);
         &self.walk.proofs
     }
 
     /// The proof the head's lowering produces at `column`.
-    pub(crate) fn column(&mut self, store: &mut ProofBuilder<'_>, column: usize) -> ProofId {
+    pub(crate) fn column(&mut self, proofs: &mut ProofBuilder, column: usize) -> ProofId {
         let rule_name = self.rule_name;
-        self.fill(store);
+        self.fill(proofs);
         self.walk
             .proofs
             .get(column)
@@ -435,7 +434,7 @@ impl<'a> Firing<'a> {
 
     /// Walk the head as far as this row's bridges reach: to the end of the action
     /// that asks for one past them, which is the action that wrote the row.
-    fn fill(&mut self, store: &mut ProofBuilder<'_>) {
+    fn fill(&mut self, proofs: &mut ProofBuilder) {
         let head = &self.plan.head;
         while !self.dry && self.walk.next_action < head.actions.len() {
             self.action_start = self.walk.mark();
@@ -445,12 +444,12 @@ impl<'a> Firing<'a> {
                 GenericAction::Let(_, var, expr) => {
                     let connector = match (expr, head.construct_into.get(&var.name)) {
                         (ResolvedExpr::Call(..), Some(into)) => {
-                            self.guest(store, expr, &into.target)
+                            self.guest(proofs, expr, &into.target)
                         }
-                        (ResolvedExpr::Call(..), None) => self.call(store, expr),
+                        (ResolvedExpr::Call(..), None) => self.call(proofs, expr),
                         _ => self.connector(expr),
                     };
-                    let term = self.eval(store, expr);
+                    let term = self.eval(proofs, expr);
                     self.walk.bindings.insert(var.name.clone(), term);
                     if let Some(connector) = connector {
                         self.walk.connectors.insert(var.name.clone(), connector);
@@ -462,11 +461,11 @@ impl<'a> Firing<'a> {
                 GenericAction::Union(_, lhs, rhs) => {
                     let lhs_connector = self.connector(lhs);
                     let rhs_connector = self.connector(rhs);
-                    let lhs_term = self.eval(store, lhs);
-                    let rhs_term = self.eval(store, rhs);
+                    let lhs_term = self.eval(proofs, lhs);
+                    let rhs_term = self.eval(proofs, rhs);
                     self.claim(HeadPosition::Union, |this| {
                         let own =
-                            this.own(store, HeadProof::Own, Proposition::new(lhs_term, rhs_term));
+                            this.own(proofs, HeadProof::Own, Proposition::new(lhs_term, rhs_term));
                         match (lhs_connector, rhs_connector) {
                             // Nothing was built, so both endpoints' terms are the
                             // ones the head concluded over and the edge is that
@@ -474,17 +473,17 @@ impl<'a> Firing<'a> {
                             // asks for.
                             (None, None) => {
                                 this.own(
-                                    store,
+                                    proofs,
                                     HeadProof::EdgeFromLhs,
                                     Proposition::new(lhs_term, rhs_term),
                                 );
                                 this.own(
-                                    store,
+                                    proofs,
                                     HeadProof::EdgeFromRhs,
                                     Proposition::new(rhs_term, lhs_term),
                                 );
                             }
-                            operands => this.union_edge(store, own, operands),
+                            operands => this.union_edge(proofs, own, operands),
                         }
                     });
                 }
@@ -494,11 +493,11 @@ impl<'a> Firing<'a> {
                         steps.push((args.len(), connector));
                     }
                     let row = set_row_expr(span, func, args, value);
-                    let row_term = self.eval(store, &row);
+                    let row_term = self.eval(proofs, &row);
                     self.claim(HeadPosition::Set, |this| {
                         let own =
-                            this.own(store, HeadProof::Own, Proposition::new(row_term, row_term));
-                        let canonical = store.canonicalize(own, steps);
+                            this.own(proofs, HeadProof::Own, Proposition::new(row_term, row_term));
+                        let canonical = proofs.canonicalize(own, steps);
                         this.push(HeadProof::Canonical, Some(canonical));
                     });
                 }
@@ -531,12 +530,12 @@ impl<'a> Firing<'a> {
 
     /// Walk `call`, a call of a flat head, and answer with its connector when
     /// it holds a term the head built.
-    fn call(&mut self, store: &mut ProofBuilder<'_>, call: &ResolvedExpr) -> Option<ProofId> {
+    fn call(&mut self, proofs: &mut ProofBuilder, call: &ResolvedExpr) -> Option<ProofId> {
         let ResolvedExpr::Call(_, _, args) = call else {
             unreachable!("a flat head binds only calls at a position")
         };
         let steps = self.connectors_of(args);
-        let term = self.eval(store, call);
+        let term = self.eval(proofs, call);
         // A primitive or a global lookup builds nothing itself.
         let builds = constructor_operand(call).is_some();
         let position = if builds {
@@ -545,17 +544,17 @@ impl<'a> Firing<'a> {
             HeadPosition::Call
         };
         self.claim(position, |this| {
-            let own = this.own(store, HeadProof::Own, Proposition::new(term, term));
+            let own = this.own(proofs, HeadProof::Own, Proposition::new(term, term));
             if !builds {
-                let result = store.primitive_result(own, steps);
-                let proposition = store.store.get(result).proposition();
+                let result = proofs.primitive_result(own, steps);
+                let proposition = proofs.store.get(result).proposition();
                 return (proposition.lhs() != proposition.rhs()).then_some(result);
             }
-            let to_canonical = store.canonicalize(own, steps);
-            let canonical_reflexive = store.reflexive(to_canonical);
+            let to_canonical = proofs.canonicalize(own, steps);
+            let canonical_reflexive = proofs.reflexive(to_canonical);
             this.push(HeadProof::Canonical, Some(canonical_reflexive));
-            let connector = match this.bridge(store, to_canonical) {
-                Some(bridge) => store.connect(to_canonical, bridge),
+            let connector = match this.bridge(proofs, to_canonical) {
+                Some(bridge) => proofs.connect(to_canonical, bridge),
                 None => to_canonical,
             };
             this.push(HeadProof::Connector, Some(connector));
@@ -568,17 +567,17 @@ impl<'a> Firing<'a> {
     /// the guest's view row states that e-class equals the guest's term.
     fn guest(
         &mut self,
-        store: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         expr: &ResolvedExpr,
         target: &str,
     ) -> Option<ProofId> {
         let (_, args) =
             constructor_operand(expr).expect("a construct-into guest is a constructor application");
         let steps = self.connectors_of(args);
-        let term = self.eval(store, expr);
+        let term = self.eval(proofs, expr);
         self.claim(HeadPosition::Guest, |this| {
-            let own = this.own(store, HeadProof::Own, Proposition::new(term, term));
-            let to_canonical = store.canonicalize(own, steps);
+            let own = this.own(proofs, HeadProof::Own, Proposition::new(term, term));
+            let to_canonical = proofs.canonicalize(own, steps);
             let target_term = *this.walk.bindings.get(target).unwrap_or_else(|| {
                 panic!(
                     "rule {}'s construct-into target {target} is unbound",
@@ -586,14 +585,14 @@ impl<'a> Firing<'a> {
                 )
             });
             let edge = this.own(
-                store,
+                proofs,
                 HeadProof::DroppedEdge,
                 Proposition::new(target_term, term),
             );
             let target_connector = this.walk.connectors.get(target).copied();
-            let view = store.guest_view(edge, to_canonical, target_connector);
+            let view = proofs.guest_view(edge, to_canonical, target_connector);
             this.push(HeadProof::GuestView, Some(view));
-            let connector = store.connect(to_canonical, view);
+            let connector = proofs.connect(to_canonical, view);
             this.push(HeadProof::Connector, Some(connector));
             Some(connector)
         })
@@ -603,18 +602,18 @@ impl<'a> Firing<'a> {
     /// both endpoints' proofs end at one shared term.
     fn union_edge(
         &mut self,
-        store: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         own: ProofId,
         operands: (Option<ProofId>, Option<ProofId>),
     ) {
         let (lhs, rhs) = operands;
-        let (lhs_to, rhs_to) = store.union_to_shared(own, lhs, rhs);
+        let (lhs_to, rhs_to) = proofs.union_to_shared(own, lhs, rhs);
         for (from, max_pf, min_pf) in [
             (HeadProof::EdgeFromLhs, lhs_to, rhs_to),
             (HeadProof::EdgeFromRhs, rhs_to, lhs_to),
         ] {
-            let back = store.sym(min_pf);
-            let edge = store.trans(max_pf, back);
+            let back = proofs.sym(min_pf);
+            let edge = proofs.trans(max_pf, back);
             self.push(from, Some(edge));
         }
     }
@@ -673,12 +672,12 @@ impl<'a> Firing<'a> {
     /// The head's own conclusion, at the column holding `proof`.
     fn own(
         &mut self,
-        store: &mut ProofBuilder<'_>,
+        proofs: &mut ProofBuilder,
         proof: HeadProof,
         proposition: Proposition,
     ) -> ProofId {
         if let Some((function, old, new)) = &self.merge {
-            let id = store.push_shared_proof(
+            let id = proofs.push_shared_proof(
                 SynthKey::Merge(function.clone(), *old, *new, self.walk.proofs.len()),
                 Proof {
                     proposition,
@@ -706,7 +705,7 @@ impl<'a> Firing<'a> {
                 HeadProof::Own if matches!(current, GenericAction::Union(..)) => Some(false),
                 _ => None,
             };
-            let id = store.push_shared_proof(
+            let id = proofs.push_shared_proof(
                 SynthKey::Action(action, self.walk.proofs.len(), union),
                 Proof {
                     proposition,
@@ -720,8 +719,8 @@ impl<'a> Firing<'a> {
         let firing = *self
             .walk
             .firing
-            .get_or_insert_with(|| store.rule_firing(self.rule_name, &self.body_premises));
-        let id = store.push_shared_proof(
+            .get_or_insert_with(|| proofs.rule_firing(self.rule_name, &self.body_premises));
+        let id = proofs.push_shared_proof(
             SynthKey::Rule(firing, column),
             Proof {
                 proposition,
@@ -737,11 +736,11 @@ impl<'a> Firing<'a> {
     }
 
     /// The term `expr` evaluates to under the bindings in effect.
-    fn eval(&mut self, store: &mut ProofBuilder<'_>, expr: &ResolvedExpr) -> TermId {
+    fn eval(&mut self, proofs: &mut ProofBuilder, expr: &ResolvedExpr) -> TermId {
         eval_expr(
             self.rule_name,
             expr,
-            &mut store.store.term_dag,
+            &mut proofs.store.term_dag,
             &self.walk.bindings,
         )
         .unwrap_or_else(|err| panic!("rule {}'s head did not replay: {err}", self.rule_name))
@@ -751,10 +750,10 @@ impl<'a> Firing<'a> {
     /// the term the walk just built, saying which e-class it interned into.
     ///
     /// `None` once the supply has run dry, which ends the walk.
-    fn bridge(&mut self, store: &mut ProofBuilder<'_>, to_canonical: ProofId) -> Option<ProofId> {
+    fn bridge(&mut self, proofs: &mut ProofBuilder, to_canonical: ProofId) -> Option<ProofId> {
         let taken = self.walk.bridges_taken;
         self.walk.bridges_taken += 1;
-        let Some(bridge) = (self.bridges)(store, to_canonical) else {
+        let Some(bridge) = (self.bridges)(proofs, to_canonical) else {
             self.dry = true;
             return None;
         };
@@ -763,8 +762,8 @@ impl<'a> Firing<'a> {
         // the canonical term. A bridge that does not is one aligned to the wrong
         // term, which would otherwise compose into a proof of the wrong equality.
         assert_eq!(
-            store.store.get(bridge).rhs(),
-            store.store.get(to_canonical).rhs(),
+            proofs.store.get(bridge).rhs(),
+            proofs.store.get(to_canonical).rhs(),
             "rule {}'s bridge {taken} does not end at the canonical term",
             self.rule_name
         );
@@ -772,7 +771,7 @@ impl<'a> Firing<'a> {
     }
 }
 
-impl ProofBuilder<'_> {
+impl ProofBuilder {
     /// The proof that a term the head wrote equals the same term over its
     /// children's representatives: one `congr` per child the head built.
     pub(super) fn canonicalize(

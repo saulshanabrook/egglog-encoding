@@ -587,7 +587,7 @@ impl GroundProofs<'_, '_> {
         let term = self.terms.get(id).clone();
         let mut result = match term {
             TypedTerm::Lit(literal) => {
-                let term = self.proofs.store.term_dag.lit(literal);
+                let term = self.proofs.builder.store.term_dag.lit(literal);
                 GroundProof::Proof(self.proofs.fiat(term))
             }
             TypedTerm::App(ResolvedCall::Primitive(primitive), children) => {
@@ -598,15 +598,17 @@ impl GroundProofs<'_, '_> {
                 let (left, right): (Vec<_>, Vec<_>) =
                     children.iter().map(|proof| self.endpoints(proof)).unzip();
                 let validate = primitive.validator().expect("lookup requires validators");
-                let lhs = validate(&mut self.proofs.store.term_dag, &left).ok_or_else(|| {
-                    fail(format!("primitive {} failed validation", primitive.name()))
-                })?;
-                let rhs = validate(&mut self.proofs.store.term_dag, &right).ok_or_else(|| {
-                    fail(format!(
-                        "primitive {} failed validation at leaders",
-                        primitive.name()
-                    ))
-                })?;
+                let lhs =
+                    validate(&mut self.proofs.builder.store.term_dag, &left).ok_or_else(|| {
+                        fail(format!("primitive {} failed validation", primitive.name()))
+                    })?;
+                let rhs =
+                    validate(&mut self.proofs.builder.store.term_dag, &right).ok_or_else(|| {
+                        fail(format!(
+                            "primitive {} failed validation at leaders",
+                            primitive.name()
+                        ))
+                    })?;
                 let arguments = children
                     .iter()
                     .flat_map(GroundProof::arguments)

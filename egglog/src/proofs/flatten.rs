@@ -155,7 +155,7 @@ pub(crate) fn flatten_program(program: Vec<ResolvedNCommand>) -> Vec<ResolvedNCo
 fn lift_bindings(
     expr: &ResolvedExpr,
     flat: &mut impl Iterator<Item = ProofId>,
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
 ) -> Vec<(usize, ProofId)> {
     bound_arguments(expr)
         .map(|(position, argument)| {
@@ -173,7 +173,7 @@ fn lift_bindings(
 fn lift_fact(
     fact: &ResolvedFact,
     flat: &mut impl Iterator<Item = ProofId>,
-    proofs: &mut ProofBuilder<'_>,
+    proofs: &mut ProofBuilder,
 ) -> ProofId {
     let (left, right) = match fact {
         ResolvedFact::Eq(_, lhs, rhs) => (
@@ -215,7 +215,7 @@ fn lift_fact(
 /// variables. On return, each has one premise for each fact the rule was
 /// written with and binds only the rule's own variables. Other steps and all
 /// conclusions are unchanged. Panics if a rule step does not have this form.
-pub(crate) fn lift(program: &[ResolvedNCommand], proofs: &mut ProofBuilder<'_>) {
+pub(crate) fn lift(program: &[ResolvedNCommand], proofs: &mut ProofBuilder) {
     let rules = rules_by_name(program);
     let steps: Vec<ProofId> = proofs
         .store
@@ -271,7 +271,6 @@ pub(crate) fn lift(program: &[ResolvedNCommand], proofs: &mut ProofBuilder<'_>) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::proof_builder::Synthesis;
     use super::super::proof_format::{Proof, ProofStore, Proposition};
     use super::*;
     use crate::{EGraph, TermDag, TermId};
@@ -341,7 +340,7 @@ mod tests {
     fn lifting_reconstructs_a_nested_premise_from_existing_equalities() {
         let Nested {
             graph,
-            mut store,
+            store,
             child,
             parent,
             terms: [b, fb, ffb],
@@ -349,11 +348,7 @@ mod tests {
         let program = graph.proof_checking_program();
         let rule = rule(program);
         assert_eq!(flat_body(rule).len(), 2);
-        let mut synthesis = Synthesis::default();
-        let mut proofs = ProofBuilder {
-            store: &mut store,
-            synthesis: &mut synthesis,
-        };
+        let mut proofs = ProofBuilder::new(store);
         let mut flat = [child, parent].into_iter();
         let premise = lift_fact(&rule.body[0], &mut flat, &mut proofs);
         assert!(flat.next().is_none());
@@ -379,14 +374,14 @@ mod tests {
             premise_proofs,
             substitution,
             ..
-        } = store.get(step).justification()
+        } = proofs.store.get(step).justification()
         else {
             unreachable!()
         };
         assert_eq!(premise_proofs, &[premise]);
         assert_eq!(substitution.keys().collect::<Vec<_>>(), ["x"]);
-        store.check_proof(premise, program).unwrap();
-        store.check_proof(step, program).unwrap();
+        proofs.store.check_proof(premise, program).unwrap();
+        proofs.store.check_proof(step, program).unwrap();
     }
 
     /// The checker rejects the nested premise built from a child proof in
@@ -443,8 +438,8 @@ mod tests {
             .unwrap();
         let flattened = flatten_program(program.to_vec());
         for &root in &roots {
-            proofs.store.check_proof(root, &flattened).unwrap();
-            assert!(proofs.store.check_proof(root, program).is_err());
+            proofs.builder.store.check_proof(root, &flattened).unwrap();
+            assert!(proofs.builder.store.check_proof(root, program).is_err());
         }
         let mut store = proofs.finish(&roots, None);
         for &root in &roots {

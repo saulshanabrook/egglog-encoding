@@ -10,7 +10,7 @@ use crate::{
 /// The proofs already built in one [`ProofStore`], by what they are, so each
 /// distinct proof is one node. It is valid for that store alone.
 #[derive(Default)]
-pub(crate) struct Synthesis {
+struct Synthesis {
     synthesized: HashMap<SynthKey, ProofId>,
     rule_firings: HashMap<(String, Vec<ProofId>), RuleFiringId>,
 }
@@ -41,12 +41,19 @@ pub(crate) enum SynthKey {
 
 /// A [`ProofStore`] being added to, with the [`Synthesis`] of what was built
 /// in it.
-pub(crate) struct ProofBuilder<'a> {
-    pub(super) store: &'a mut ProofStore,
-    pub(super) synthesis: &'a mut Synthesis,
+pub(crate) struct ProofBuilder {
+    pub(super) store: ProofStore,
+    synthesis: Synthesis,
 }
 
-impl ProofBuilder<'_> {
+impl ProofBuilder {
+    pub(crate) fn new(store: ProofStore) -> Self {
+        Self {
+            store,
+            synthesis: Synthesis::default(),
+        }
+    }
+
     /// Carry argument equalities through an evaluated container primitive.
     /// Its term form can reorder, flatten, or drop arguments, so rewriting uses
     /// element terms rather than the primitive's argument positions.
@@ -56,7 +63,7 @@ impl ProofBuilder<'_> {
         arguments: Vec<(usize, ProofId)>,
     ) -> ProofId {
         fn elements(
-            builder: &mut ProofBuilder<'_>,
+            builder: &mut ProofBuilder,
             proof: ProofId,
             reverse: bool,
             out: &mut Vec<ProofId>,
@@ -225,7 +232,7 @@ impl ProofBuilder<'_> {
     }
 }
 
-impl ProofBuilder<'_> {
+impl ProofBuilder {
     /// `t = t` for the term `proof` ends at.
     pub(super) fn reflexive(&mut self, proof: ProofId) -> ProofId {
         let back = self.sym(proof);
@@ -294,14 +301,14 @@ impl ProofBuilder<'_> {
 }
 
 /// `t = t` for the term `proof` starts at.
-pub(super) fn reflexive_at_lhs(proofs: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
+pub(super) fn reflexive_at_lhs(proofs: &mut ProofBuilder, proof: ProofId) -> ProofId {
     let back = proofs.sym(proof);
     proofs.trans(proof, back)
 }
 
 /// `t = t` for the term `proof` ends at; `proof` itself when it is already
 /// reflexive.
-pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder<'_>, proof: ProofId) -> ProofId {
+pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder, proof: ProofId) -> ProofId {
     let proposition = proofs.store.get(proof).proposition();
     if proposition.lhs == proposition.rhs {
         return proof;
@@ -616,13 +623,11 @@ mod synthesis_tests {
 
     #[test]
     fn rule_firing_keys_preserve_structural_sharing() {
-        let mut proofs =
-            ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
-        let mut synthesis = Synthesis::default();
-        let mut store = ProofBuilder {
-            store: &mut proofs,
-            synthesis: &mut synthesis,
-        };
+        let mut store = ProofBuilder::new(ProofStore::new(
+            TermDag::default(),
+            HashMap::default(),
+            HashSet::default(),
+        ));
         let term = store.store.term_dag.app("A".into(), vec![]);
         let premise = Proof {
             proposition: Proposition::new(term, term),

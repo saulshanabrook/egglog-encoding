@@ -926,7 +926,7 @@ mod tests {
     use crate::congruence::{CongruencePass, CongruenceState, Origin};
     use crate::proofs::congruence_lifting::{global_bindings, lift};
     use crate::proofs::flatten::{self, flatten_program};
-    use crate::proofs::proof_builder::{ProofBuilder, Synthesis};
+    use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
     use crate::proofs::provenance_extraction::Derivations;
@@ -997,11 +997,7 @@ mod tests {
                 let mut store =
                     ProofStore::new(TermDag::default(), HashMap::default(), Default::default());
                 let globals = global_bindings(source, &mut store.term_dag).unwrap();
-                let mut synthesis = Synthesis::default();
-                let mut proofs = ProofBuilder {
-                    store: &mut store,
-                    synthesis: &mut synthesis,
-                };
+                let mut proofs = ProofBuilder::new(store);
                 let lifted = lift(
                     &graph,
                     source,
@@ -1014,7 +1010,7 @@ mod tests {
                 .unwrap();
                 flatten::lift(source, &mut proofs);
                 for root in &imported {
-                    store.check_proof(lifted[root.0], source).unwrap();
+                    proofs.store.check_proof(lifted[root.0], source).unwrap();
                 }
             }
         }
