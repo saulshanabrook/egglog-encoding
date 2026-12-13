@@ -8,7 +8,7 @@ use super::{
         ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
         is_container_side_condition,
     },
-    proof_encoding_helpers::{holds_sort, recomputable_premises},
+    proof_support::{holds_sort, recomputable_premises},
     proof_format::{Justification, Proof, ProofId, Proposition},
     proof_head::{Firing, HeadPlan, HeadWalk},
     provenance::ActionList,

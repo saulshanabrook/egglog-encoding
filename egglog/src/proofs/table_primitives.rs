@@ -1,6 +1,6 @@
 //! Runtime primitives for views and append-only provenance records.
 
-use crate::constraint::{assign, impossible};
+use crate::constraint::{Constraint, ImpossibleConstraint, assign, eq, impossible};
 use crate::exec_state::{Internal, RegistrySealed};
 use crate::*;
 
@@ -292,5 +292,63 @@ impl TypeConstraint for GetFreshTypeConstraint {
             Some(ss) => vec![assign(arg.clone(), ss.clone())],
             None => vec![],
         }
+    }
+}
+
+/// The `select-eq` primitive: `(select-eq test cand if-eq else) -> if-eq` when
+/// `test == cand`, else `else`. Typed `(T T P P) -> P` for any sorts `T` and `P`.
+///
+/// A recorded merge uses it to keep the evidence of a colliding row when the
+/// merged output equals that row's, so that merging a row with an equal one
+/// leaves the table unchanged and the program can saturate.
+#[derive(Clone)]
+pub(crate) struct SelectEqProof;
+
+impl Primitive for SelectEqProof {
+    fn name(&self) -> &str {
+        "select-eq"
+    }
+
+    fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
+        Box::new(SelectEqProofTypeConstraint { span: span.clone() })
+    }
+}
+
+impl PurePrim for SelectEqProof {
+    fn apply<'a, 'db>(&self, _state: PureState<'a, 'db>, args: &[Value]) -> Option<Value> {
+        let [test, cand, if_eq, els] = args else {
+            return None;
+        };
+        Some(if test == cand { *if_eq } else { *els })
+    }
+}
+
+struct SelectEqProofTypeConstraint {
+    span: Span,
+}
+
+impl TypeConstraint for SelectEqProofTypeConstraint {
+    fn get(
+        &self,
+        arguments: &[core::AtomTerm],
+        _typeinfo: &TypeInfo,
+    ) -> Vec<Box<dyn Constraint<core::AtomTerm, ArcSort>>> {
+        // `(test cand if-eq else) -> out`: `test`/`cand` share one sort;
+        // `if-eq`/`else`/`out` another.
+        if arguments.len() != 5 {
+            return vec![impossible(ImpossibleConstraint::ArityMismatch {
+                atom: core::Atom {
+                    span: self.span.clone(),
+                    head: "select-eq".to_string(),
+                    args: arguments.to_vec(),
+                },
+                expected: 5,
+            })];
+        }
+        vec![
+            eq(arguments[1].clone(), arguments[0].clone()),
+            eq(arguments[3].clone(), arguments[2].clone()),
+            eq(arguments[4].clone(), arguments[2].clone()),
+        ]
     }
 }

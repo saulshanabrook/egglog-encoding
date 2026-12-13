@@ -1,13 +1,12 @@
-//! Proof encoding helper functions that handle
-//! naming, headers, and checking whether a program supports proof encoding.
+//! Whether a program supports proofs, and which query facts need no premise.
 
 use std::path::Path;
 
 use crate::{
-    ArcSort, EGraph, TypeInfo, Value,
+    ArcSort, EGraph, TypeInfo,
     ast::{
         FunctionRole, GenericCommand, ResolvedAction, ResolvedCommand, ResolvedExpr,
-        ResolvedExprExt, ResolvedFact, Span,
+        ResolvedExprExt, ResolvedFact,
     },
     core::ResolvedCall,
     proofs::proof_checker::is_container_side_condition,
@@ -732,65 +731,5 @@ pub(crate) fn command_supports_proof_encoding(
             }
         }
         _ => Ok(()),
-    }
-}
-
-/// The `select-eq` primitive: `(select-eq test cand if-eq else) -> if-eq` when
-/// `test == cand`, else `else`. Typed `(T T P P) -> P` for any sorts `T` and `P`.
-///
-/// A recorded merge uses it to keep the evidence of a colliding row when the
-/// merged output equals that row's, so that merging a row with an equal one
-/// leaves the table unchanged and the program can saturate.
-#[derive(Clone)]
-pub(crate) struct SelectEqProof;
-
-impl crate::Primitive for SelectEqProof {
-    fn name(&self) -> &str {
-        "select-eq"
-    }
-
-    fn get_type_constraints(&self, span: &Span) -> Box<dyn crate::constraint::TypeConstraint> {
-        Box::new(SelectEqProofTypeConstraint { span: span.clone() })
-    }
-}
-
-impl crate::PurePrim for SelectEqProof {
-    fn apply<'a, 'db>(&self, _state: crate::PureState<'a, 'db>, args: &[Value]) -> Option<Value> {
-        let [test, cand, if_eq, els] = args else {
-            return None;
-        };
-        Some(if test == cand { *if_eq } else { *els })
-    }
-}
-
-struct SelectEqProofTypeConstraint {
-    span: Span,
-}
-
-impl crate::constraint::TypeConstraint for SelectEqProofTypeConstraint {
-    fn get(
-        &self,
-        arguments: &[crate::core::AtomTerm],
-        _typeinfo: &TypeInfo,
-    ) -> Vec<Box<dyn crate::constraint::Constraint<crate::core::AtomTerm, crate::ArcSort>>> {
-        // `(test cand if-eq else) -> out`: `test`/`cand` share one sort;
-        // `if-eq`/`else`/`out` another.
-        if arguments.len() != 5 {
-            return vec![crate::constraint::impossible(
-                crate::constraint::ImpossibleConstraint::ArityMismatch {
-                    atom: crate::core::Atom {
-                        span: self.span.clone(),
-                        head: "select-eq".to_string(),
-                        args: arguments.to_vec(),
-                    },
-                    expected: 5,
-                },
-            )];
-        }
-        vec![
-            crate::constraint::eq(arguments[1].clone(), arguments[0].clone()),
-            crate::constraint::eq(arguments[3].clone(), arguments[2].clone()),
-            crate::constraint::eq(arguments[4].clone(), arguments[2].clone()),
-        ]
     }
 }

@@ -1,10 +1,10 @@
 use std::hash::Hasher;
 
 use crate::Context;
-use crate::proofs::proof_container_rebuild::{
+use crate::proofs::container_primitives::{
     register_container_rebuild_from_spec, register_uf_canon,
 };
-use crate::proofs::proof_fresh::register_table_primitives;
+use crate::proofs::table_primitives::register_table_primitives;
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
     *,

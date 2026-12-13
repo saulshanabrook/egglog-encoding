@@ -6,9 +6,9 @@
 
 use std::iter::once;
 
+use super::container_primitives::rebuild_container_value_rec;
 use super::ground_evidence::Proofs;
 use super::proof_checker::gather_global_actions;
-use super::proof_container_rebuild::rebuild_container_value_rec;
 use super::proof_format::{ProofId, ProofStore, RecordedProofs};
 use super::provenance_extraction::Evidence;
 use crate::extract::find_canonical;

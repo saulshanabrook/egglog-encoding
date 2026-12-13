@@ -62,7 +62,7 @@ use process_program::ProgramSource;
 use proofs::input::lower_inputs;
 #[doc(hidden)]
 pub use proofs::proof_certificate::{CertificateVerdict, check_certificates};
-pub use proofs::proof_encoding_helpers::{
+pub use proofs::proof_support::{
     file_supports_proofs, file_supports_proofs_with_egraph, program_supports_proofs,
 };
 
@@ -112,12 +112,12 @@ use crate::core::{GenericActionsExt, ResolvedRuleExt};
 use crate::proofs::congruence_provenance::ProvenanceRegistry;
 use crate::proofs::flatten::flatten_program;
 use crate::proofs::proof_checker::gather_global_actions;
-use crate::proofs::proof_encoding_helpers::{
-    ProofEncodingUnsupportedReason, command_supports_proof_encoding,
-};
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
 use crate::proofs::proof_normal_form::proof_form;
+use crate::proofs::proof_support::{
+    ProofEncodingUnsupportedReason, command_supports_proof_encoding,
+};
 use crate::proofs::provenance::ProvenanceState;
 use crate::proofs::state::EncodingState;
 
@@ -670,7 +670,7 @@ impl EGraph {
             let greater = literal_order(termdag, *a, *b)?.is_gt();
             Some(if greater { *a } else { *b })
         });
-        // See [`crate::proofs::proof_encoding_helpers::SelectEqProof`].
+        // See [`crate::proofs::table_primitives::SelectEqProof`].
         let select_eq_validator: PrimitiveValidator =
             Arc::new(|_: &mut TermDag, args: &[TermId]| -> Option<TermId> {
                 let [test, cand, if_eq, els] = args else {
@@ -679,7 +679,7 @@ impl EGraph {
                 Some(if test == cand { *if_eq } else { *els })
             });
         eg.add_pure_primitive(
-            proofs::proof_encoding_helpers::SelectEqProof,
+            proofs::table_primitives::SelectEqProof,
             Some(select_eq_validator),
         );
 
@@ -696,7 +696,7 @@ impl EGraph {
         // the *encoded* program is run,
         // including when the already-desugared program is replayed in a plain
         // e-graph (e.g. the desugar proof-testing path).
-        crate::proofs::proof_fresh::register_get_fresh(&mut eg);
+        crate::proofs::table_primitives::register_get_fresh(&mut eg);
 
         eg
     }
