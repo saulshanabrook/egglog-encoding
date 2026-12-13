@@ -18,7 +18,8 @@ use crate::{
     ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId, Value,
     ast::{
         Expr, FunctionSubtype, GenericAction, Literal, ResolvedAction, ResolvedExpr, ResolvedFact,
-        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule, remove_globals::mentioned_globals,
+        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule, ResolvedVar,
+        remove_globals::mentioned_globals,
     },
     congruence::Origin,
     core::SpecializedPrimitive,
@@ -89,6 +90,9 @@ impl HeadEvidence {
 struct FlatBody {
     facts: Vec<ResolvedFact>,
     recomputable: Vec<bool>,
+    /// The globals the rule mentions, in the order its lowered query reads
+    /// them (see [`mentioned_globals`]).
+    globals: Vec<ResolvedVar>,
 }
 
 /// The rules of `program` by name.
@@ -482,9 +486,11 @@ impl<'a> Lifter<'a> {
             .or_insert_with(|| {
                 let facts = flat_body(rule);
                 let recomputable = recomputable_premises(&facts, &|var| globals.contains_key(var));
+                let globals = mentioned_globals(&facts, &rule.head);
                 Rc::new(FlatBody {
                     facts,
                     recomputable,
+                    globals,
                 })
             })
             .clone()
@@ -555,8 +561,8 @@ impl<'a> Lifter<'a> {
     /// The proof of each fact of `flat`, `rule`'s flat body, that lifting
     /// does not recompute, from the rows a firing matched.
     ///
-    /// The lowered rule matches the row binding each global `rule` mentions,
-    /// in the order of [`mentioned_globals`], then the rows of `flat`.
+    /// The lowered rule matches the row binding each of `flat`'s globals, then
+    /// the rows of its facts.
     fn matched(
         &mut self,
         proofs: &mut ProofBuilder,
@@ -577,7 +583,7 @@ impl<'a> Lifter<'a> {
             consumed += 1;
             Ok::<_, Error>((row, proof))
         };
-        for global in mentioned_globals(body, &rule.head) {
+        for global in &flat.globals {
             let (row, proof) = next_row(&self.lifted)?;
             if !self.graph.functions[&row.table].decl.role.is_global() {
                 return Err(fail(format!(
@@ -592,7 +598,9 @@ impl<'a> Lifter<'a> {
             }
             // The row proves the global's class equals its definition, the
             // term the rule's facts mean by it.
-            matching.anchors.insert(global.name, value.unwrap_or(proof));
+            matching
+                .anchors
+                .insert(global.name.clone(), value.unwrap_or(proof));
         }
         fn collect<'e>(expr: &'e ResolvedExpr, calls: &mut Vec<&'e ResolvedExpr>) {
             if let ResolvedExpr::Call(_, call, args) = expr {
