@@ -1,0 +1,23 @@
+; User names that the encodings' own names used to be built from. Each of
+; these programs was rejected under term encoding and proofs:
+; a constructor `intern-Num!` beside `Num`, a function `view-root-lo` beside
+; `lo`, and a sort `Math_canon` beside `Math`.
+(datatype Math (Num i64) (Add Math Math))
+(datatype Math_canon (C i64) (D Math_canon))
+(function lo (Math) i64 :merge (max old new))
+(function view-root-lo (Math) i64 :merge (min old new))
+(constructor intern-Num! (i64) Math)
+
+(set (lo (Num 1)) 5)
+(set (view-root-lo (Num 1)) 9)
+(rule ((= x (lo e))
+       (= y (view-root-lo e)))
+      ((set (lo (Add e e)) (+ x y))
+       (union (intern-Num! x) (Num y))))
+(run 1)
+(check (= (lo (Add (Num 1) (Num 1))) 14))
+(check (= (intern-Num! 5) (Num 9)))
+
+(D (C 1))
+(union (C 1) (C 2))
+(check (= (D (C 1)) (D (C 2))))

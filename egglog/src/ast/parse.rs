@@ -195,6 +195,24 @@ fn map_fallible<T>(
         .collect::<Result<_, _>>()
 }
 
+/// Parse the `:internal-primitives` annotation value. The dual of
+/// [`TablePrimitives`]'s `Display`.
+fn parse_table_primitives(sexp: &Sexp<'_>) -> Result<TablePrimitives, ParseError> {
+    let mut primitives = TablePrimitives::default();
+    for entry in sexp.expect_list("table primitives")? {
+        let (kind, names, span) = entry.expect_call("table primitive")?;
+        let name = |at: usize| names[at].expect_atom("primitive name");
+        match (kind, names.len()) {
+            ("intern", 1) => primitives.intern = Some(name(0)?),
+            ("root", 1) => primitives.root = Some(name(0)?),
+            ("evidence", 2) => primitives.evidence = Some((name(0)?, name(1)?)),
+            ("record", 1) => primitives.record = Some(name(0)?),
+            _ => return error!(span, "unknown table primitive {kind}"),
+        }
+    }
+    Ok(primitives)
+}
+
 /// Parse the `:internal-container-rebuild` annotation value (see
 /// [`ContainerRebuildSpec`]). The dual of its `Display`.
 fn parse_container_rebuild_spec(sexp: &Sexp<'_>) -> Result<ContainerRebuildSpec, ParseError> {
@@ -521,16 +539,16 @@ impl Parser {
                                 (":internal-uf", [uf_ctor]) => {
                                     uf = Some((uf_ctor.expect_atom("uf constructor name")?, None));
                                 }
-                                (":internal-uf", [uf_ctor, uf_index]) => {
+                                (":internal-uf", [uf_ctor, canonicalizer]) => {
                                     uf = Some((
                                         uf_ctor.expect_atom("uf constructor name")?,
-                                        Some(uf_index.expect_atom("uf index function name")?),
+                                        Some(canonicalizer.expect_atom("uf canonicalizer name")?),
                                     ));
                                 }
                                 _ => {
                                     return error!(
                                         span,
-                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-index>])\n(sort <name> (<container sort> <argument sort>*))"
+                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-canonicalizer>])\n(sort <name> (<container sort> <argument sort>*))"
                                     );
                                 }
                             }
@@ -571,6 +589,7 @@ impl Parser {
                     let mut role = FunctionRole::Ordinary;
                     let mut unextractable = false;
                     let mut identity_vals = None;
+                    let mut primitives = TablePrimitives::default();
                     let mut cost = None;
                     for (key, val) in self.parse_options(rest)? {
                         match (key, val) {
@@ -649,6 +668,9 @@ impl Parser {
                                 identity_vals =
                                     Some(k.expect_uint::<usize>("identity value column count")?)
                             }
+                            (":internal-primitives", [names]) => {
+                                primitives = parse_table_primitives(names)?;
+                            }
                             (":internal-cost", [c]) => cost = Some(c.expect_uint("cost")?),
                             _ => return error!(span, "could not parse function options"),
                         }
@@ -670,6 +692,7 @@ impl Parser {
                         role,
                         unextractable,
                         identity_vals,
+                        primitives,
                         cost,
                         span,
                     }]

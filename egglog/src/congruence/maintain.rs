@@ -1,6 +1,5 @@
 use super::{CongruencePass, LoweredCommand, Origin, View};
 use crate::ast::{Command, FunctionRole, FunctionSubtype, ResolvedFunctionDecl};
-use crate::proofs::proof_container_rebuild::uf_canon_prim_name;
 use crate::typechecking::FuncType;
 use crate::util::FreshGen;
 
@@ -70,8 +69,17 @@ impl CongruencePass<'_> {
         } else {
             ":no-merge".to_owned()
         };
+        let primitive = if eclass {
+            let intern = self.parser.symbol_gen.fresh(&format!("intern_{name}"));
+            self.state.interners.insert(name.clone(), intern.clone());
+            format!("(intern {intern})")
+        } else {
+            let root = self.parser.symbol_gen.fresh(&format!("root_{name}"));
+            self.state.roots.insert(name.clone(), root.clone());
+            format!("(root {root})")
+        };
         let mut commands = self.parse(&format!(
-            "(function {name} ({inputs}) {output} {merge} :internal-role {role}{flags} :internal-identity-vals 1)"
+            "(function {name} ({inputs}) {output} {merge} :internal-role {role}{flags} :internal-identity-vals 1 :internal-primitives ({primitive}))"
         ));
         let indexable = if eclass {
             view.columns.len()
@@ -146,9 +154,8 @@ impl CongruencePass<'_> {
                 } else {
                     &keys[column]
                 };
-                let parent = self.parent(ty.name());
+                let canon = self.canonicalizer(ty.name());
                 let after = format!("canonical{column}");
-                let canon = uf_canon_prim_name(&parent);
                 actions.push(format!("(let {after} ({canon} {before} {before}))"));
                 if column == nkeys {
                     value = after;

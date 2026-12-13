@@ -7,9 +7,9 @@ use crate::*;
 /// Read the source output of a custom-function view without creating it.
 /// Registered with the view so the same read is available in encoded replay.
 #[derive(Clone)]
-pub(crate) struct ExtractFunctionRoot {
-    pub(crate) name: String,
-    pub(crate) function: Arc<FuncType>,
+struct ExtractFunctionRoot {
+    name: String,
+    function: Arc<FuncType>,
 }
 
 impl Primitive for ExtractFunctionRoot {
@@ -46,64 +46,81 @@ impl WritePrim for ExtractFunctionRoot {
     }
 }
 
-/// Name of the primitive reading the firing that wrote a view's row. The
-/// prefix survives name sanitization, and the embedded view name is rewritten
-/// as its declaration is when a lowered program is replayed.
-pub(crate) fn view_proof_prim_name(view_name: &str) -> String {
-    format!("view-proof-{view_name}")
-}
-
-/// Name of the primitive returning the e-class of a view's row, adding the row
-/// if it is missing. See [`view_proof_prim_name`].
-pub(crate) fn intern_prim_name(view_name: &str) -> String {
-    format!("intern-{view_name}!")
-}
-
-/// Name of the primitive reading a view's source value. See
-/// [`view_proof_prim_name`].
-pub(crate) fn view_root_prim_name(view_name: &str) -> String {
-    format!("view-root-{view_name}")
-}
-
-/// Name of the primitive reading which write of its firing a view's row is.
-/// See [`view_proof_prim_name`].
-pub(crate) fn view_index_prim_name(view_name: &str) -> String {
-    format!("view-index-{view_name}")
-}
-
-/// Name of the primitive recording a firing in `relation` if an interner
-/// kept its ID. See [`view_proof_prim_name`].
-pub(crate) fn selected_row_prim_name(relation: &str) -> String {
-    format!("record-if-selected-{relation}!")
-}
-
-/// Register a firing relation's [`selected_row_prim_name`] primitive.
-/// `arg_sorts` is the relation's input columns up to the firing's ID, whose
-/// sort is `id_sort`.
-pub(crate) fn register_selected_row(
-    eg: &mut EGraph,
-    relation: &str,
-    arg_sorts: Vec<ArcSort>,
-    id_sort: ArcSort,
-) {
-    let n_args = arg_sorts.len();
-    let selected = SelectedRow {
-        name: selected_row_prim_name(relation),
-        arg_sorts: [id_sort.clone(), id_sort.clone()]
-            .into_iter()
-            .chain(arg_sorts)
-            .collect(),
-        id_sort,
+/// Register the primitives a table's declaration names. A primitive the
+/// table's columns cannot support is not registered.
+pub(crate) fn register_table_primitives(eg: &mut EGraph, decl: &ResolvedFunctionDecl) {
+    let primitives = &decl.primitives;
+    if primitives.is_empty() {
+        return;
+    }
+    let Some(function) = eg.type_info.get_func_type(&decl.name).cloned() else {
+        return;
     };
-    let name = relation.to_owned();
-    eg.add_internal_primitive(selected, WriteState::valid_contexts(), move |egraph, _| {
-        // A firing relation's one value column is `Unit`.
-        let unit = egraph.base_values().get(());
-        egraph.register_selected_row(name.clone(), n_args, vec![unit])
-    });
+    let key_sorts = &function.input;
+    let out_sorts = &function.outputs;
+    let n_keys = key_sorts.len();
+    if let Some(name) = &primitives.intern
+        && out_sorts[0].is_eq_sort()
+    {
+        let intern = Intern {
+            name: name.clone(),
+            key_sorts: key_sorts.clone(),
+            out_sorts: out_sorts.clone(),
+        };
+        let (table, out_arity) = (decl.name.clone(), out_sorts.len());
+        eg.add_internal_primitive(intern, WriteState::valid_contexts(), move |egraph, _| {
+            egraph.register_view_intern(table.clone(), n_keys, out_arity)
+        });
+    }
+    if let Some(name) = &primitives.root {
+        let mut source = function.as_ref().clone();
+        source.outputs.truncate(1);
+        let reader = ExtractFunctionRoot {
+            name: name.clone(),
+            function: Arc::new(source),
+        };
+        if decl.role.is_global() {
+            eg.add_write_primitive(reader, None);
+        } else {
+            eg.add_read_primitive(reader, None);
+        }
+    }
+    if let Some((proof, index)) = &primitives.evidence {
+        for (column, name) in (1..out_sorts.len()).zip([proof, index]) {
+            let reader = ViewProof {
+                name: name.clone(),
+                key_sorts: key_sorts.clone(),
+                proof_sort: out_sorts[column].clone(),
+            };
+            let table = decl.name.clone();
+            eg.add_internal_primitive(reader, WriteState::valid_contexts(), move |egraph, _| {
+                egraph.register_view_column_read(table.clone(), n_keys, column)
+            });
+        }
+    }
+    if let Some(name) = &primitives.record
+        && let Some((id_sort, arg_sorts)) = key_sorts.split_last()
+        && id_sort.is_eq_sort()
+        && matches!(out_sorts.as_slice(), [out] if out.name() == "Unit")
+    {
+        let n_args = arg_sorts.len();
+        let record = SelectedRow {
+            name: name.clone(),
+            arg_sorts: [id_sort.clone(), id_sort.clone()]
+                .into_iter()
+                .chain(arg_sorts.iter().cloned())
+                .collect(),
+            id_sort: id_sort.clone(),
+        };
+        let table = decl.name.clone();
+        eg.add_internal_primitive(record, WriteState::valid_contexts(), move |egraph, _| {
+            let unit = egraph.base_values().get(());
+            egraph.register_selected_row(table.clone(), n_args, vec![unit])
+        });
+    }
 }
 
-/// `record-if-selected-<Relation>!`: `(candidate selected args…) -> selected`.
+/// A table's `record` primitive: `(candidate selected args…) -> selected`.
 /// Asserts the row `(relation args… candidate)` when `candidate` is the ID an
 /// interner selected.
 #[derive(Clone)]
@@ -128,50 +145,7 @@ impl Primitive for SelectedRow {
     }
 }
 
-/// Register the interner and optional evidence reader for a view.
-/// The first output is the source value; a second output holds its evidence.
-pub(crate) fn register_view_primitives(
-    eg: &mut EGraph,
-    view_name: &str,
-    key_sorts: Vec<ArcSort>,
-    out_sorts: Vec<ArcSort>,
-) {
-    let n_keys = key_sorts.len();
-    let out_arity = out_sorts.len();
-    if out_sorts[0].is_eq_sort() {
-        let intern = Intern {
-            name: intern_prim_name(view_name),
-            key_sorts: key_sorts.clone(),
-            out_sorts: out_sorts.clone(),
-        };
-        let name = view_name.to_string();
-        eg.add_internal_primitive(intern, WriteState::valid_contexts(), move |egraph, _| {
-            egraph.register_view_intern(name.clone(), n_keys, out_arity)
-        });
-    }
-
-    // Evidence columns follow the source value; the backend reads each as an
-    // ordinary column.
-    let readers = [
-        view_proof_prim_name(view_name),
-        view_index_prim_name(view_name),
-    ];
-    for (column, reader) in (1..out_sorts.len()).zip(readers) {
-        let view_proof = ViewProof {
-            name: reader,
-            key_sorts: key_sorts.clone(),
-            proof_sort: out_sorts[column].clone(),
-        };
-        let name = view_name.to_string();
-        eg.add_internal_primitive(
-            view_proof,
-            WriteState::valid_contexts(),
-            move |egraph, _| egraph.register_view_column_read(name.clone(), n_keys, column),
-        );
-    }
-}
-
-/// `intern-<View>!`: return the existing e-class, or mint it and insert the
+/// A table's `intern` primitive: return the existing e-class, or mint it and insert the
 /// supplied remaining outputs when the key is absent.
 #[derive(Clone)]
 struct Intern {

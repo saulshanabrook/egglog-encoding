@@ -19,12 +19,14 @@ pub(crate) fn desugar_command(
             role,
             unextractable,
             identity_vals,
+            primitives,
             cost,
         } => {
             let mut fdecl = FunctionDecl::function(span, name, schema, merge);
             fdecl.internal_hidden = hidden;
             fdecl.role = role;
             fdecl.identity_vals = identity_vals;
+            fdecl.primitives = primitives;
             fdecl.cost = cost;
             // A view table is extractable unless explicitly marked unextractable
             if fdecl.role.is_view() {

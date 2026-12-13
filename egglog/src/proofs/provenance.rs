@@ -2,17 +2,11 @@
 
 use crate::ast::{
     Action, Command, Expr, Fact, FunctionRole, GenericActions, GenericMerge, Literal, Parser,
-    RuleEvalMode, Schema,
+    RuleEvalMode, Schema, TablePrimitives,
 };
 use crate::span;
 use crate::util::{FreshGen, HashMap, HashSet, SymbolGen};
 use std::mem::take;
-
-use super::proof_container_rebuild::uf_canon_prim_name;
-use super::proof_fresh::{
-    intern_prim_name, selected_row_prim_name, view_index_prim_name, view_proof_prim_name,
-    view_root_prim_name,
-};
 
 /// One table row an action list depends on, as its lowered code names it.
 #[derive(Clone)]
@@ -62,14 +56,25 @@ pub(crate) struct RecordedProgram {
     pub writes: Vec<(usize, usize)>,
 }
 
+/// A recorded table.
+#[derive(Clone)]
+struct Table {
+    /// The schema the table was declared with, before its evidence columns.
+    schema: Schema,
+    /// The primitive reading a row's value, for the tables that have one.
+    root: Option<String>,
+    /// The primitives reading the firing that wrote a row and which of the
+    /// firing's writes it was.
+    evidence: (String, String),
+}
+
 #[derive(Clone)]
 pub(crate) struct ProvenanceState {
     pub sort: String,
     pub missing: String,
     trace_sort: String,
     trace_readers: HashMap<String, String>,
-    /// The declared schema of each recorded table.
-    tables: HashMap<String, Schema>,
+    tables: HashMap<String, Table>,
     indexes: HashMap<String, String>,
     /// The table each interning primitive writes.
     interners: HashMap<String, String>,
@@ -81,6 +86,8 @@ pub(crate) struct ProvenanceState {
     id_sorts: HashSet<String>,
     /// Firing relations by column sorts.
     schemas: HashMap<Vec<String>, String>,
+    /// The primitive recording a firing in each firing relation.
+    records: HashMap<String, String>,
     declared: bool,
     /// The numbers of the next action list and the next write.
     pub next_list: usize,
@@ -102,6 +109,7 @@ impl ProvenanceState {
             canonicalizers: HashSet::default(),
             id_sorts: HashSet::default(),
             schemas: HashMap::default(),
+            records: HashMap::default(),
             declared: false,
             next_list: 0,
             next_write: 0,
@@ -269,7 +277,9 @@ impl Instrument<'_> {
             if let Fact::Fact(call @ Expr::Call(_, name, _)) = &*fact
                 && let Some(table) = self.state.tables.get(name)
             {
-                unnamed = (0..table.outputs.len()).map(|_| self.fresh()).collect();
+                unnamed = (0..table.schema.outputs.len())
+                    .map(|_| self.fresh())
+                    .collect();
                 let outputs = unnamed.iter().cloned().map(variable).collect();
                 *fact = Fact::Eq(span!(), tuple(outputs), call.clone());
             }
@@ -305,7 +315,7 @@ impl Instrument<'_> {
         evidence: Evidence,
         context: &mut Context,
     ) {
-        let schema = &self.state.tables[&table];
+        let schema = &self.state.tables[&table].schema;
         for (column, sort) in row.iter().zip(schema.input.iter().chain(&schema.outputs)) {
             if let Expr::Var(_, name) = column
                 && !self.state.id_sorts.contains(sort)
@@ -331,6 +341,8 @@ impl Instrument<'_> {
             return name.clone();
         }
         let name = self.parser.symbol_gen.fresh("Fired");
+        let record = self.parser.symbol_gen.fresh("record");
+        self.state.records.insert(name.clone(), record.clone());
         self.declarations.push(Command::Function {
             span: span!(),
             name: name.clone(),
@@ -343,6 +355,10 @@ impl Instrument<'_> {
             role: FunctionRole::TermNode,
             unextractable: false,
             identity_vals: None,
+            primitives: TablePrimitives {
+                record: Some(record),
+                ..TablePrimitives::default()
+            },
             cost: None,
         });
         self.state.schemas.insert(input, name.clone());
@@ -381,10 +397,8 @@ impl Instrument<'_> {
             out.push(Action::Let(span!(), name.clone(), call(primitive, args)));
             variable(name)
         };
-        (
-            read(view_proof_prim_name(table), fallback.0, self),
-            read(view_index_prim_name(table), fallback.1, self),
-        )
+        let (proof, index) = self.state.tables[table].evidence.clone();
+        (read(proof, fallback.0, self), read(index, fallback.1, self))
     }
 
     fn expression(&mut self, expr: Expr, context: &mut Context, out: &mut Vec<Action>) -> Expr {
@@ -457,12 +471,14 @@ impl Instrument<'_> {
         };
         let canonicalizer = self.state.canonicalizers.contains(&name);
         context.needs_read_context |= !canonicalizer;
-        let key = args[..self.state.tables[&table].input.len()].to_vec();
+        let key = args[..self.state.tables[&table].schema.input.len()].to_vec();
         let evidence = self.evidence_of(&table, &key, (self.absent(), int(0)), out);
         let value = Expr::Call(
             span.clone(),
             if direct_read {
-                view_root_prim_name(&name)
+                let root = &self.state.tables[&table].root;
+                root.clone()
+                    .expect("a table read in an action has a reader")
             } else {
                 name.clone()
             },
@@ -605,7 +621,7 @@ impl Instrument<'_> {
                 actions.push(Action::Let(
                     span!(),
                     self.fresh(),
-                    call(selected_row_prim_name(&relation), args),
+                    call(self.state.records[&relation].clone(), args),
                 ));
             }
             actions.insert(
@@ -763,10 +779,11 @@ impl Instrument<'_> {
                 container_rebuild,
                 ..
             } => {
-                if let Some((parent, _)) = uf {
-                    let reader = uf_canon_prim_name(parent);
-                    self.state.readers.insert(reader.clone(), parent.clone());
-                    self.state.canonicalizers.insert(reader);
+                if let Some((parent, canonicalizer)) = uf {
+                    if let Some(reader) = canonicalizer {
+                        self.state.readers.insert(reader.clone(), parent.clone());
+                        self.state.canonicalizers.insert(reader.clone());
+                    }
                     self.state.id_sorts.insert(name.clone());
                 }
                 if let Some(spec) = container_rebuild {
@@ -798,17 +815,30 @@ impl Instrument<'_> {
                 merge,
                 role,
                 identity_vals,
+                primitives,
                 ..
             } => {
-                self.state.tables.insert(name.clone(), schema.clone());
-                if role.is_view() {
-                    self.state
-                        .interners
-                        .insert(intern_prim_name(name), name.clone());
+                if let Some(intern) = &primitives.intern {
+                    self.state.interners.insert(intern.clone(), name.clone());
                 }
-                self.state
-                    .readers
-                    .insert(view_root_prim_name(name), name.clone());
+                // Reading a constructor's view by its key would add the row.
+                if primitives.root.is_none() && (!role.is_constructor_view() || role.is_global()) {
+                    primitives.root = Some(self.parser.symbol_gen.fresh("root"));
+                }
+                if let Some(root) = &primitives.root {
+                    self.state.readers.insert(root.clone(), name.clone());
+                }
+                let evidence = (
+                    self.parser.symbol_gen.fresh("firing_of"),
+                    self.parser.symbol_gen.fresh("write_of"),
+                );
+                primitives.evidence = Some(evidence.clone());
+                let table = Table {
+                    schema: schema.clone(),
+                    root: primitives.root.clone(),
+                    evidence,
+                };
+                self.state.tables.insert(name.clone(), table);
                 let noutputs = schema.outputs.len();
                 schema
                     .outputs

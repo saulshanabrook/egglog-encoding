@@ -95,9 +95,9 @@ where
         span: Span,
         name: String,
         presort_and_args: Option<(String, Vec<GenericExpr<String, String>>)>,
-        /// The union-find `(constructor, optional function-index)` table names
-        /// for this sort: `UF_<E>` (scanned by extraction's `find_canonical`)
-        /// and the optional `UF_<E>f` index (single-key leader lookup).
+        /// This sort's union-find table (scanned by extraction's
+        /// `find_canonical`) and, when a lowering pass names one, the
+        /// primitive that returns a term's leader in it.
         uf: Option<(String, Option<String>)>,
         /// For container sorts under the term/proof encoding: the spec for the
         /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
@@ -204,6 +204,7 @@ where
                     role: f.role,
                     unextractable: f.unextractable,
                     identity_vals: f.identity_vals,
+                    primitives: f.primitives.clone(),
                     cost: f.cost,
                 },
             },
@@ -820,6 +821,8 @@ where
         /// leaves them unchanged is skipped and the existing row kept. Only
         /// valid for merges that are idempotent on equal inputs.
         identity_vals: Option<usize>,
+        /// The primitives this declaration registers.
+        primitives: TablePrimitives,
         /// Extraction head cost, from `:internal-cost`. Used by view tables to
         /// record the user operation's cost for the extractor.
         cost: Option<DefaultCost>,
@@ -1125,10 +1128,10 @@ where
                 ..
             } => {
                 write!(f, "(sort {name}")?;
-                if let Some((uf_ctor, uf_index)) = uf {
+                if let Some((uf_ctor, canonicalizer)) = uf {
                     write!(f, " :internal-uf {uf_ctor}")?;
-                    if let Some(uf_index) = uf_index {
-                        write!(f, " {uf_index}")?;
+                    if let Some(canonicalizer) = canonicalizer {
+                        write!(f, " {canonicalizer}")?;
                     }
                 }
                 write!(f, ")")
@@ -1154,6 +1157,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => {
                 write!(f, "(function {name} {schema}")?;
@@ -1173,6 +1177,9 @@ where
                 }
                 if let Some(k) = identity_vals {
                     write!(f, " :internal-identity-vals {k}")?;
+                }
+                if !primitives.is_empty() {
+                    write!(f, " :internal-primitives {primitives}")?;
                 }
                 if let Some(c) = cost {
                     write!(f, " :internal-cost {c}")?;
@@ -1463,6 +1470,59 @@ impl Display for FunctionRole {
     }
 }
 
+/// The names of the primitives a table's declaration registers, written
+/// `:internal-primitives ((<kind> <name>+)*)`. The passes that lower a program
+/// generate the names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TablePrimitives {
+    /// `intern`: returns the e-class of the row with a key, adding the row
+    /// when it is missing.
+    pub intern: Option<String>,
+    /// `root`: reads the first output of the row with a key.
+    pub root: Option<String>,
+    /// `evidence`: read the second and the third output of the row with a
+    /// key, or return a fallback when there is no such row.
+    pub evidence: Option<(String, String)>,
+    /// `record`: adds a row to a [`FunctionRole::TermNode`] table when the
+    /// ID it is given is the one an interner kept.
+    pub record: Option<String>,
+}
+
+impl TablePrimitives {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Rename every primitive.
+    pub fn map_names(self, f: &mut impl FnMut(String) -> String) -> Self {
+        Self {
+            intern: self.intern.map(&mut *f),
+            root: self.root.map(&mut *f),
+            evidence: self.evidence.map(|(proof, index)| (f(proof), f(index))),
+            record: self.record.map(&mut *f),
+        }
+    }
+}
+
+impl Display for TablePrimitives {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        let mut entries = Vec::new();
+        if let Some(name) = &self.intern {
+            entries.push(format!("(intern {name})"));
+        }
+        if let Some(name) = &self.root {
+            entries.push(format!("(root {name})"));
+        }
+        if let Some((proof, index)) = &self.evidence {
+            entries.push(format!("(evidence {proof} {index})"));
+        }
+        if let Some(name) = &self.record {
+            entries.push(format!("(record {name})"));
+        }
+        write!(f, "({})", entries.join(" "))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FunctionSubtype {
     Constructor,
@@ -1511,6 +1571,8 @@ where
     /// columns — a merge that leaves them unchanged is skipped and the existing
     /// row kept. Only valid for merges that are idempotent on equal inputs.
     pub identity_vals: Option<usize>,
+    /// The primitives this declaration registers.
+    pub primitives: TablePrimitives,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1612,6 +1674,7 @@ impl FunctionDecl {
             role: FunctionRole::Ordinary,
             span,
             identity_vals: None,
+            primitives: TablePrimitives::default(),
         }
     }
 
@@ -1636,6 +1699,7 @@ impl FunctionDecl {
             role: FunctionRole::Ordinary,
             span,
             identity_vals: None,
+            primitives: TablePrimitives::default(),
         }
     }
 }
@@ -1661,6 +1725,7 @@ where
             role: self.role,
             span: self.span,
             identity_vals: self.identity_vals,
+            primitives: self.primitives,
         }
     }
 }
@@ -1991,7 +2056,7 @@ where
                         .collect();
                     (name, args)
                 }),
-                uf: uf.map(|(ctor, index)| (fun(ctor), index.map(&mut *fun))),
+                uf: uf.map(|(ctor, canonicalizer)| (fun(ctor), canonicalizer.map(&mut *fun))),
                 container_rebuild: container_rebuild.map(|spec| ContainerRebuildSpec {
                     internal_rebuild_prim: fun(spec.internal_rebuild_prim),
                     internal_read_trace: spec.internal_read_trace.map(|trace| {
@@ -2086,6 +2151,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => GenericCommand::Function {
                 span,
@@ -2099,6 +2165,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives: primitives.map_names(fun),
                 cost,
             },
             GenericCommand::Index {
@@ -2203,6 +2270,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => GenericCommand::Function {
                 span,
@@ -2213,6 +2281,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             },
             GenericCommand::Rule { rule } => GenericCommand::Rule {
@@ -2352,6 +2421,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => GenericCommand::Function {
                 span,
@@ -2362,6 +2432,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             },
             GenericCommand::Index {

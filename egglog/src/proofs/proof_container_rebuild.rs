@@ -4,13 +4,6 @@ use crate::exec_state::{Internal, RegistrySealed};
 use crate::sort::VecContainer;
 use crate::*;
 
-/// Name of an eq-sort's `uf_canon` primitive, derived from its `@UF_<S>` table
-/// name. The encoder and the typechecker compute it the same way, so the
-/// desugared program needs no extra annotation to find it.
-pub(crate) fn uf_canon_prim_name(uf_name: &str) -> String {
-    format!("{uf_name}_canon")
-}
-
 /// Register an eq-sort's single-term canonicalization primitive, so a rebuild
 /// rule can canonicalize a term in its action:
 /// `uf_canon : (S S) -> S` — `(term fallback)`, the term's `@UF_<S>` leader, or
@@ -19,14 +12,14 @@ pub(crate) fn uf_canon_prim_name(uf_name: &str) -> String {
 ///
 /// It reads `@UF_<S>`, so it is sound only in the action of a rule whose body
 /// joins the driving `@UF` delta.
-pub(crate) fn register_uf_canon(eg: &mut EGraph, sort_name: &str, uf_name: &str) {
+pub(crate) fn register_uf_canon(eg: &mut EGraph, sort_name: &str, uf_name: &str, name: &str) {
     let Some(sort) = eg.get_sort_by_name(sort_name).cloned() else {
         return;
     };
     let table = uf_name.to_string();
     eg.add_internal_primitive(
         UfCanonCol {
-            name: uf_canon_prim_name(uf_name),
+            name: name.to_owned(),
             key_sort: sort.clone(),
             out_sort: sort,
         },

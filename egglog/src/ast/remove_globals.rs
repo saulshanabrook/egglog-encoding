@@ -111,6 +111,7 @@ impl GlobalRemover<'_> {
                     span: span.clone(),
 
                     identity_vals: None,
+                    primitives: TablePrimitives::default(),
                 }));
             Arc::new(FuncType {
                 name: table_name,

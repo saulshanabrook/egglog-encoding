@@ -4,9 +4,7 @@ use crate::Context;
 use crate::proofs::proof_container_rebuild::{
     register_container_rebuild_from_spec, register_uf_canon,
 };
-use crate::proofs::proof_fresh::{
-    ExtractFunctionRoot, register_selected_row, register_view_primitives, view_root_prim_name,
-};
+use crate::proofs::proof_fresh::register_table_primitives;
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
     *,
@@ -841,47 +839,9 @@ impl EGraph {
         let command: ResolvedNCommand = match command {
             NCommand::Function(fdecl) => {
                 let resolved = self.type_info.typecheck_function(symbol_gen, fdecl)?;
-                // Register view primitives during typechecking so encoded replay
-                // can resolve them before the tables exist.
-                if (resolved.role.is_view() || resolved.identity_vals.is_some())
-                    && let Some(ft) = self.type_info.get_func_type(&resolved.name)
-                    && (ft.outputs.len() >= 2 || resolved.identity_vals == Some(1))
-                {
-                    let (name, input, outputs) =
-                        (resolved.name.clone(), ft.input.clone(), ft.outputs.clone());
-                    if !resolved.role.is_constructor_view() || resolved.role.is_global() {
-                        let mut source = ft.as_ref().clone();
-                        source.outputs.truncate(1);
-                        let reader = ExtractFunctionRoot {
-                            name: view_root_prim_name(&name),
-                            function: Arc::new(source),
-                        };
-                        if resolved.role.is_global() {
-                            self.add_write_primitive(reader, None);
-                        } else {
-                            self.add_read_primitive(reader, None);
-                        }
-                    }
-                    register_view_primitives(self, &name, input, outputs);
-                }
-                // A firing relation's primitive must also be available during replay.
-                if resolved.role.is_term_node()
-                    && let Some(ft) = self.type_info.get_func_type(&resolved.name)
-                    && let Some((id_sort, arg_sorts)) = ft.input.split_last()
-                    && id_sort.is_eq_sort()
-                {
-                    // `register_selected_row` stages one `Unit` value column, so the
-                    // relation must declare exactly that.
-                    debug_assert!(
-                        matches!(ft.outputs.as_slice(), [out] if out.name() == "Unit"),
-                        "firing relation `{}` must declare one `Unit` value column, got {:?}",
-                        resolved.name,
-                        ft.outputs.iter().map(|out| out.name()).collect::<Vec<_>>(),
-                    );
-                    let (name, id_sort, arg_sorts) =
-                        (resolved.name.clone(), id_sort.clone(), arg_sorts.to_vec());
-                    register_selected_row(self, &name, arg_sorts, id_sort);
-                }
+                // Registered here so a replayed lowered program can resolve
+                // them before its tables exist.
+                register_table_primitives(self, &resolved);
                 ResolvedNCommand::Function(resolved)
             }
             NCommand::NormRule { rule } => ResolvedNCommand::NormRule {
@@ -907,13 +867,15 @@ impl EGraph {
                 // Record this sort's UF table in proof_state (as run_command
                 // also does) so the container rebuild registration below can
                 // recover it.
-                if let Some((uf_ctor, _uf_index)) = uf {
+                if let Some((uf_ctor, canonicalizer)) = uf {
                     self.proof_state
                         .uf_parent
                         .insert(name.clone(), uf_ctor.clone());
                     // The rebuild rules canonicalize a term in their action
-                    // through this, derived from the sort's `@UF_<S>` table.
-                    register_uf_canon(self, name, uf_ctor);
+                    // through this.
+                    if let Some(canonicalizer) = canonicalizer {
+                        register_uf_canon(self, name, uf_ctor, canonicalizer);
+                    }
                 }
                 // A container sort under the term/proof encoding carries a spec
                 // for its rebuild primitives; register them here so they are
@@ -1459,6 +1421,7 @@ impl TypeInfo {
             role: fdecl.role,
             span: fdecl.span.clone(),
             identity_vals: fdecl.identity_vals,
+            primitives: fdecl.primitives.clone(),
         })
     }
 

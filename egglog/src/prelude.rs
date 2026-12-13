@@ -778,6 +778,7 @@ pub fn add_function(
         role: FunctionRole::Ordinary,
         unextractable: false,
         identity_vals: None,
+        primitives: TablePrimitives::default(),
         cost: None,
     }])
 }

@@ -9,7 +9,6 @@ use crate::ast::{
     RunConfig, Schedule,
 };
 use crate::core::ResolvedCall;
-use crate::proofs::proof_fresh::intern_prim_name;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
 use crate::{ArcSort, Error};
@@ -55,6 +54,12 @@ pub(crate) struct LoweredCommand {
 #[derive(Clone)]
 pub(crate) struct CongruenceState {
     parents: HashMap<String, String>,
+    /// The primitive returning a term's leader, by sort.
+    canonicalizers: HashMap<String, String>,
+    /// The interning primitive of each constructor's view.
+    interners: HashMap<String, String>,
+    /// The primitive reading each function view's value.
+    roots: HashMap<String, String>,
     containers: HashMap<String, String>,
     markers: HashMap<String, String>,
     compression: String,
@@ -85,6 +90,9 @@ impl CongruenceState {
     pub(crate) fn new(names: &mut SymbolGen) -> Self {
         Self {
             parents: HashMap::default(),
+            canonicalizers: HashMap::default(),
+            interners: HashMap::default(),
+            roots: HashMap::default(),
             containers: HashMap::default(),
             markers: HashMap::default(),
             compression: names.fresh("parent"),
@@ -202,6 +210,17 @@ impl<'a> CongruencePass<'a> {
         name
     }
 
+    fn canonicalizer(&mut self, sort: &str) -> String {
+        if let Some(name) = self.state.canonicalizers.get(sort) {
+            return name.clone();
+        }
+        let name = self.parser.symbol_gen.fresh(&format!("canon_{sort}"));
+        self.state
+            .canonicalizers
+            .insert(sort.to_owned(), name.clone());
+        name
+    }
+
     fn query_expr(&mut self, expr: &ResolvedExpr, facts: &mut Vec<String>) -> String {
         let ResolvedExpr::Call(_, call, args) = expr else {
             return expr.to_string();
@@ -236,7 +255,7 @@ impl<'a> CongruencePass<'a> {
                 let args: Vec<_> = args.iter().map(|arg| self.expr(arg, out)).collect();
                 let name = match call {
                     ResolvedCall::Func(func) if func.subtype == FunctionSubtype::Constructor => {
-                        intern_prim_name(&func.name)
+                        self.state.interners[&func.name].clone()
                     }
                     _ => call.name().to_owned(),
                 };
@@ -458,7 +477,8 @@ impl<'a> CongruencePass<'a> {
                         }),
                     )
                 } else {
-                    (Some((self.parent(name), None)), None)
+                    let uf = (self.parent(name), Some(self.canonicalizer(name)));
+                    (Some(uf), None)
                 };
                 let mut commands = vec![Command::Sort {
                     span: span.clone(),
@@ -512,7 +532,8 @@ impl<'a> CongruencePass<'a> {
                         if func.subtype == FunctionSubtype::Custom && args.is_empty() =>
                     {
                         let value = self.fresh();
-                        actions.push(format!("(let {value} (view-root-{}))", func.name));
+                        let root = &self.state.roots[&func.name];
+                        actions.push(format!("(let {value} ({root}))"));
                         value
                     }
                     _ => self.expr(expr, &mut actions),
