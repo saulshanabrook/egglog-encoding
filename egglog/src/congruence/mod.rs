@@ -12,7 +12,7 @@ use crate::core::ResolvedCall;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
 use crate::{ArcSort, Error};
-use head::ActionPlan;
+use head::FlatHead;
 use std::iter::once;
 use std::slice::from_ref;
 
@@ -244,89 +244,79 @@ impl<'a> CongruencePass<'a> {
         facts
     }
 
-    fn expr(&mut self, expr: &ResolvedExpr, out: &mut Vec<String>) -> String {
-        match expr {
-            ResolvedExpr::Lit(..) | ResolvedExpr::Var(..) => expr.to_string(),
-            ResolvedExpr::Call(_, call, args) => {
-                let args: Vec<_> = args.iter().map(|arg| self.expr(arg, out)).collect();
-                let name = match call {
-                    ResolvedCall::Func(func) if func.subtype == FunctionSubtype::Constructor => {
-                        self.state.interners[&func.name].clone()
-                    }
-                    _ => call.name().to_owned(),
-                };
-                let result = self.fresh();
-                out.push(format!("(let {result} ({name} {}))", args.join(" ")));
-                result
-            }
-        }
-    }
-
-    fn actions(&mut self, source: &[ResolvedAction]) -> Vec<String> {
-        let plan = ActionPlan::new(source, &mut || {
-            self.parser.symbol_gen.fresh("union_operand")
-        });
+    /// Lower `source` in the order of its [`FlatHead`]. Also returns the
+    /// value of its last expression action, if it has one.
+    fn head(&mut self, source: &[ResolvedAction]) -> (Vec<String>, Option<String>) {
+        let head = FlatHead::new(source, &mut || self.parser.symbol_gen.fresh("cv"));
+        let operands = |args: &[ResolvedExpr]| {
+            let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+            args.join(" ")
+        };
         let mut out = Vec::new();
-        for (index, action) in plan.actions.iter().enumerate() {
-            if plan.dropped.contains(&index) {
-                continue;
-            }
+        let mut value = None;
+        for action in &head.actions {
             match action {
-                ResolvedAction::Let(_, var, ResolvedExpr::Call(_, call, args))
-                    if plan.construct_into.contains_key(&var.name) =>
-                {
-                    let target = &plan.construct_into[&var.name].target;
-                    let args: Vec<_> = args.iter().map(|arg| self.expr(arg, &mut out)).collect();
-                    out.push(format!(
-                        "(set ({} {}) {target})",
-                        call.name(),
-                        args.join(" ")
-                    ));
-                    out.push(format!("(let {} {target})", var.name));
+                ResolvedAction::Let(_, var, ResolvedExpr::Call(_, call, args)) => {
+                    let args = operands(args);
+                    let var = &var.name;
+                    if let Some(into) = head.construct_into.get(var) {
+                        let target = &into.target;
+                        out.push(format!("(set ({} {args}) {target})", call.name()));
+                        out.push(format!("(let {var} {target})"));
+                    } else {
+                        let name = match call {
+                            ResolvedCall::Func(func)
+                                if func.subtype == FunctionSubtype::Constructor =>
+                            {
+                                self.state.interners[&func.name].as_str()
+                            }
+                            _ => call.name(),
+                        };
+                        out.push(format!("(let {var} ({name} {args}))"));
+                    }
                 }
-                ResolvedAction::Let(_, var, expr) => {
-                    let value = self.expr(expr, &mut out);
+                ResolvedAction::Let(_, var, value) => {
                     out.push(format!("(let {} {value})", var.name));
                 }
                 ResolvedAction::Set(_, call, args, value) => {
-                    let args: Vec<_> = args.iter().map(|arg| self.expr(arg, &mut out)).collect();
-                    let value = self.expr(value, &mut out);
                     out.push(format!(
                         "(set ({} {}) {value})",
                         call.name(),
-                        args.join(" ")
+                        operands(args)
                     ));
                 }
                 ResolvedAction::Union(_, lhs, rhs) => {
                     let parent = self.parent(lhs.output_type().name());
-                    let lhs = self.expr(lhs, &mut out);
-                    let rhs = self.expr(rhs, &mut out);
                     out.push(format!(
                         "(set ({parent} (ordering-max {lhs} {rhs})) (ordering-min {lhs} {rhs}))"
                     ));
                 }
-                ResolvedAction::Change(_, change, call, args) => {
-                    let args: Vec<_> = args.iter().map(|arg| self.expr(arg, &mut out)).collect();
-                    match change {
-                        Change::Delete => {
-                            out.push(format!("(delete ({} {}))", call.name(), args.join(" ")))
-                        }
-                        Change::Subsume => {
-                            let ResolvedCall::Func(func) = call else {
-                                unreachable!("resolved change names a function")
-                            };
-                            let marker = self.subsume_marker(func);
-                            out.push(format!("(set ({marker} {}) ())", args.join(" ")));
-                        }
-                    }
+                ResolvedAction::Change(_, Change::Delete, call, args) => {
+                    out.push(format!("(delete ({} {}))", call.name(), operands(args)));
                 }
-                ResolvedAction::Expr(_, expr) => {
-                    self.expr(expr, &mut out);
+                ResolvedAction::Change(_, Change::Subsume, call, args) => {
+                    let ResolvedCall::Func(func) = call else {
+                        unreachable!("resolved change names a function")
+                    };
+                    let marker = self.subsume_marker(func);
+                    out.push(format!("(set ({marker} {}) ())", operands(args)));
                 }
+                ResolvedAction::Expr(_, expr) => value = Some(expr.to_string()),
                 ResolvedAction::Panic(..) => out.push(action.to_string()),
             }
         }
-        out
+        (out, value)
+    }
+
+    fn actions(&mut self, source: &[ResolvedAction]) -> Vec<String> {
+        self.head(source).0
+    }
+
+    /// Lower `expr` to the actions computing it and the variable or literal
+    /// holding its value.
+    fn value(&mut self, expr: &ResolvedExpr) -> (Vec<String>, String) {
+        let (actions, value) = self.head(&[ResolvedAction::Expr(expr.span(), expr.clone())]);
+        (actions, value.expect("an expression action has a value"))
     }
 
     fn maintenance(&mut self) -> Schedule {
@@ -529,9 +519,14 @@ impl<'a> CongruencePass<'a> {
                         actions.push(format!("(let {value} ({root}))"));
                         value
                     }
-                    _ => self.expr(expr, &mut actions),
+                    _ => {
+                        let (lowered, value) = self.value(expr);
+                        actions.extend(lowered);
+                        value
+                    }
                 };
-                let variants = self.expr(variants, &mut actions);
+                let (lowered, variants) = self.value(variants);
+                actions.extend(lowered);
                 let mut out = self.parse(&actions.join(" "));
                 out.push(Command::RunSchedule(self.maintenance()));
                 let mut extract = self.parse(&format!("(extract {value} {variants})"));

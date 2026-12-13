@@ -1,12 +1,11 @@
 //! Replay a source head to recover its equality conclusions.
 //!
-//! [`HeadPlan`] shares action normalization with congruence lowering.
-//! [`HeadLayout`] numbers the source conclusions and their connectors;
-//! [`Firing`] reconstructs them from the source substitution and recorded reads.
+//! [`HeadPlan`] flattens the head as congruence lowering does, so the two walk
+//! the same actions in the same order. [`HeadLayout`] numbers the conclusions
+//! and their connectors; [`Firing`] reconstructs them from the source
+//! substitution and recorded reads.
 
-use crate::congruence::head::{
-    ActionPlan, ConstructInto, constructor_operand, visit_normalized_action,
-};
+use crate::congruence::head::{FlatHead, constructor_operand};
 use crate::{
     TermId,
     ast::{Change, GenericAction, ResolvedAction, ResolvedExpr, Span},
@@ -16,7 +15,7 @@ use crate::{
         proof_checker::eval_expr,
         proof_format::{Justification, Proof, ProofId, Proposition},
     },
-    util::{HashMap, HashSet, IndexMap},
+    util::{HashMap, IndexMap},
 };
 
 /// One proof a head's walk produces, naming what a column holds.
@@ -42,8 +41,8 @@ pub(crate) enum HeadProof {
     EdgeFromRhs,
 }
 
-/// A position a head's walk reaches, which claims one column per proof it
-/// produces there.
+/// The position of a flat action that produces proofs, which claims one
+/// column per proof.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HeadPosition {
     /// A term the head builds.
@@ -61,6 +60,28 @@ pub(crate) enum HeadPosition {
 }
 
 impl HeadPosition {
+    /// The position of `action`, an action of `head`, if it produces proofs.
+    fn of(action: &ResolvedAction, head: &FlatHead) -> Option<HeadPosition> {
+        Some(match action {
+            GenericAction::Let(_, var, call @ ResolvedExpr::Call(..)) => {
+                if head.construct_into.contains_key(&var.name) {
+                    HeadPosition::Guest
+                } else if constructor_operand(call).is_some() {
+                    HeadPosition::Built
+                } else {
+                    HeadPosition::Call
+                }
+            }
+            GenericAction::Union(..) => HeadPosition::Union,
+            GenericAction::Set(..) => HeadPosition::Set,
+            GenericAction::Change(_, Change::Subsume, ..) => HeadPosition::Subsume,
+            GenericAction::Let(..)
+            | GenericAction::Expr(..)
+            | GenericAction::Change(..)
+            | GenericAction::Panic(..) => return None,
+        })
+    }
+
     /// The proofs this position produces, in the order the walk produces them.
     pub(crate) fn proofs(self) -> &'static [HeadProof] {
         use HeadProof::*;
@@ -82,6 +103,8 @@ pub(crate) struct HeadRun {
     position: HeadPosition,
     /// The run's first column.
     first: usize,
+    /// The index of the flat action at this position.
+    action: usize,
 }
 
 impl HeadRun {
@@ -111,24 +134,28 @@ impl HeadRun {
     }
 }
 
-/// The ordered proof conclusions of a normalized source head.
+/// The columns of a flat head's positions, in order.
 #[derive(Clone)]
 pub(crate) struct HeadLayout {
     runs: Vec<HeadRun>,
 }
 
 impl HeadLayout {
-    /// Lay the columns of a planned head out by walking it once.
-    fn new(
-        actions: &[ResolvedAction],
-        construct_into: &HashMap<String, ConstructInto>,
-        dropped: &HashSet<usize>,
-    ) -> HeadLayout {
-        let mut layout = HeadLayout { runs: vec![] };
-        visit_head_positions::<false>(actions, construct_into, dropped, &mut |position, _, _| {
-            layout.claim(position);
-        });
-        layout
+    fn new(head: &FlatHead) -> HeadLayout {
+        let mut runs: Vec<HeadRun> = vec![];
+        for (action, flat) in head.actions.iter().enumerate() {
+            if let Some(position) = HeadPosition::of(flat, head) {
+                let first = runs
+                    .last()
+                    .map_or(0, |run| run.first + run.position.proofs().len());
+                runs.push(HeadRun {
+                    position,
+                    first,
+                    action,
+                });
+            }
+        }
+        HeadLayout { runs }
     }
 
     /// The run of columns the walk's `position`th position claims.
@@ -138,129 +165,11 @@ impl HeadLayout {
             .get(position)
             .unwrap_or_else(|| panic!("a head's walk has no position {position}"))
     }
-
-    fn claim(&mut self, position: HeadPosition) {
-        let first = self
-            .runs
-            .last()
-            .map_or(0, |run| run.first + run.position.proofs().len());
-        self.runs.push(HeadRun { position, first });
-    }
 }
 
-fn visit_head_positions<const PATHS: bool>(
-    actions: &[ResolvedAction],
-    construct_into: &HashMap<String, ConstructInto>,
-    dropped: &HashSet<usize>,
-    visit: &mut impl FnMut(HeadPosition, usize, &[usize]),
-) {
-    fn expr<const PATHS: bool>(
-        value: &ResolvedExpr,
-        action: usize,
-        path: &mut Vec<usize>,
-        guest: bool,
-        visit: &mut impl FnMut(HeadPosition, usize, &[usize]),
-    ) {
-        let ResolvedExpr::Call(_, _, args) = value else {
-            return;
-        };
-        for (index, arg) in args.iter().enumerate() {
-            if PATHS {
-                path.push(index);
-            }
-            expr::<PATHS>(arg, action, path, false, visit);
-            if PATHS {
-                path.pop();
-            }
-        }
-        let position = if guest {
-            HeadPosition::Guest
-        } else if constructor_operand(value).is_some() {
-            HeadPosition::Built
-        } else {
-            HeadPosition::Call
-        };
-        visit(position, action, path);
-    }
-    for (at, action) in actions.iter().enumerate() {
-        if dropped.contains(&at) {
-            continue;
-        }
-        match action {
-            ResolvedAction::Let(_, var, value) => {
-                expr::<PATHS>(
-                    value,
-                    at,
-                    &mut if PATHS { vec![0] } else { vec![] },
-                    construct_into.contains_key(&var.name),
-                    visit,
-                );
-            }
-            ResolvedAction::Expr(_, value) => expr::<PATHS>(
-                value,
-                at,
-                &mut if PATHS { vec![0] } else { vec![] },
-                false,
-                visit,
-            ),
-            ResolvedAction::Union(_, lhs, rhs) => {
-                expr::<PATHS>(
-                    lhs,
-                    at,
-                    &mut if PATHS { vec![0] } else { vec![] },
-                    false,
-                    visit,
-                );
-                expr::<PATHS>(
-                    rhs,
-                    at,
-                    &mut if PATHS { vec![1] } else { vec![] },
-                    false,
-                    visit,
-                );
-                visit(HeadPosition::Union, at, &[]);
-            }
-            ResolvedAction::Set(_, _, args, value) => {
-                for (index, arg) in args.iter().enumerate() {
-                    expr::<PATHS>(
-                        arg,
-                        at,
-                        &mut if PATHS { vec![index] } else { vec![] },
-                        false,
-                        visit,
-                    );
-                }
-                expr::<PATHS>(
-                    value,
-                    at,
-                    &mut if PATHS { vec![args.len()] } else { vec![] },
-                    false,
-                    visit,
-                );
-                visit(HeadPosition::Set, at, &[]);
-            }
-            ResolvedAction::Change(_, change, _, args) => {
-                for (index, arg) in args.iter().enumerate() {
-                    expr::<PATHS>(
-                        arg,
-                        at,
-                        &mut if PATHS { vec![index] } else { vec![] },
-                        false,
-                        visit,
-                    );
-                }
-                if matches!(change, Change::Subsume) {
-                    visit(HeadPosition::Subsume, at, &[]);
-                }
-            }
-            ResolvedAction::Panic(..) => {}
-        }
-    }
-}
-
-/// A lowered action block and the layout used to reconstruct its proofs.
+/// A source head in flat form and the layout used to reconstruct its proofs.
 pub(crate) struct HeadPlan {
-    pub lowering: ActionPlan,
+    pub head: FlatHead,
     pub layout: HeadLayout,
 }
 
@@ -269,16 +178,12 @@ impl HeadPlan {
     /// in any proof.
     pub(crate) fn new(actions: &[ResolvedAction]) -> Self {
         let mut generated = 0usize;
-        let lowering = ActionPlan::new(actions, &mut || {
+        let head = FlatHead::new(actions, &mut || {
             generated += 1;
-            format!("@union-operand-{generated}")
+            format!("@head-{generated}")
         });
-        let layout = HeadLayout::new(
-            &lowering.actions,
-            &lowering.construct_into,
-            &lowering.dropped,
-        );
-        HeadPlan { lowering, layout }
+        let layout = HeadLayout::new(&head);
+        HeadPlan { head, layout }
     }
 
     /// The columns of the head's `index`th position that writes a row.
@@ -291,40 +196,17 @@ impl HeadPlan {
             .copied()
     }
 
-    pub(crate) fn source_position(
-        &self,
-        column: usize,
-        original: &[ResolvedAction],
-    ) -> (usize, Vec<usize>) {
-        let mut next = 0;
-        let mut selected = None;
-        visit_head_positions::<true>(
-            &self.lowering.actions,
-            &self.lowering.construct_into,
-            &self.lowering.dropped,
-            &mut |position, action, path| {
-                let end = next + position.proofs().len();
-                if (next..end).contains(&column) {
-                    selected = Some((action, path.to_vec()));
-                }
-                next = end;
-            },
-        );
-        let (normalized, mut path) = selected.expect("the head column was evaluated");
-        let mut next = 0;
-        let mut selected = None;
-        for (at, action) in original.iter().enumerate() {
-            visit_normalized_action(action, &mut || "@origin".into(), &mut |operand, _| {
-                if next == normalized {
-                    if let Some(operand) = operand {
-                        path[0] = operand;
-                    }
-                    selected = Some(at);
-                }
-                next += 1;
-            });
-        }
-        (selected.expect("the normalized head action exists"), path)
+    /// The source action that produced the proof at `column`, and the path
+    /// of the expression it is about (see [`FlatHead::sources`]).
+    pub(crate) fn source_position(&self, column: usize) -> (usize, &[usize]) {
+        let run = self
+            .layout
+            .runs
+            .iter()
+            .find(|run| (run.first..run.first + run.position.proofs().len()).contains(&column))
+            .expect("the head column was evaluated");
+        let (action, path) = &self.head.sources[run.action];
+        (*action, path)
     }
 }
 
@@ -505,7 +387,7 @@ impl<'a> Firing<'a> {
 
     pub(crate) fn binding(&mut self, store: &mut ProofBuilder<'_>) -> ProofId {
         self.fill(store);
-        let GenericAction::Let(_, var, _) = &self.plan.lowering.actions[0] else {
+        let Some(GenericAction::Let(_, var, _)) = self.plan.head.actions.last() else {
             panic!("a global binding comes from a let action");
         };
         if let Some(&connector) = self.walk.connectors.get(&var.name) {
@@ -554,19 +436,19 @@ impl<'a> Firing<'a> {
     /// Walk the head as far as this row's bridges reach: to the end of the action
     /// that asks for one past them, which is the action that wrote the row.
     fn fill(&mut self, store: &mut ProofBuilder<'_>) {
-        let plan = self.plan;
-        while !self.dry && self.walk.next_action < plan.lowering.actions.len() {
+        let head = &self.plan.head;
+        while !self.dry && self.walk.next_action < head.actions.len() {
             self.action_start = self.walk.mark();
             let at = self.walk.next_action;
             self.walk.next_action += 1;
-            if plan.lowering.dropped.contains(&at) {
-                continue;
-            }
-            match &plan.lowering.actions[at] {
+            match &head.actions[at] {
                 GenericAction::Let(_, var, expr) => {
-                    let connector = match self.plan.lowering.construct_into.get(&var.name) {
-                        Some(into) => self.guest(store, expr, &into.target),
-                        None => self.expr(store, expr),
+                    let connector = match (expr, head.construct_into.get(&var.name)) {
+                        (ResolvedExpr::Call(..), Some(into)) => {
+                            self.guest(store, expr, &into.target)
+                        }
+                        (ResolvedExpr::Call(..), None) => self.call(store, expr),
+                        _ => self.connector(expr),
                     };
                     let term = self.eval(store, expr);
                     self.walk.bindings.insert(var.name.clone(), term);
@@ -574,12 +456,12 @@ impl<'a> Firing<'a> {
                         self.walk.connectors.insert(var.name.clone(), connector);
                     }
                 }
-                GenericAction::Expr(_, expr) => {
-                    self.result = self.expr(store, expr);
+                GenericAction::Expr(_, value) => {
+                    self.result = self.connector(value);
                 }
                 GenericAction::Union(_, lhs, rhs) => {
-                    let lhs_connector = self.expr(store, lhs);
-                    let rhs_connector = self.expr(store, rhs);
+                    let lhs_connector = self.connector(lhs);
+                    let rhs_connector = self.connector(rhs);
                     let lhs_term = self.eval(store, lhs);
                     let rhs_term = self.eval(store, rhs);
                     self.claim(HeadPosition::Union, |this| {
@@ -607,8 +489,8 @@ impl<'a> Firing<'a> {
                     });
                 }
                 GenericAction::Set(span, func, args, value) => {
-                    let mut steps = self.args(store, args);
-                    if let Some(connector) = self.expr(store, value) {
+                    let mut steps = self.connectors_of(args);
+                    if let Some(connector) = self.connector(value) {
                         steps.push((args.len(), connector));
                     }
                     let row = set_row_expr(span, func, args, value);
@@ -620,8 +502,7 @@ impl<'a> Firing<'a> {
                         this.push(HeadProof::Canonical, Some(canonical));
                     });
                 }
-                GenericAction::Change(_, change, _, args) => {
-                    self.args(store, args);
+                GenericAction::Change(_, change, _, _) => {
                     if matches!(change, Change::Subsume) {
                         self.claim(HeadPosition::Subsume, |_| ());
                     }
@@ -631,22 +512,33 @@ impl<'a> Firing<'a> {
         }
     }
 
-    /// Walk `expr`, and answer with its connector when it holds a term the head
-    /// built.
-    fn expr(&mut self, store: &mut ProofBuilder<'_>, expr: &ResolvedExpr) -> Option<ProofId> {
-        let ResolvedExpr::Call(_, _, args) = expr else {
-            // A variable's value comes from wherever it was bound; a literal
-            // holds no built term.
-            return match expr {
-                ResolvedExpr::Var(_, var) => self.walk.connectors.get(&var.name).copied(),
-                _ => None,
-            };
+    /// The connector of `operand`, a variable or literal, when it holds a
+    /// term the head built.
+    fn connector(&self, operand: &ResolvedExpr) -> Option<ProofId> {
+        match operand {
+            ResolvedExpr::Var(_, var) => self.walk.connectors.get(&var.name).copied(),
+            _ => None,
+        }
+    }
+
+    /// The connector of each of `args` holding a term the head built, with
+    /// the argument's position.
+    fn connectors_of(&self, args: &[ResolvedExpr]) -> Vec<(usize, ProofId)> {
+        let args = args.iter().enumerate();
+        args.filter_map(|(index, arg)| Some((index, self.connector(arg)?)))
+            .collect()
+    }
+
+    /// Walk `call`, a call of a flat head, and answer with its connector when
+    /// it holds a term the head built.
+    fn call(&mut self, store: &mut ProofBuilder<'_>, call: &ResolvedExpr) -> Option<ProofId> {
+        let ResolvedExpr::Call(_, _, args) = call else {
+            unreachable!("a flat head binds only calls at a position")
         };
-        let steps = self.args(store, args);
-        let term = self.eval(store, expr);
-        // A primitive or a global lookup builds nothing itself, though a
-        // constructor argument of it is still built.
-        let builds = constructor_operand(expr).is_some();
+        let steps = self.connectors_of(args);
+        let term = self.eval(store, call);
+        // A primitive or a global lookup builds nothing itself.
+        let builds = constructor_operand(call).is_some();
         let position = if builds {
             HeadPosition::Built
         } else {
@@ -682,7 +574,7 @@ impl<'a> Firing<'a> {
     ) -> Option<ProofId> {
         let (_, args) =
             constructor_operand(expr).expect("a construct-into guest is a constructor application");
-        let steps = self.args(store, args);
+        let steps = self.connectors_of(args);
         let term = self.eval(store, expr);
         self.claim(HeadPosition::Guest, |this| {
             let own = this.own(store, HeadProof::Own, Proposition::new(term, term));
@@ -705,22 +597,6 @@ impl<'a> Firing<'a> {
             this.push(HeadProof::Connector, Some(connector));
             Some(connector)
         })
-    }
-
-    /// Walk a call's arguments, keeping the connector of each one holding a term
-    /// the head built, at the position it sits in the call.
-    fn args(
-        &mut self,
-        store: &mut ProofBuilder<'_>,
-        args: &[ResolvedExpr],
-    ) -> Vec<(usize, ProofId)> {
-        let mut steps = vec![];
-        for (index, arg) in args.iter().enumerate() {
-            if let Some(connector) = self.expr(store, arg) {
-                steps.push((index, connector));
-            }
-        }
-        steps
     }
 
     /// A `union`'s union-find edge, routed through the operands' written forms so
@@ -817,13 +693,13 @@ impl<'a> Firing<'a> {
             return id;
         }
         if let Some(action) = self.global_action {
-            let current = &self.plan.lowering.actions[self.walk.next_action - 1];
+            let current = &self.plan.head.actions[self.walk.next_action - 1];
             let union = match proof {
                 HeadProof::DroppedEdge => {
                     let GenericAction::Let(_, var, _) = current else {
                         unreachable!()
                     };
-                    Some(!self.plan.lowering.construct_into[&var.name].target_is_lhs)
+                    Some(!self.plan.head.construct_into[&var.name].target_is_lhs)
                 }
                 HeadProof::EdgeFromLhs => Some(false),
                 HeadProof::EdgeFromRhs => Some(true),

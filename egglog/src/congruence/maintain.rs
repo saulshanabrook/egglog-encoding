@@ -59,8 +59,7 @@ impl CongruencePass<'_> {
                 ":merge ((set ({parent} (ordering-max old new)) (ordering-min old new)) (ordering-min old new))"
             )
         } else if let Some(merge) = &decl.merge {
-            let mut actions = Vec::new();
-            let value = self.expr(&merge.result, &mut actions);
+            let (actions, value) = self.value(&merge.result);
             if actions.is_empty() {
                 format!(":merge {value}")
             } else {

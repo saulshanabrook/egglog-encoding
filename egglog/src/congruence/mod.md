@@ -9,8 +9,12 @@ does. Each command whose actions can establish an equality carries a tag
 saying which: a source rule or top-level action ran, a function's merge ran,
 one term got two parents or two e-classes, a parent link was compressed, or
 some columns of a function's row were rebuilt. Tags name rules and functions
-and number actions as the input program does. A rule's tag also keeps the
-query that was lowered, so a client can pair matched rows with its atoms.
+and number actions as the input program does.
+
+An action list is flattened before it is lowered, so that each action applies
+one call to variables and literals. A client that replays a rule's or a
+command's actions flattens them the same way and meets its writes in the same
+order.
 
 For each equality sort, a parent table maps a value to a smaller representative.
 When two writes give the same key different parents, the merge keeps the

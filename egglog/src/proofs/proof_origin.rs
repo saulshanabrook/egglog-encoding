@@ -93,18 +93,17 @@ pub(super) fn visit_origins(
                 column,
                 union: None,
             } => {
-                let source = from_ref(actions[action]);
                 let (_, path) = action_plans
                     .entry(action)
-                    .or_insert_with(|| HeadPlan::new(source))
-                    .source_position(column, source);
+                    .or_insert_with(|| HeadPlan::new(from_ref(actions[action])))
+                    .source_position(column);
                 visit(
                     store,
                     proof,
                     ProofOrigin::GlobalTerm {
                         program,
                         action,
-                        path: &path,
+                        path,
                     },
                 );
             }
@@ -116,7 +115,7 @@ pub(super) fn visit_origins(
                 let (action, path) = rule_plans
                     .entry(rule.name.as_str())
                     .or_insert_with(|| HeadPlan::new(&rule.head.0))
-                    .source_position(column, &rule.head.0);
+                    .source_position(column);
                 visit(
                     store,
                     proof,
@@ -124,7 +123,7 @@ pub(super) fn visit_origins(
                         program,
                         rule,
                         action,
-                        path: &path,
+                        path,
                     },
                 );
             }

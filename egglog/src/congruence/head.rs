@@ -1,32 +1,144 @@
-//! Normalize constructor operands and eliminate unions by constructing into their target.
+//! An action list in flat form: the steps lowering emits and proof lifting
+//! replays, in one order.
 
-use crate::ast::{
-    FunctionSubtype, GenericExpr, ResolvedAction, ResolvedExpr, ResolvedExprExt, ResolvedVar,
-};
+use crate::ast::{FunctionSubtype, ResolvedAction, ResolvedExpr, ResolvedExprExt, ResolvedVar};
 use crate::core::ResolvedCall;
 use crate::typechecking::FuncType;
 use crate::util::{HashMap, HashSet};
 
-/// An action block with constructor operands of unions bound to local variables.
-pub(crate) struct ActionPlan {
+/// An action list with every call bound by its own `let` and applied to
+/// variables and literals. An `Expr` action holds the variable or literal its
+/// source expression evaluates to.
+pub(crate) struct FlatHead {
     pub actions: Vec<ResolvedAction>,
+    /// For each of `actions`, the index of the source action it comes from
+    /// and the path of the expression it computes there: an operand index,
+    /// then child indices. Only a `let` of a call has a path.
+    pub sources: Vec<(usize, Vec<usize>)>,
     /// Guest variable to the e-class into which its constructor is built.
     pub construct_into: HashMap<String, ConstructInto>,
-    /// Indices of unions made redundant by the plan.
-    pub dropped: HashSet<usize>,
 }
 
-impl ActionPlan {
-    /// Plan an action block. `fresh` must return a distinct, unused name on each call.
+impl FlatHead {
+    /// Flatten `actions`, building a `union`'s constructor operand into the
+    /// other operand's e-class where [`plan_construct_into`] allows. `fresh`
+    /// must return a distinct, unused name on each call.
     pub(crate) fn new(actions: &[ResolvedAction], fresh: &mut dyn FnMut() -> String) -> Self {
-        let actions = normalize_union_operands(actions, fresh);
+        let mut flattener = Flattener {
+            fresh,
+            steps: vec![],
+            source: 0,
+        };
+        for (index, action) in actions.iter().enumerate() {
+            flattener.source = index;
+            flattener.action(action);
+        }
+        let (actions, sources): (Vec<_>, Vec<_>) = flattener.steps.into_iter().unzip();
         let (construct_into, dropped) = plan_construct_into(&actions);
         Self {
-            actions,
+            actions: without(actions, &dropped),
+            sources: without(sources, &dropped),
             construct_into,
-            dropped,
         }
     }
+}
+
+/// `items` without those at the indices in `dropped`.
+fn without<T>(items: Vec<T>, dropped: &HashSet<usize>) -> Vec<T> {
+    let items = items.into_iter().enumerate();
+    items
+        .filter(|(index, _)| !dropped.contains(index))
+        .map(|(_, item)| item)
+        .collect()
+}
+
+struct Flattener<'a> {
+    fresh: &'a mut dyn FnMut() -> String,
+    /// The flat actions so far, each with its source.
+    steps: Vec<(ResolvedAction, (usize, Vec<usize>))>,
+    /// The index of the action being flattened.
+    source: usize,
+}
+
+impl Flattener<'_> {
+    fn push(&mut self, action: ResolvedAction, path: &[usize]) {
+        self.steps.push((action, (self.source, path.to_vec())));
+    }
+
+    /// The variable or literal holding the value of `expr`, whose path is
+    /// `path`. A call is bound first.
+    fn operand(&mut self, expr: &ResolvedExpr, path: &mut Vec<usize>) -> ResolvedExpr {
+        let ResolvedExpr::Call(span, call, args) = expr else {
+            return expr.clone();
+        };
+        let args = self.args(args, path);
+        let var = ResolvedVar {
+            name: (self.fresh)(),
+            sort: expr.output_type(),
+            is_global_ref: false,
+        };
+        let call = ResolvedExpr::Call(span.clone(), call.clone(), args);
+        self.push(ResolvedAction::Let(span.clone(), var.clone(), call), path);
+        ResolvedExpr::Var(span.clone(), var)
+    }
+
+    /// The operands of a call or action at `path`.
+    fn args(&mut self, args: &[ResolvedExpr], path: &mut Vec<usize>) -> Vec<ResolvedExpr> {
+        let mut operands = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            path.push(index);
+            operands.push(self.operand(arg, path));
+            path.pop();
+        }
+        operands
+    }
+
+    fn action(&mut self, action: &ResolvedAction) {
+        match action {
+            ResolvedAction::Let(span, var, ResolvedExpr::Call(call_span, call, args)) => {
+                let mut path = vec![0];
+                let args = self.args(args, &mut path);
+                let call = ResolvedExpr::Call(call_span.clone(), call.clone(), args);
+                self.push(ResolvedAction::Let(span.clone(), var.clone(), call), &path);
+            }
+            ResolvedAction::Let(..) | ResolvedAction::Panic(..) => self.push(action.clone(), &[]),
+            ResolvedAction::Expr(span, expr) => {
+                let value = self.operand(expr, &mut vec![0]);
+                self.push(ResolvedAction::Expr(span.clone(), value), &[]);
+            }
+            ResolvedAction::Union(span, lhs, rhs) => {
+                let mut operands = [lhs.clone(), rhs.clone()];
+                // A function's value is available before either operand is
+                // built. Bind it first, so that construct-into can build the
+                // other operand into it.
+                for reads in [true, false] {
+                    for (index, operand) in operands.iter_mut().enumerate() {
+                        if reads_function(operand) == reads {
+                            *operand = self.operand(operand, &mut vec![index]);
+                        }
+                    }
+                }
+                let [lhs, rhs] = operands;
+                self.push(ResolvedAction::Union(span.clone(), lhs, rhs), &[]);
+            }
+            ResolvedAction::Set(span, call, args, value) => {
+                let operands = self.args(args, &mut vec![]);
+                let value = self.operand(value, &mut vec![args.len()]);
+                let set = ResolvedAction::Set(span.clone(), call.clone(), operands, value);
+                self.push(set, &[]);
+            }
+            ResolvedAction::Change(span, change, call, args) => {
+                let operands = self.args(args, &mut vec![]);
+                let change = ResolvedAction::Change(span.clone(), *change, call.clone(), operands);
+                self.push(change, &[]);
+            }
+        }
+    }
+}
+
+/// Whether `expr` reads a custom function's value.
+fn reads_function(expr: &ResolvedExpr) -> bool {
+    matches!(expr, ResolvedExpr::Call(_, ResolvedCall::Func(function), _) if function.subtype == FunctionSubtype::Custom)
 }
 
 /// The `(FuncType, args)` of a constructor-application expression, else `None`.
@@ -41,76 +153,6 @@ pub(crate) fn constructor_operand(expr: &ResolvedExpr) -> Option<(&FuncType, &[R
     }
 }
 
-/// Lift each constructor-application `union` operand into a preceding `let`, so
-/// that every `union` operand [`plan_construct_into`] sees is a variable.
-fn normalize_union_operands(
-    actions: &[ResolvedAction],
-    fresh: &mut dyn FnMut() -> String,
-) -> Vec<ResolvedAction> {
-    let mut out = vec![];
-    for action in actions {
-        visit_normalized_action(action, fresh, &mut |_, action| out.push(action));
-    }
-    out
-}
-
-/// Visit a normalized action and the original operand of each lifted `let`.
-pub(crate) fn visit_normalized_action(
-    action: &ResolvedAction,
-    fresh: &mut dyn FnMut() -> String,
-    emit: &mut impl FnMut(Option<usize>, ResolvedAction),
-) {
-    match action {
-        ResolvedAction::Union(span, lhs, rhs) => {
-            // A function's value is available before either operand is built.
-            // Bind it first, so construct-into sees a variable target whether
-            // the operand was written as a variable or as a read.
-            let mut operands = [lhs.clone(), rhs.clone()];
-            for (index, operand) in operands.iter_mut().enumerate() {
-                if matches!(operand, ResolvedExpr::Call(_, ResolvedCall::Func(function), _) if function.subtype == FunctionSubtype::Custom)
-                {
-                    let var = ResolvedVar {
-                        name: fresh(),
-                        sort: operand.output_type(),
-                        is_global_ref: false,
-                    };
-                    emit(
-                        Some(index),
-                        ResolvedAction::Let(span.clone(), var.clone(), operand.clone()),
-                    );
-                    *operand = ResolvedExpr::Var(span.clone(), var);
-                }
-            }
-            let [lhs, rhs] = operands;
-            let lhs = lift_union_operand(lhs, fresh, &mut |action| emit(Some(0), action));
-            let rhs = lift_union_operand(rhs, fresh, &mut |action| emit(Some(1), action));
-            emit(None, ResolvedAction::Union(span.clone(), lhs, rhs));
-        }
-        other => emit(None, other.clone()),
-    }
-}
-
-/// If `operand` is a constructor application, emit a fresh `let` and return
-/// a variable referencing it; otherwise return `operand`
-/// unchanged.
-fn lift_union_operand(
-    operand: ResolvedExpr,
-    fresh: &mut dyn FnMut() -> String,
-    emit: &mut impl FnMut(ResolvedAction),
-) -> ResolvedExpr {
-    if constructor_operand(&operand).is_none() {
-        return operand;
-    }
-    let span = operand.span();
-    let var = ResolvedVar {
-        name: fresh(),
-        sort: operand.output_type(),
-        is_global_ref: false,
-    };
-    emit(ResolvedAction::Let(span.clone(), var.clone(), operand));
-    GenericExpr::Var(span, var)
-}
-
 /// Where a construct-into guest's e-class comes from.
 #[derive(Clone, Debug)]
 pub(crate) struct ConstructInto {
@@ -120,10 +162,10 @@ pub(crate) struct ConstructInto {
     pub target_is_lhs: bool,
 }
 
-/// Plan the construct-into optimization over normalized actions (union operands
-/// are variables). Returns a map from each guest variable — whose constructor is
-/// built into the target's e-class instead of a fresh one — to where that e-class
-/// comes from, and the set of union action indices it makes redundant.
+/// Plan the construct-into optimization over flat actions. Returns a map from
+/// each guest variable — whose constructor is built into the target's e-class
+/// instead of a fresh one — to where that e-class comes from, and the set of
+/// union action indices it makes redundant.
 ///
 /// Conservative: only a `union` of two distinct, not-yet-touched variables where
 /// at least one is a constructor-`let` is optimized. The guest is the
@@ -151,7 +193,7 @@ fn plan_construct_into(
         let ResolvedAction::Union(_, lhs, rhs) = action else {
             continue;
         };
-        let (GenericExpr::Var(_, va), GenericExpr::Var(_, vb)) = (lhs, rhs) else {
+        let (ResolvedExpr::Var(_, va), ResolvedExpr::Var(_, vb)) = (lhs, rhs) else {
             continue;
         };
         let (a, b) = (va.name.clone(), vb.name.clone());

@@ -34,13 +34,14 @@ It never repairs a missing dependency by consulting a newer row in a mutable
 table. Proofs are shared; repeated references reuse the same proof.
 
 A source rule's premises determine its substitution. The head is replayed in
-source order, using recorded constructor reads to connect written terms to the
-representatives used during execution. Multiple conclusions of the same firing
+the flat form congruence lowering emitted it in, using recorded constructor
+reads to connect written terms to the representatives used during execution. Multiple conclusions of the same firing
 share this replay. Primitive validators recover source values, including
 container term forms whose element order differs from their runtime layout.
 
-A lowered rule reads each global it mentions with one query fact. That row
-proves the global's class equals the term the global was defined as. The
+A lowered rule reads each global it mentions with one query fact, in the order
+the rule first mentions them. That row proves the global's class equals the
+term the global was defined as. The
 lifter states the rule's facts and head over the definition, and uses the row
 to connect it to the class the firing matched. The source checker still sees
 the original binding. Source positions survive through lifting so extensions

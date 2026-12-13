@@ -453,13 +453,11 @@ impl<'a> Lifter<'a> {
         let carried = self.walks.remove(&node.firing);
         let mut bindings = HashMap::default();
         if carried.is_none() {
-            for action in &plan.lowering.actions {
-                action.visit_vars(&mut |_, var| {
-                    if let Some(&term) = globals.get(&var.name) {
-                        bindings.insert(var.name.clone(), term);
-                    }
-                });
-            }
+            source.visit_vars(&mut |_, var| {
+                if let Some(&term) = globals.get(&var.name) {
+                    bindings.insert(var.name.clone(), term);
+                }
+            });
         }
         let taken = carried.as_ref().map_or(0, HeadWalk::bridges_taken);
         let mut firing = Firing::global(action, &plan, bindings, evidence.bridges_after(taken));
