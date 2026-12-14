@@ -263,15 +263,10 @@ impl<'a> Lifter<'a> {
                 .unwrap();
             let step = if ty.is_eq_container_sort() {
                 let mut step = proofs.push_projection(proof, column);
-                for &(row, leaf) in &read {
-                    if graph
-                        .proof_state
-                        .uf_parent
-                        .values()
-                        .any(|table| table == self.table(row))
-                    {
-                        step = proofs.store.expand_congr_all(step, leaf);
-                    }
+                // Rebuilding the container traced the parent row of each
+                // element it replaced.
+                for traced in node.premises[node.reads..].iter().flatten() {
+                    step = proofs.store.expand_congr_all(step, self.lifted[traced.0]);
                 }
                 proofs.normalize(step)
             } else if canonicalized {
