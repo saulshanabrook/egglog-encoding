@@ -33,7 +33,10 @@ pass: each row's proof is built from the proofs of the rows its firing read.
 It never repairs a missing dependency by consulting a newer row in a mutable
 table. Proofs are shared; repeated references reuse the same proof.
 
-A source rule's premises determine its substitution. The head is replayed in
+A source rule's premises determine its substitution. Its query is read in the
+flat form congruence lowering emitted it in: each function call matched one
+row, in order. A variable no row holds takes its term from a fact that equates
+it with another variable or computes it. The head is replayed in
 the flat form congruence lowering emitted it in, using recorded constructor
 reads to connect written terms to the representatives used during execution. Multiple conclusions of the same firing
 share this replay. Primitive validators recover source values, including

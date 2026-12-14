@@ -2,6 +2,7 @@
 
 pub(crate) mod head;
 mod maintain;
+pub(crate) mod query;
 
 use crate::ArcSort;
 use crate::ast::{
@@ -13,6 +14,7 @@ use crate::core::ResolvedCall;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
 use head::FlatHead;
+use query::FlatFact;
 use std::iter::once;
 use std::slice::from_ref;
 
@@ -224,28 +226,15 @@ impl<'a> CongruencePass<'a> {
         name
     }
 
-    fn query_expr(&mut self, expr: &ResolvedExpr, facts: &mut Vec<String>) -> String {
-        let ResolvedExpr::Call(_, call, args) = expr else {
-            return expr.to_string();
-        };
-        let args: Vec<_> = args.iter().map(|arg| self.query_expr(arg, facts)).collect();
-        let result = self.fresh();
-        facts.push(format!("(= {result} ({} {}))", call.name(), args.join(" ")));
-        result
-    }
-
+    /// Lower `source` in the order of each fact's [`FlatFact`].
     fn query(&mut self, source: &[ResolvedFact]) -> Vec<String> {
         let mut facts = Vec::new();
         for fact in source {
-            match fact {
-                ResolvedFact::Eq(_, lhs, rhs) => {
-                    let lhs = self.query_expr(lhs, &mut facts);
-                    let rhs = self.query_expr(rhs, &mut facts);
-                    facts.push(format!("(= {lhs} {rhs})"));
-                }
-                ResolvedFact::Fact(expr) => {
-                    self.query_expr(expr, &mut facts);
-                }
+            let flat = FlatFact::new(fact, &mut || self.fresh());
+            let calls = flat.calls.iter();
+            facts.extend(calls.map(|(var, call)| format!("(= {var} {call})")));
+            if matches!(flat.fact, ResolvedFact::Eq(..)) {
+                facts.push(flat.fact.to_string());
             }
         }
         facts

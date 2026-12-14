@@ -11,6 +11,11 @@ one term got two parents or two e-classes, a parent link was compressed, or
 some columns of a function's row were rebuilt. Tags name rules and functions
 and number actions as the input program does.
 
+A query fact is flattened before it is lowered, so that each call is bound to
+its own variable and applied to variables and literals. A client that reads
+the rows a rule matched flattens its facts the same way and meets its function
+calls in the same order.
+
 An action list is flattened before it is lowered, so that each action applies
 one call to variables and literals. A client that replays a rule's or a
 command's actions flattens them the same way and meets its writes in the same

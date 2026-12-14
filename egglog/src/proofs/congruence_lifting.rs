@@ -21,7 +21,7 @@ use crate::{
         ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule, ResolvedVar,
         remove_globals::mentioned_globals,
     },
-    congruence::Origin,
+    congruence::{Origin, query::FlatFact},
     core::SpecializedPrimitive,
     typechecking::FuncType,
     util::{HEntry, HashMap, IndexMap},
@@ -89,6 +89,8 @@ impl HeadEvidence {
 /// (see [`recomputable_premises`]).
 struct FlatBody {
     facts: Vec<ResolvedFact>,
+    /// Each of `facts` in the flat form congruence lowering emits.
+    query: Vec<FlatFact>,
     recomputable: Vec<bool>,
     /// The globals the rule mentions, in the order its lowered query reads
     /// them (see [`mentioned_globals`]).
@@ -480,10 +482,19 @@ impl<'a> Lifter<'a> {
             .entry(rule.name.as_str())
             .or_insert_with(|| {
                 let facts = flat_body(rule);
+                // These names occur in no proof.
+                let mut generated = 0usize;
+                let mut fresh = || {
+                    generated += 1;
+                    format!("@query-{generated}")
+                };
+                let query = facts.iter().map(|fact| FlatFact::new(fact, &mut fresh));
+                let query = query.collect();
                 let recomputable = recomputable_premises(&facts, &|var| globals.contains_key(var));
                 let globals = mentioned_globals(&facts, &rule.head);
                 Rc::new(FlatBody {
                     facts,
+                    query,
                     recomputable,
                     globals,
                 })
@@ -557,7 +568,7 @@ impl<'a> Lifter<'a> {
     /// does not recompute, from the rows a firing matched.
     ///
     /// The lowered rule matches the row binding each of `flat`'s globals, then
-    /// the rows of its facts.
+    /// the row of each function call of `flat.query`, in order.
     fn matched(
         &mut self,
         proofs: &mut ProofBuilder,
@@ -566,7 +577,6 @@ impl<'a> Lifter<'a> {
         node: &Derivation,
         list: &ActionList,
     ) -> Result<Vec<ProofId>, Error> {
-        let body = &flat.facts;
         let mut matching = Matching::default();
         let mut consumed = 0;
         // The next row the firing matched, and its proof.
@@ -589,175 +599,104 @@ impl<'a> Lifter<'a> {
             let value =
                 self.value_witness(proofs, node, list, row.row.last().unwrap(), &global.sort);
             if value.is_none() {
-                matching.globals.insert(global.name.clone(), proof);
+                matching.globals.insert(global.name.as_str(), proof);
             }
             // The row proves the global's class equals its definition, the
             // term the rule's facts mean by it.
-            matching
-                .anchors
-                .insert(global.name.clone(), value.unwrap_or(proof));
+            let anchor = value.unwrap_or(proof);
+            matching.anchors.insert(global.name.as_str(), anchor);
         }
-        fn collect<'e>(expr: &'e ResolvedExpr, calls: &mut Vec<&'e ResolvedExpr>) {
-            if let ResolvedExpr::Call(_, call, args) = expr {
-                for arg in args {
-                    collect(arg, calls);
-                }
-                if matches!(call, ResolvedCall::Func(_)) {
-                    calls.push(expr);
-                }
-            }
-        }
-        for fact in body {
-            let mut expressions = Vec::new();
-            match fact {
-                ResolvedFact::Eq(_, lhs, rhs) => {
-                    collect(lhs, &mut expressions);
-                    collect(rhs, &mut expressions);
-                }
-                ResolvedFact::Fact(expr) => collect(expr, &mut expressions),
-            }
-            let mut output = None;
-            for expr in expressions {
-                let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
-                    unreachable!()
+        for fact in &flat.query {
+            for (bound, call) in &fact.calls {
+                let ResolvedExpr::Call(_, ResolvedCall::Func(function), operands) = call else {
+                    continue;
                 };
                 let (row, proof) = next_row(&self.lifted)?;
                 assert_eq!(row.table, function.name);
-                matching.calls.insert(expr.to_string(), proof);
-                output = row.row.last();
-                for (index, arg) in args.iter().enumerate() {
-                    if let HEntry::Vacant(anchor) = matching.anchors.entry(arg.to_string()) {
-                        let sort = &function.input[index];
+                matching.rows.insert(bound.name.as_str(), proof);
+                // The row's columns hold the call's operands, then what the
+                // fact equates the call with unless that matched a row too.
+                let output = fact
+                    .equated(bound)
+                    .filter(|output| !matches_row(fact, output));
+                let columns = operands.iter().map(Some).chain([output]);
+                let sorts = function.input.iter().chain(&function.outputs);
+                for (index, (column, sort)) in columns.zip(sorts).enumerate() {
+                    if let Some(ResolvedExpr::Var(_, column)) = column
+                        && let HEntry::Vacant(anchor) = matching.anchors.entry(column.name.as_str())
+                    {
+                        let witness = self.value_witness(proofs, node, list, &row.row[index], sort);
                         anchor.insert(
-                            self.value_witness(proofs, node, list, &row.row[index], sort)
-                                .unwrap_or_else(|| proofs.push_projection(proof, index)),
+                            witness.unwrap_or_else(|| column_proof(proofs, function, proof, index)),
                         );
                     }
                 }
             }
-            let (expr, bound) = match fact {
-                ResolvedFact::Eq(
-                    _,
-                    call @ ResolvedExpr::Call(_, ResolvedCall::Func(_), _),
-                    ResolvedExpr::Var(_, bound),
-                ) => (call, bound),
-                ResolvedFact::Eq(
-                    _,
-                    ResolvedExpr::Var(_, bound),
-                    call @ ResolvedExpr::Call(_, ResolvedCall::Func(_), _),
-                ) => (call, bound),
-                _ => continue,
-            };
-            let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = expr else {
-                unreachable!()
-            };
-            if let HEntry::Vacant(anchor) = matching.anchors.entry(bound.name.clone()) {
-                let proof = matching.calls[&expr.to_string()];
-                let output = output.expect("the fact's call matched a row");
-                anchor.insert(
-                    self.value_witness(proofs, node, list, output, function.output())
-                        .unwrap_or_else(|| matching_output(proofs, function, args.len(), proof)),
-                );
-            }
         }
         debug_assert_eq!(consumed, list.matches);
-        let Matching {
-            calls,
-            anchors,
-            globals,
-        } = &mut matching;
-        // The anchor `name` gives whatever a fact equates with it. A global's
-        // own anchor ends at its definition; anything equal to the global is
-        // the global's class, whose term its row proof starts at.
-        let shared = |proofs: &mut ProofBuilder, anchors: &HashMap<String, ProofId>, name: &str| {
-            let proof = *anchors.get(name)?;
-            Some(if globals.contains_key(name) {
-                reflexive_at_lhs(proofs, proof)
-            } else {
-                proof
-            })
-        };
-        for _ in 0..body.len() {
-            for fact in body {
-                if let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
-                    fact
-                    && let Some(proof) = shared(proofs, anchors, &left.name)
-                        .or_else(|| shared(proofs, anchors, &right.name))
-                {
-                    anchors.entry(left.name.clone()).or_insert(proof);
-                    anchors.entry(right.name.clone()).or_insert(proof);
+        // A variable no row holds takes the anchor of a variable a fact
+        // equates it with.
+        let mut spread = true;
+        while spread {
+            spread = false;
+            for fact in &flat.query {
+                let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
+                    &fact.fact
+                else {
+                    continue;
+                };
+                let (left, right) = (left.name.as_str(), right.name.as_str());
+                if matching.rows.contains_key(left) || matching.rows.contains_key(right) {
+                    continue;
                 }
-            }
-        }
-        for fact in body {
-            if let ResolvedFact::Eq(_, left, right) = fact {
-                for (expression, other) in [(left, right), (right, left)] {
-                    if !matches!(
-                        expression,
-                        ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _)
-                    ) {
-                        continue;
-                    }
-                    let anchor = if let Some(anchor) = shared(proofs, anchors, &other.to_string()) {
-                        Some(anchor)
-                    } else if let ResolvedExpr::Call(_, ResolvedCall::Func(function), args) = other
-                    {
-                        let proof = calls[&other.to_string()];
-                        Some(matching_output(proofs, function, args.len(), proof))
-                    } else {
-                        None
-                    };
-                    if let Some(anchor) = anchor {
-                        anchors.insert(expression.to_string(), anchor);
-                    }
+                let anchored = |name| matching.anchors.contains_key(name);
+                let (from, to) = match (anchored(left), anchored(right)) {
+                    (true, false) => (left, right),
+                    (false, true) => (right, left),
+                    _ => continue,
+                };
+                // A global's own anchor ends at its definition; anything equal
+                // to the global is the global's class, whose term its row
+                // proof starts at.
+                let mut proof = matching.anchors[from];
+                if matching.globals.contains_key(from) {
+                    proof = reflexive_at_lhs(proofs, proof);
                 }
+                matching.anchors.insert(to, proof);
+                spread = true;
             }
         }
         let mut result = Vec::new();
-        for (fact, &recomputable) in body.iter().zip(&flat.recomputable) {
+        let facts = flat.facts.iter().zip(&flat.query).zip(&flat.recomputable);
+        for ((source, fact), &recomputable) in facts {
             if recomputable {
                 continue;
             }
-            let binding = match fact {
-                ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
-                | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
-                    Some((expression, variable))
-                }
-                _ => None,
-            };
-            if let Some((expression, variable)) = binding
-                && !matching.anchors.contains_key(&variable.name)
-                && !is_container_side_condition(fact)
-            {
-                let proof = body_expr(proofs, rule, body, &matching, expression)?;
-                let witness = reflexive_at_lhs(proofs, proof);
-                matching.anchors.insert(variable.name.clone(), witness);
+            if is_container_side_condition(source) {
+                result.push(proofs.side_condition());
+                continue;
             }
-            let proof = if is_container_side_condition(fact) {
-                proofs.side_condition()
-            } else {
-                match fact {
-                    ResolvedFact::Eq(
-                        _,
-                        expr @ ResolvedExpr::Call(_, ResolvedCall::Func(function), args),
-                        value,
-                    ) if function.subtype == FunctionSubtype::Custom => {
-                        let mut row = body_expr(proofs, rule, body, &matching, expr)?;
-                        if let ResolvedExpr::Var(_, value) = value
-                            && let Some(&global) = matching.globals.get(&value.name)
-                        {
-                            row = proofs.congr(row, args.len(), global);
-                        }
-                        row
+            let query = &flat.query;
+            let proof = match (source, &fact.fact) {
+                (
+                    ResolvedFact::Eq(_, ResolvedExpr::Call(_, _, args), _),
+                    ResolvedFact::Eq(_, call, value),
+                ) if is_custom_func_fact(source) => {
+                    let mut row = matching.side(proofs, rule, query, fact, call)?;
+                    if let ResolvedExpr::Var(_, value) = value
+                        && let Some(&global) = matching.globals.get(value.name.as_str())
+                    {
+                        row = proofs.congr(row, args.len(), global);
                     }
-                    ResolvedFact::Eq(_, lhs, rhs) => {
-                        let lhs = body_expr(proofs, rule, body, &matching, lhs)?;
-                        let rhs = body_expr(proofs, rule, body, &matching, rhs)?;
-                        let back = proofs.sym(lhs);
-                        proofs.trans(back, rhs)
-                    }
-                    ResolvedFact::Fact(expr) => body_expr(proofs, rule, body, &matching, expr)?,
+                    row
                 }
+                (_, ResolvedFact::Eq(_, lhs, rhs)) => {
+                    let lhs = matching.side(proofs, rule, query, fact, lhs)?;
+                    let rhs = matching.side(proofs, rule, query, fact, rhs)?;
+                    let back = proofs.sym(lhs);
+                    proofs.trans(back, rhs)
+                }
+                (_, ResolvedFact::Fact(expr)) => matching.side(proofs, rule, query, fact, expr)?,
             };
             result.push(proof);
         }
@@ -765,144 +704,147 @@ impl<'a> Lifter<'a> {
     }
 }
 
-/// What the rows a firing matched prove about its rule's flat body.
+/// What the rows a firing matched prove about its rule's flat query.
 #[derive(Default)]
-struct Matching {
-    /// The row each call matched, by the call's text.
-    calls: HashMap<String, ProofId>,
-    /// A proof ending at the term of each variable and argument, by its text.
-    anchors: HashMap<String, ProofId>,
+struct Matching<'a> {
+    /// The row each function call matched, by the variable bound to the call.
+    rows: HashMap<&'a str, ProofId>,
+    /// A proof ending at the term of each other variable, by its name.
+    anchors: HashMap<&'a str, ProofId>,
     /// The row binding each global whose value is not a plain base value, by
     /// the global's name. It proves the global's class equals its definition.
-    globals: HashMap<String, ProofId>,
+    globals: HashMap<&'a str, ProofId>,
+    /// The variables whose anchors are being computed.
+    computing: Vec<&'a str>,
 }
 
-/// A proof ending at the output of the row `proof` proves `function` has,
-/// whose output follows `inputs` arguments.
-fn matching_output(
+impl<'a> Matching<'a> {
+    /// A proof ending at the term `side` matched. `side` is a side of `fact`,
+    /// one of `rule`'s flat `query`, or an operand of one of its calls.
+    fn side(
+        &mut self,
+        proofs: &mut ProofBuilder,
+        rule: &ResolvedRule,
+        query: &'a [FlatFact],
+        fact: &'a FlatFact,
+        side: &'a ResolvedExpr,
+    ) -> Result<ProofId, Error> {
+        let var = match side {
+            ResolvedExpr::Lit(_, value) => {
+                let term = proofs.store.term_dag.lit(value.clone());
+                return Ok(proofs.fiat(term, term));
+            }
+            ResolvedExpr::Var(_, var) => var,
+            ResolvedExpr::Call(..) => unreachable!("a flat fact applies calls to no calls"),
+        };
+        let (primitive, operands) = match fact.call(side) {
+            None => return self.variable(proofs, rule, query, var),
+            Some(ResolvedExpr::Call(_, ResolvedCall::Func(_), operands)) => {
+                let mut proof = self.rows[var.name.as_str()];
+                // The row holds a global's class; the fact means its definition.
+                for (index, operand) in operands.iter().enumerate() {
+                    if let ResolvedExpr::Var(_, operand) = operand
+                        && let Some(&global) = self.globals.get(operand.name.as_str())
+                    {
+                        proof = proofs.congr(proof, index, global);
+                    }
+                }
+                return Ok(proof);
+            }
+            Some(ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), operands)) => {
+                (primitive, operands)
+            }
+            Some(_) => return Err(fail("tuple source premise")),
+        };
+        if let Some(&anchor) = self.anchors.get(var.name.as_str()) {
+            return Ok(anchor);
+        }
+        if primitive.output().name() == "Unit" {
+            let term = proofs.store.term_dag.lit(Literal::Unit);
+            return Ok(proofs.fiat(term, term));
+        }
+        let arguments = operands
+            .iter()
+            .map(|operand| self.side(proofs, rule, query, fact, operand))
+            .collect::<Result<Vec<_>, _>>()?;
+        applied(proofs, rule, primitive, &arguments)
+    }
+
+    /// A proof ending at the term of `var`, a variable of `rule`'s flat
+    /// `query` that no call is bound to.
+    fn variable(
+        &mut self,
+        proofs: &mut ProofBuilder,
+        rule: &ResolvedRule,
+        query: &'a [FlatFact],
+        var: &'a ResolvedVar,
+    ) -> Result<ProofId, Error> {
+        let name = var.name.as_str();
+        if let Some(&anchor) = self.anchors.get(name) {
+            return Ok(anchor);
+        }
+        // No row holds the variable. A fact that equates it with a literal or
+        // a primitive computes it.
+        if !self.computing.contains(&name) {
+            self.computing.push(name);
+            let computed = query.iter().find_map(|fact| {
+                let value = fact.equated(var)?;
+                let computes = match fact.call(value) {
+                    None => matches!(value, ResolvedExpr::Lit(..)),
+                    Some(call) => {
+                        matches!(call, ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _))
+                    }
+                };
+                if !computes {
+                    return None;
+                }
+                self.side(proofs, rule, query, fact, value).ok()
+            });
+            self.computing.pop();
+            if let Some(value) = computed {
+                let anchor = reflexive_at_lhs(proofs, value);
+                self.anchors.insert(name, anchor);
+                return Ok(anchor);
+            }
+        }
+        Err(fail(format!("no premise binds {name}")))
+    }
+}
+
+/// Whether `operand` is bound to a function call of `fact`, which matched a
+/// row.
+fn matches_row(fact: &FlatFact, operand: &ResolvedExpr) -> bool {
+    matches!(
+        fact.call(operand),
+        Some(ResolvedExpr::Call(_, ResolvedCall::Func(_), _))
+    )
+}
+
+/// A proof ending at the term in column `index` of the row `proof` proves
+/// `function` has.
+fn column_proof(
     proofs: &mut ProofBuilder,
     function: &FuncType,
-    inputs: usize,
     proof: ProofId,
+    index: usize,
 ) -> ProofId {
-    if function.subtype == FunctionSubtype::Constructor {
+    // A constructor's row is an equality from its output.
+    if index == function.input.len() && function.subtype == FunctionSubtype::Constructor {
         reflexive_at_lhs(proofs, proof)
     } else {
-        proofs.push_projection(proof, inputs)
+        proofs.push_projection(proof, index)
     }
 }
 
-/// A proof ending at the term `expr`, an expression of `rule`'s flat body
-/// `body`, matched.
-fn body_expr(
-    proofs: &mut ProofBuilder,
-    rule: &ResolvedRule,
-    body: &[ResolvedFact],
-    matching: &Matching,
-    expr: &ResolvedExpr,
-) -> Result<ProofId, Error> {
-    if matches!(expr, ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _))
-        && let Some(&anchor) = matching.anchors.get(&expr.to_string())
-    {
-        return Ok(anchor);
-    }
-    Ok(match expr {
-        ResolvedExpr::Lit(_, value) => {
-            let term = proofs.store.term_dag.lit(value.clone());
-            proofs.fiat(term, term)
-        }
-        ResolvedExpr::Var(_, var) => *matching
-            .anchors
-            .get(&var.name)
-            .ok_or_else(|| fail(format!("no premise binds {}", var.name)))?,
-        ResolvedExpr::Call(_, ResolvedCall::Func(_), args) => {
-            let mut proof = matching.calls[&expr.to_string()];
-            // The row holds a global's class; the fact means its definition.
-            for (index, arg) in args.iter().enumerate() {
-                if let ResolvedExpr::Var(_, var) = arg
-                    && let Some(&global) = matching.globals.get(&var.name)
-                {
-                    proof = proofs.congr(proof, index, global);
-                }
-            }
-            proof
-        }
-        ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
-            if primitive.output().name() == "Unit" =>
-        {
-            let term = proofs.store.term_dag.lit(Literal::Unit);
-            proofs.fiat(term, term)
-        }
-        ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), _)
-            if !primitive.output().is_eq_sort() && !primitive.output().is_eq_container_sort() =>
-        {
-            let term = body_value(proofs, rule, body, matching, expr)?;
-            proofs.fiat(term, term)
-        }
-        ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), args) => {
-            let arguments = args
-                .iter()
-                .map(|arg| body_expr(proofs, rule, body, matching, arg))
-                .collect::<Result<Vec<_>, _>>()?;
-            element_read(proofs, rule, primitive, &arguments)
-        }
-        ResolvedExpr::Call(_, ResolvedCall::Values(_), _) => {
-            return Err(fail("tuple source premise"));
-        }
-    })
-}
-
-/// The base value `expr`, a primitive computation in `rule`'s flat body
-/// `body`, has in a firing.
-fn body_value(
-    proofs: &mut ProofBuilder,
-    rule: &ResolvedRule,
-    body: &[ResolvedFact],
-    matching: &Matching,
-    expr: &ResolvedExpr,
-) -> Result<TermId, Error> {
-    let mut bindings: HashMap<String, TermId> = matching
-        .anchors
-        .iter()
-        .map(|(name, &proof)| (name.clone(), proofs.store.get(proof).rhs()))
-        .collect();
-    // A fact lifting recomputes binds its variable to no row.
-    for fact in body {
-        let binding = match fact {
-            ResolvedFact::Eq(_, expression, ResolvedExpr::Var(_, variable))
-            | ResolvedFact::Eq(_, ResolvedExpr::Var(_, variable), expression) => {
-                Some((expression, variable))
-            }
-            _ => None,
-        };
-        if let Some((expression, variable)) = binding
-            && !bindings.contains_key(&variable.name)
-            && let Ok(term) = eval_expr(
-                &rule.name,
-                expression,
-                &mut proofs.store.term_dag,
-                &bindings,
-            )
-        {
-            bindings.insert(variable.name.clone(), term);
-        }
-    }
-    eval_expr(&rule.name, expr, &mut proofs.store.term_dag, &bindings).map_err(|error| {
-        fail(format!(
-            "cannot reconstruct body value {expr} in {}: {error}",
-            rule.name
-        ))
-    })
-}
-
-/// `rule`'s body read an element out of a container with `primitive`. Proves
-/// the element exists, from the proofs ending at the primitive's arguments.
-fn element_read(
+/// A proof ending at the value `primitive` has in `rule`'s body, from the
+/// proofs ending at its arguments. A value read out of a container is proved
+/// to exist; any other needs no premise.
+fn applied(
     proofs: &mut ProofBuilder,
     rule: &ResolvedRule,
     primitive: &SpecializedPrimitive,
     arguments: &[ProofId],
-) -> ProofId {
+) -> Result<ProofId, Error> {
     let terms: Vec<TermId> = arguments
         .iter()
         .map(|id| proofs.store.get(*id).rhs())
@@ -914,14 +856,14 @@ fn element_read(
             primitive.name()
         )
     });
-    let element = validator(&mut proofs.store.term_dag, &terms).unwrap_or_else(|| {
-        panic!(
+    let element = validator(&mut proofs.store.term_dag, &terms).ok_or_else(|| {
+        fail(format!(
             "validator for {} rejected its argument terms in rule {name}",
             primitive.name()
-        )
-    });
+        ))
+    })?;
     if !primitive.output().is_eq_sort() {
-        return proofs.fiat(element, element);
+        return Ok(proofs.fiat(element, element));
     }
     // The resolved signature identifies the one argument whose sort can
     // hold the result. An unrelated argument term may contain the same
@@ -946,7 +888,7 @@ fn element_read(
     for child in path {
         projected = proofs.push_projection(projected, child);
     }
-    projected
+    Ok(projected)
 }
 
 /// The term of `value`, a plain value of `sort`: a base value, or a container
