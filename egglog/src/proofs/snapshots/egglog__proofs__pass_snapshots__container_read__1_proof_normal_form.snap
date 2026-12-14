@@ -1,0 +1,28 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(sort E)
+(constructor A () E)
+(constructor B () E)
+
+(sort Es (Vec E))
+
+(sort @HoldsSort)
+(constructor Holds (Es) @HoldsSort)
+
+(sort @FoundSort)
+(constructor Found (E) @FoundSort)
+
+(Holds (vec-of (A) (B)))
+
+(union (A) (B))
+
+(rule ((Holds v)
+       (= x (vec-get v 1)))
+      ((Found x))
+         :name "second")
+
+(run-schedule (repeat 1 (run)))
+
+(check (Found (A)))

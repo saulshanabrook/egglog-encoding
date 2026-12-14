@@ -1,0 +1,19 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(sort Math)
+
+(constructor Num (i64) Math)
+
+(constructor Add (Math Math) Math)
+
+(Add (Num 1) (Num 2))
+
+(rule ((= e (Add (Num a) b)))
+      ((union e (Add b (Num a))))
+         :name "commute")
+
+(run-schedule (repeat 1 (run)))
+
+(check (= (Add (Num 1) (Num 2)) (Add (Num 2) (Num 1))))

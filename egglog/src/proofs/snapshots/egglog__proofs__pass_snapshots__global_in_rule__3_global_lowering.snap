@@ -1,0 +1,24 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(sort Math)
+
+(constructor Num (i64) Math)
+
+(constructor Neg (Math) Math)
+
+(function @Globals_Math (String) Math :no-merge :unextractable :internal-role global)
+(set (@Globals_Math "zero") (Num 0))
+
+(Neg (@Globals_Math "zero"))
+
+(rule ((= (@Globals_Math "zero") @zero)
+       (= e (Neg @zero)))
+      ((union e @zero))
+         :name "negate-zero")
+
+(run-schedule (repeat 1 (run)))
+
+(check (= @flatten-v (Num 0))
+(= (Neg @flatten-v) (Num 0)))

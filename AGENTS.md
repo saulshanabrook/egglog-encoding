@@ -63,8 +63,9 @@ proof-compatible file under proof-testing mode, snapshotting generated proofs.
 It is a name-filtered subset of `cargo test --workspace`, so do not run it after
 a full workspace test unless you want a focused proof rerun.
 
-`egglog/tests/passes` holds small programs whose form after each pass of the
-proof pipeline is snapshotted, one command at a time:
+`egglog/tests/passes` holds small programs that are snapshotted after each pass
+of the proof pipeline, one file per program and pass under
+`egglog/src/proofs/snapshots`:
 
 ```bash
 cargo test --locked -p egglog --lib pass_snapshots

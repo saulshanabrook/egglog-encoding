@@ -1,5 +1,5 @@
 //! Snapshots of the programs in `tests/passes` after each pass of the proof
-//! pipeline.
+//! pipeline, one file per program and pass.
 
 use crate::EGraph;
 use crate::ast::ResolvedNCommand;
@@ -9,18 +9,27 @@ use crate::proofs::flatten::flatten_program;
 use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::provenance::ProvenanceState;
 
-fn printed(program: &[ResolvedNCommand]) -> Vec<String> {
+/// The passes in pipeline order, numbered so a program's snapshots sort that
+/// way. The first is the pipeline's input.
+const PASSES: [&str; 5] = [
+    "1_proof_normal_form",
+    "2_flattening",
+    "3_global_lowering",
+    "4_congruence_lowering",
+    "5_provenance_recording",
+];
+
+fn printed(program: &[ResolvedNCommand]) -> String {
     let commands = program.iter();
-    commands
-        .map(|command| command.to_command().to_string())
-        .collect()
+    let commands = commands.map(|command| command.to_command().to_string());
+    commands.collect::<Vec<_>>().join("\n")
 }
 
-/// Each command of `source` in proof normal form, then after every pass that
-/// changes it. The passes run in the order the pipeline runs them, one command
-/// at a time. Generated names differ from a run's, which also typechecks what
-/// the passes emit.
-fn passes(source: &str) -> String {
+/// `source` after each of [`PASSES`]. The passes run one source command at a
+/// time, as the pipeline runs them, and a blank line separates what each
+/// source command became. Generated names differ from a run's, which also
+/// typechecks what the passes emit.
+fn after_each_pass(source: &str) -> [String; 5] {
     let mut graph = EGraph::new_with_proofs();
     let mut congruence = CongruenceState::new(&mut graph.parser.symbol_gen);
     let mut provenance = ProvenanceState::new(
@@ -29,8 +38,7 @@ fn passes(source: &str) -> String {
     );
     let mut registry = ProvenanceRegistry::default();
     let mut actions = 0;
-    let mut out =
-        "; Each command in proof normal form, then after every pass that changes it.\n".to_owned();
+    let mut programs: [Vec<String>; 5] = Default::default();
     for command in graph.parse_program(None, source).unwrap() {
         let normal = graph.resolve_command_before_proofs(command).unwrap();
         let flat = flatten_program(normal.clone());
@@ -45,25 +53,23 @@ fn passes(source: &str) -> String {
         );
         actions += gather_global_actions(&normal).count();
         let explicit = lowered.iter().map(|item| item.command.to_string());
-        let explicit = explicit.collect();
+        let explicit = explicit.collect::<Vec<_>>().join("\n");
         let recorded = registry.instrument(lowered, &mut graph.parser, &mut provenance);
-        let recorded = recorded.iter().map(ToString::to_string).collect();
+        let recorded = recorded.iter().map(ToString::to_string);
+        let recorded = recorded.collect::<Vec<_>>().join("\n");
 
-        let mut shown = printed(&normal);
-        out += &format!("\n; ==== proof normal form\n{}\n", shown.join("\n"));
-        for (pass, program) in [
-            ("flattening", printed(&flat)),
-            ("global lowering", printed(&tables)),
-            ("congruence lowering", explicit),
-            ("provenance recording", recorded),
-        ] {
-            if program != shown {
-                out += &format!("; ---- {pass}\n{}\n", program.join("\n"));
-                shown = program;
-            }
+        let blocks = [
+            printed(&normal),
+            printed(&flat),
+            printed(&tables),
+            explicit,
+            recorded,
+        ];
+        for (program, block) in programs.iter_mut().zip(blocks) {
+            program.push(block);
         }
     }
-    out
+    programs.map(|blocks| blocks.join("\n\n"))
 }
 
 #[test]
@@ -73,6 +79,9 @@ fn programs_after_each_pass() {
         let path = entry.unwrap();
         let source = std::fs::read_to_string(&path).unwrap();
         let name = path.file_stem().unwrap().to_string_lossy();
-        insta::assert_snapshot!(name.replace('-', "_"), passes(&source));
+        let name = name.replace('-', "_");
+        for (pass, program) in PASSES.iter().zip(after_each_pass(&source)) {
+            insta::assert_snapshot!(format!("{name}__{pass}"), program);
+        }
     }
 }

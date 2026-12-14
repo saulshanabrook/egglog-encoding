@@ -1,0 +1,70 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(sort Math :internal-uf @UF_Math @canon_Math)
+(function @UF_Math (Math) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :unextractable :internal-hidden :internal-identity-vals 1)
+(rule ((= @local_2 (@UF_Math @local))
+       (= @local_1 (@UF_Math @local_2))
+       (!= @local_2 @local_1))
+      ((set (@UF_Math @local) @local_1))
+        :ruleset @parent :name "@uf_path_compress")
+
+(function Num (i64) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Num)))
+(index @NumOcc_Math Num (any 1))
+(rule ((= @local_6 (@UF_Math @local_7))
+       (!= @local_7 @local_6)
+       (@NumOcc_Math @local_7 @local_5 @local_4))
+      ((let @local_3 (@canon_Math @local_4 @local_4))
+       (delete (Num @local_5))
+       (set (Num @local_5) @local_3))
+        :ruleset @rebuilding :name "@rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
+
+(function Neg (Math) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Neg)))
+(index @NegOcc_Math Neg (any 0 1))
+(rule ((= @local_12 (@UF_Math @local_13))
+       (!= @local_13 @local_12)
+       (@NegOcc_Math @local_13 @local_9 @local_11))
+      ((let @local_8 (@canon_Math @local_9 @local_9))
+       (let @local_10 (@canon_Math @local_11 @local_11))
+       (delete (Neg @local_9))
+       (set (Neg @local_8) @local_10))
+        :ruleset @rebuilding :name "@rebuild_rule_1" :unsafe-seminaive :internal-include-subsumed)
+
+(function @Globals_Math (String) Math :no-merge :unextractable :internal-role global-view :internal-identity-vals 1 :internal-primitives ((root @root_@Globals_Math)))
+(rule ((= @local_16 (@Globals_Math @local_14))
+       (= @local_15 (@UF_Math @local_16))
+       (!= @local_16 @local_15))
+      ((delete (@Globals_Math @local_14))
+       (set (@Globals_Math @local_14) @local_15))
+        :ruleset @rebuilding :name "@rebuild_rule_2" :internal-include-subsumed)
+(begin
+   (let @cv (@intern_Num 0))
+   (set (@Globals_Math "zero") @cv)
+)
+
+(begin
+   (let @cv_1 (@Globals_Math "zero"))
+   (let @cv_2 (@intern_Neg @cv_1))
+)
+
+(rule ((= @local_19 (@Globals_Math "zero"))
+       (= @local_19 @local_18)
+       (= @local_20 (Neg @local_18))
+       (= @local_17 @local_20))
+      ((set (@UF_Math (ordering-max @local_17 @local_18)) (ordering-min @local_17 @local_18)))
+         :name "negate-zero")
+
+(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+
+(check (= @cv_5 (Num 0))
+(= @flatten-v @cv_5)
+(= @cv_6 (Neg @flatten-v))
+(= @cv_7 (Num 0))
+(= @cv_6 @cv_7))
+(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

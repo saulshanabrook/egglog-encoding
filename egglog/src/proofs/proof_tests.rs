@@ -2,7 +2,7 @@
 mod tests {
     use crate::ast::{
         GenericAction, GenericNCommand, Literal, ResolvedAction, ResolvedCommand, ResolvedExpr,
-        ResolvedFact, RuleEvalMode, remove_globals::remove_globals, sanitize_internal_names,
+        ResolvedFact, RuleEvalMode, remove_globals::remove_globals,
     };
     use crate::congruence::Origin;
     use crate::proofs::congruence_lifting::global_bindings;
@@ -17,11 +17,6 @@ mod tests {
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
         add_primitive_with_validator,
     };
-
-    fn term_encode(source: &str) -> Vec<ResolvedCommand> {
-        let mut egraph = crate::EGraph::new_with_term_encoding();
-        egraph.resolve_program(None, source).unwrap()
-    }
 
     #[test]
     fn recorded_ground_proofs_keep_their_original_global_bindings_after_pop() {
@@ -2266,74 +2261,6 @@ mod tests {
                 .collect();
             assert_eq!(sizes, vec![1]);
         }
-    }
-
-    #[test]
-    fn doc_example_add_function2() {
-        let commands = term_encode(
-            r#"
-            (function add (i64 i64) i64 :merge old)
-            (check (= (add 0 0) 0))
-            "#,
-        );
-
-        let snapshot = sanitize_internal_names(&commands)
-            .iter()
-            .map(|cmd| cmd.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        insta::assert_snapshot!("doc_example_add_function2", snapshot);
-    }
-
-    #[test]
-    fn doc_example_add_function1() {
-        let commands = term_encode(
-            r#"
-(sort Math)
-(constructor Add (i64 i64) Math)
-(Add 1 2)
-(rule ((Add a b))
-      ((union (Add a b) (Add b a)))
-     :name "commutativity")
-(check (= (Add 1 2) (Add 2 1)))
-            "#,
-        );
-
-        let snapshot = sanitize_internal_names(&commands)
-            .iter()
-            .map(|cmd| cmd.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        insta::assert_snapshot!("doc_example_add_function1", snapshot);
-    }
-
-    /// `doc_example_add_function1` with the same shape over eq-sort children, so
-    /// the snapshot shows what a view's child columns cost: one declared index
-    /// and one rebuild rule per eq-sort column, rather than only the output's.
-    #[test]
-    fn doc_example_add_eqsort_children() {
-        let commands = term_encode(
-            r#"
-(sort Math)
-(constructor Num (i64) Math)
-(constructor Add (Math Math) Math)
-(Add (Num 1) (Num 2))
-(rule ((Add a b))
-      ((union (Add a b) (Add b a)))
-     :name "commutativity")
-(check (= (Add (Num 1) (Num 2)) (Add (Num 2) (Num 1))))
-            "#,
-        );
-
-        let snapshot = sanitize_internal_names(&commands)
-            .iter()
-            .map(|cmd| cmd.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        insta::assert_snapshot!("doc_example_add_eqsort_children", snapshot);
     }
 
     // A `fail`-wrapped action can leave a term behind when it errors part way,

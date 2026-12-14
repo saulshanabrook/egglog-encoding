@@ -1,24 +1,7 @@
 ---
 source: egglog/src/proofs/pass_snapshots.rs
-expression: passes(&source)
+expression: program
 ---
-; Each command in proof normal form, then after every pass that changes it.
-
-; ==== proof normal form
-(sort Math)
-; ---- congruence lowering
-(ruleset @parent)
-(ruleset @rebuilding)
-(ruleset @rebuilding_cleanup)
-(ruleset @subsume_ruleset)
-(sort Math :internal-uf @UF_Math @canon_Math)
-(function @UF_Math (Math) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :unextractable :internal-hidden :internal-identity-vals 1)
-(rule ((= @local_2 (@UF_Math @local))
-       (= @local_1 (@UF_Math @local_2))
-       (!= @local_2 @local_1))
-      ((set (@UF_Math @local) @local_1))
-        :ruleset @parent :name "@uf_path_compress")
-; ---- provenance recording
 (sort @Proof)
 (constructor @Missing () @Proof :internal-hidden)
 (sort @ReadTrace (Vec @Proof))
@@ -37,19 +20,6 @@ expression: passes(&source)
        (set (@Fired @evidence_1 @evidence_2 @evidence_3 @evidence_4 @firing_1) ()))
         :ruleset @parent :name "@uf_path_compress")
 
-; ==== proof normal form
-(constructor Num (i64) Math)
-; ---- congruence lowering
-(function Num (i64) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Num)))
-(index @NumOcc_Math Num (any 1))
-(rule ((= @local_6 (@UF_Math @local_7))
-       (!= @local_7 @local_6)
-       (@NumOcc_Math @local_7 @local_5 @local_4))
-      ((let @local_3 (@canon_Math @local_4 @local_4))
-       (delete (Num @local_5))
-       (set (Num @local_5) @local_3))
-        :ruleset @rebuilding :name "@rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
-; ---- provenance recording
 (function Num (i64) (Math @Proof i64) :merge ((let @firing_2 (get-fresh! "@Proof")) (let @evidence_5 (ordering-max old0 new0)) (set (@UF_Math @evidence_5) (values (ordering-min old0 new0) @firing_2 (select-eq @evidence_5 old0 4 5))) (set (@Fired old1 old2 new1 new2 @firing_2) ()) (values (ordering-min old0 new0) (select-eq (ordering-min old0 new0) old0 old1 new1) (select-eq (ordering-min old0 new0) old0 old2 new2))) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Num) (evidence @firing_of_1 @write_of_1)))
 (index @NumOcc_Math Num (any 1))
 (function @Fired_1 (i64 @Proof i64 @Proof i64 @Proof i64 @Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record_1)))
@@ -66,20 +36,6 @@ expression: passes(&source)
        (set (@Fired_1 @local_5 @evidence_6 @evidence_7 @evidence_8 @evidence_9 @evidence_13 @evidence_11 @firing_3) ()))
         :ruleset @rebuilding :name "@rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
 
-; ==== proof normal form
-(constructor Neg (Math) Math)
-; ---- congruence lowering
-(function Neg (Math) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Neg)))
-(index @NegOcc_Math Neg (any 0 1))
-(rule ((= @local_12 (@UF_Math @local_13))
-       (!= @local_13 @local_12)
-       (@NegOcc_Math @local_13 @local_9 @local_11))
-      ((let @local_8 (@canon_Math @local_9 @local_9))
-       (let @local_10 (@canon_Math @local_11 @local_11))
-       (delete (Neg @local_9))
-       (set (Neg @local_8) @local_10))
-        :ruleset @rebuilding :name "@rebuild_rule_1" :unsafe-seminaive :internal-include-subsumed)
-; ---- provenance recording
 (function Neg (Math) (Math @Proof i64) :merge ((let @firing_4 (get-fresh! "@Proof")) (let @evidence_14 (ordering-max old0 new0)) (set (@UF_Math @evidence_14) (values (ordering-min old0 new0) @firing_4 (select-eq @evidence_14 old0 8 9))) (set (@Fired old1 old2 new1 new2 @firing_4) ()) (values (ordering-min old0 new0) (select-eq (ordering-min old0 new0) old0 old1 new1) (select-eq (ordering-min old0 new0) old0 old2 new2))) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Neg) (evidence @firing_of_2 @write_of_2)))
 (index @NegOcc_Math Neg (any 0 1))
 (function @Fired_2 (@Proof i64 @Proof i64 @Proof i64 @Proof i64 @Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record_2)))
@@ -100,24 +56,6 @@ expression: passes(&source)
        (set (@Fired_2 @evidence_15 @evidence_16 @evidence_17 @evidence_18 @evidence_22 @evidence_20 @evidence_26 @evidence_24 @firing_5) ()))
         :ruleset @rebuilding :name "@rebuild_rule_1" :unsafe-seminaive :internal-include-subsumed)
 
-; ==== proof normal form
-(let zero (Num 0))
-; ---- global lowering
-(function @Globals_Math (String) Math :no-merge :unextractable :internal-role global)
-(set (@Globals_Math "zero") (Num 0))
-; ---- congruence lowering
-(function @Globals_Math (String) Math :no-merge :unextractable :internal-role global-view :internal-identity-vals 1 :internal-primitives ((root @root_@Globals_Math)))
-(rule ((= @local_16 (@Globals_Math @local_14))
-       (= @local_15 (@UF_Math @local_16))
-       (!= @local_16 @local_15))
-      ((delete (@Globals_Math @local_14))
-       (set (@Globals_Math @local_14) @local_15))
-        :ruleset @rebuilding :name "@rebuild_rule_2" :internal-include-subsumed)
-(begin
-   (let @cv (@intern_Num 0))
-   (set (@Globals_Math "zero") @cv)
-)
-; ---- provenance recording
 (function @Globals_Math (String) (Math @Proof i64) :no-merge :unextractable :internal-role global-view :internal-identity-vals 1 :internal-primitives ((root @root_@Globals_Math) (evidence @firing_of_3 @write_of_3)))
 (function @Fired_3 (String @Proof i64 @Proof i64 @Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record_3)))
 (rule ((= (values @local_16 @evidence_27 @evidence_28) (@Globals_Math @local_14))
@@ -138,16 +76,6 @@ expression: passes(&source)
    (set (@Fired_4 @evidence_32 @evidence_33 @firing_7) ())
 )
 
-; ==== proof normal form
-(Neg zero)
-; ---- global lowering
-(Neg (@Globals_Math "zero"))
-; ---- congruence lowering
-(begin
-   (let @cv_1 (@Globals_Math "zero"))
-   (let @cv_2 (@intern_Neg @cv_1))
-)
-; ---- provenance recording
 (begin
    (let @firing_8 (get-fresh! "@Proof"))
    (let @evidence_34 (@firing_of_3 "zero" (@Missing)))
@@ -159,23 +87,6 @@ expression: passes(&source)
    (set (@Fired @evidence_34 @evidence_35 @evidence_37 @evidence_38 @firing_8) ())
 )
 
-; ==== proof normal form
-(rule ((= e (Neg zero)))
-      ((union e zero))
-         :name "negate-zero")
-; ---- global lowering
-(rule ((= (@Globals_Math "zero") @zero)
-       (= e (Neg @zero)))
-      ((union e @zero))
-         :name "negate-zero")
-; ---- congruence lowering
-(rule ((= @local_19 (@Globals_Math "zero"))
-       (= @local_19 @local_18)
-       (= @local_20 (Neg @local_18))
-       (= @local_17 @local_20))
-      ((set (@UF_Math (ordering-max @local_17 @local_18)) (ordering-min @local_17 @local_18)))
-         :name "negate-zero")
-; ---- provenance recording
 (rule ((= (values @local_19 @evidence_39 @evidence_40) (@Globals_Math "zero"))
        (= @local_19 @local_18)
        (= (values @local_20 @evidence_41 @evidence_42) (Neg @local_18))
@@ -186,25 +97,9 @@ expression: passes(&source)
        (set (@Fired @evidence_39 @evidence_40 @evidence_41 @evidence_42 @firing_9) ()))
          :name "negate-zero")
 
-; ==== proof normal form
-(run-schedule (repeat 1 (run)))
-; ---- congruence lowering
 (run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
 (run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
 
-; ==== proof normal form
-(check (= (Neg (Num 0)) (Num 0)))
-; ---- flattening
-(check (= @flatten-v (Num 0))
-(= (Neg @flatten-v) (Num 0)))
-; ---- congruence lowering
-(check (= @cv_5 (Num 0))
-(= @flatten-v @cv_5)
-(= @cv_6 (Neg @flatten-v))
-(= @cv_7 (Num 0))
-(= @cv_6 @cv_7))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
-; ---- provenance recording
 (check (= (values @cv_5 @evidence_44 @evidence_45) (Num 0))
 (= @flatten-v @cv_5)
 (= (values @cv_6 @evidence_46 @evidence_47) (Neg @flatten-v))
