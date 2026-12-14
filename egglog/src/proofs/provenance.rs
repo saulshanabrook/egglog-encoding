@@ -1095,8 +1095,7 @@ mod tests {
         let flat = flatten_program(source.clone());
         let mut state = CongruenceState::new(&mut graph.parser.symbol_gen);
         let program =
-            CongruencePass::lower(&mut graph.parser, &graph.type_info, &mut state, flat, 0)
-                .unwrap();
+            CongruencePass::lower(&mut graph.parser, &graph.type_info, &mut state, flat, 0);
         let mut target = EGraph::default();
         target.parser.symbol_gen = graph.parser.symbol_gen.clone();
         let (commands, origins) = program

@@ -2539,7 +2539,7 @@ impl EGraph {
                 state,
                 typechecked_no_globals,
                 numbered_before,
-            )?;
+            );
             self.proof_state.global_actions_numbered +=
                 gather_global_actions(&per_row_before_proofs).count();
             let term_encoding_added = if self.proof_state.proofs_enabled {

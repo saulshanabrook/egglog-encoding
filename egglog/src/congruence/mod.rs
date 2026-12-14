@@ -3,6 +3,7 @@
 pub(crate) mod head;
 mod maintain;
 
+use crate::ArcSort;
 use crate::ast::{
     Change, Command, ContainerRebuildSpec, FunctionSubtype, Literal, Parser, ResolvedAction,
     ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule, ResolvedSchedule,
@@ -11,7 +12,6 @@ use crate::ast::{
 use crate::core::ResolvedCall;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
-use crate::{ArcSort, Error};
 use head::FlatHead;
 use std::iter::once;
 use std::slice::from_ref;
@@ -45,6 +45,16 @@ pub(crate) struct LoweredCommand {
     pub command: Command,
     /// `None` when firing the command proves no equality.
     pub origin: Option<Origin>,
+}
+
+impl From<Command> for LoweredCommand {
+    /// A command whose firings prove no equality.
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            origin: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -106,7 +116,6 @@ pub(crate) struct CongruencePass<'a> {
     types: &'a TypeInfo,
     state: &'a mut CongruenceState,
     pending: Vec<LoweredCommand>,
-    origins: HashMap<String, Origin>,
 }
 
 impl<'a> CongruencePass<'a> {
@@ -116,14 +125,13 @@ impl<'a> CongruencePass<'a> {
         state: &'a mut CongruenceState,
         commands: Vec<ResolvedNCommand>,
         first_action: usize,
-    ) -> Result<Vec<LoweredCommand>, Error> {
+    ) -> Vec<LoweredCommand> {
         let mut pass = Self {
             parser,
             syntax_parser: Parser::default(),
             types,
             state,
             pending: Vec::new(),
-            origins: HashMap::default(),
         };
         pass.syntax_parser.ensure_no_reserved_symbols = false;
         let mut out = Vec::new();
@@ -135,34 +143,22 @@ impl<'a> CongruencePass<'a> {
                 pass.state.cleanup,
                 pass.state.subsumption
             );
-            out.extend(
-                pass.parse(&header)
-                    .into_iter()
-                    .map(|command| LoweredCommand {
-                        command,
-                        origin: None,
-                    }),
-            );
+            out.extend(pass.emit(&header, None));
             pass.state.declared = true;
         }
         let mut next_action = first_action;
         for command in commands {
-            let rebuild = !skips_rebuild(&command);
-            let action = next_action;
+            let lowered = pass.command(&command, next_action);
+            out.append(&mut pass.pending);
+            out.extend(lowered);
             if matches!(command, ResolvedNCommand::CoreAction(_)) {
                 next_action += 1;
             }
-            let lowered = pass.command(&command)?;
-            out.append(&mut pass.pending);
-            out.extend(pass.tag(lowered, command, action));
-            if rebuild {
-                out.push(LoweredCommand {
-                    command: Command::RunSchedule(pass.maintenance()),
-                    origin: None,
-                });
+            if !skips_rebuild(&command) {
+                out.push(Command::RunSchedule(pass.maintenance()).into());
             }
         }
-        Ok(out)
+        out
     }
 
     fn fresh(&mut self) -> String {
@@ -186,6 +182,17 @@ impl<'a> CongruencePass<'a> {
                 } else {
                     command
                 }
+            })
+            .collect()
+    }
+
+    /// Parse generated `code`. A firing of any command in it means `origin`.
+    fn emit(&mut self, code: &str, origin: Option<Origin>) -> Vec<LoweredCommand> {
+        let commands = self.parse(code).into_iter();
+        commands
+            .map(|command| LoweredCommand {
+                command,
+                origin: origin.clone(),
             })
             .collect()
     }
@@ -374,7 +381,7 @@ impl<'a> CongruencePass<'a> {
         }
     }
 
-    fn rule(&mut self, rule: &ResolvedRule) -> Vec<Command> {
+    fn rule(&mut self, rule: &ResolvedRule) -> Vec<LoweredCommand> {
         let facts = self.query(&rule.body);
         let actions = self.actions(&rule.head.0);
         let ruleset = if rule.ruleset.is_empty() {
@@ -392,54 +399,19 @@ impl<'a> CongruencePass<'a> {
         } else {
             ""
         };
-        self.parse(&format!(
+        let code = format!(
             "(rule ({}) ({}) {ruleset} {eval} {subsumed} :name {})",
             facts.join(" "),
             actions.join(" "),
             Literal::String(rule.name.clone())
-        ))
+        );
+        self.emit(&code, Some(Origin::Rule(rule.name.clone())))
     }
 
-    /// Pair each command `source` was lowered to with what its firings mean.
-    /// `action` is the number of the next top-level action before `source`.
-    fn tag(
-        &mut self,
-        lowered: Vec<Command>,
-        source: ResolvedNCommand,
-        action: usize,
-    ) -> Vec<LoweredCommand> {
-        let merge = match &source {
-            ResolvedNCommand::Sort { .. } => Some(Origin::ParentCollision),
-            ResolvedNCommand::Function(decl) if decl.subtype == FunctionSubtype::Constructor => {
-                Some(Origin::ViewCollision)
-            }
-            ResolvedNCommand::Function(decl) => Some(Origin::Merge(decl.name.clone())),
-            _ => None,
-        };
-        let ran =
-            matches!(source, ResolvedNCommand::CoreAction(_)).then_some(Origin::Action(action));
-        let mut fired = match source {
-            ResolvedNCommand::NormRule { rule } => Some(Origin::Rule(rule.name)),
-            _ => None,
-        };
-        lowered
-            .into_iter()
-            .map(|command| {
-                let origin = match &command {
-                    Command::Rule { rule } => {
-                        self.origins.remove(&rule.name).or_else(|| fired.take())
-                    }
-                    Command::Function { merge: Some(_), .. } => merge.clone(),
-                    Command::Actions(_) => ran.clone(),
-                    _ => None,
-                };
-                LoweredCommand { command, origin }
-            })
-            .collect()
-    }
-
-    fn command(&mut self, source: &ResolvedNCommand) -> Result<Vec<Command>, Error> {
-        let commands = match source {
+    /// Lower `source`, which follows `action` top-level actions of the
+    /// program.
+    fn command(&mut self, source: &ResolvedNCommand, action: usize) -> Vec<LoweredCommand> {
+        match source {
             ResolvedNCommand::Sort {
                 span,
                 name,
@@ -463,14 +435,15 @@ impl<'a> CongruencePass<'a> {
                     let uf = (self.parent(name), Some(self.canonicalizer(name)));
                     (Some(uf), None)
                 };
-                let mut commands = vec![Command::Sort {
+                let sort = Command::Sort {
                     span: span.clone(),
                     name: name.clone(),
                     presort_and_args: presort_and_args.clone(),
                     uf,
                     unionable: *unionable,
                     container_rebuild,
-                }];
+                };
+                let mut commands = vec![sort.into()];
                 if presort_and_args.is_none() {
                     commands.extend(self.declare_parent(name));
                 }
@@ -478,13 +451,14 @@ impl<'a> CongruencePass<'a> {
             }
             ResolvedNCommand::Function(decl) => self.function(decl),
             ResolvedNCommand::NormRule { rule } => self.rule(rule),
-            ResolvedNCommand::CoreAction(action) => {
-                let actions = self.actions(from_ref(action));
-                self.parse(&format!("(begin {})", actions.join(" ")))
+            ResolvedNCommand::CoreAction(item) => {
+                let actions = self.actions(from_ref(item));
+                let code = format!("(begin {})", actions.join(" "));
+                self.emit(&code, Some(Origin::Action(action)))
             }
             ResolvedNCommand::CoreActions(actions) => {
                 let actions = self.actions(&actions.0);
-                self.parse(&format!("(begin {})", actions.join(" ")))
+                self.emit(&format!("(begin {})", actions.join(" ")), None)
             }
             ResolvedNCommand::Check(span, facts) => {
                 let facts = self.query(facts);
@@ -493,20 +467,22 @@ impl<'a> CongruencePass<'a> {
                     unreachable!()
                 };
                 // A failure is reported where the source wrote the check.
-                vec![Command::Check(span.clone(), facts)]
+                vec![Command::Check(span.clone(), facts).into()]
             }
             ResolvedNCommand::RunSchedule(schedule) => {
-                vec![Command::RunSchedule(self.schedule(schedule))]
+                vec![Command::RunSchedule(self.schedule(schedule)).into()]
             }
             ResolvedNCommand::Fail(span, nested) => {
                 let mut out = Vec::new();
+                // A `fail` is one command with no origin of its own.
                 for command in nested {
-                    out.extend(self.command(command)?);
+                    let lowered = self.command(command, action);
+                    out.extend(lowered.into_iter().map(|item| item.command));
                     if !matches!(command, ResolvedNCommand::Check(..)) && !skips_rebuild(command) {
                         out.push(Command::RunSchedule(self.maintenance()));
                     }
                 }
-                vec![Command::Fail(span.clone(), out)]
+                vec![Command::Fail(span.clone(), out).into()]
             }
             ResolvedNCommand::Extract(span, expr, variants) => {
                 let mut actions = Vec::new();
@@ -527,21 +503,20 @@ impl<'a> CongruencePass<'a> {
                 };
                 let (lowered, variants) = self.value(variants);
                 actions.extend(lowered);
-                let mut out = self.parse(&actions.join(" "));
-                out.push(Command::RunSchedule(self.maintenance()));
+                let mut out = self.emit(&actions.join(" "), None);
+                out.push(Command::RunSchedule(self.maintenance()).into());
                 let mut extract = self.parse(&format!("(extract {value} {variants})"));
                 let Command::Extract(_, value, variants) = extract.pop().unwrap() else {
                     unreachable!()
                 };
-                out.push(Command::Extract(span.clone(), value, variants));
+                out.push(Command::Extract(span.clone(), value, variants).into());
                 out
             }
             ResolvedNCommand::LetBegin(..) => {
                 unreachable!("global bindings are lowered before congruence")
             }
-            _ => vec![source.to_command().make_unresolved()],
-        };
-        Ok(commands)
+            _ => vec![source.to_command().make_unresolved().into()],
+        }
     }
 }
 
@@ -634,8 +609,7 @@ mod tests {
             &mut state,
             flat,
             0,
-        )
-        .unwrap();
+        );
         let emitted = program
             .iter()
             .map(|item| item.command.to_string())

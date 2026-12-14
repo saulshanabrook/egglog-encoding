@@ -1,25 +1,29 @@
 use super::{CongruencePass, LoweredCommand, Origin, View};
-use crate::ast::{Command, FunctionRole, FunctionSubtype, ResolvedFunctionDecl};
+use crate::ast::{FunctionRole, FunctionSubtype, ResolvedFunctionDecl};
 use crate::typechecking::FuncType;
 use crate::util::FreshGen;
 
 impl CongruencePass<'_> {
-    pub(super) fn declare_parent(&mut self, sort: &str) -> Vec<Command> {
+    pub(super) fn declare_parent(&mut self, sort: &str) -> Vec<LoweredCommand> {
         let parent = self.parent(sort);
         let name = self.parser.symbol_gen.fresh("uf_path_compress");
-        self.origins.insert(name.clone(), Origin::Compress);
-        let ruleset = &self.state.compression;
-        self.parse(&format!(
+        let table = format!(
             "(function {parent} ({sort}) {sort}
                :merge ((set ({parent} (ordering-max old new)) (ordering-min old new))
                        (ordering-min old new))
-               :unextractable :internal-hidden :internal-identity-vals 1)
-             (rule ((= b ({parent} a)) (= c ({parent} b)) (!= b c))
+               :unextractable :internal-hidden :internal-identity-vals 1)"
+        );
+        let ruleset = &self.state.compression;
+        let compress = format!(
+            "(rule ((= b ({parent} a)) (= c ({parent} b)) (!= b c))
                    ((set ({parent} a) c)) :ruleset {ruleset} :name {name:?})"
-        ))
+        );
+        let mut commands = self.emit(&table, Some(Origin::ParentCollision));
+        commands.extend(self.emit(&compress, Some(Origin::Compress)));
+        commands
     }
 
-    pub(super) fn function(&mut self, decl: &ResolvedFunctionDecl) -> Vec<Command> {
+    pub(super) fn function(&mut self, decl: &ResolvedFunctionDecl) -> Vec<LoweredCommand> {
         let output = decl.schema.output();
         let eclass = decl.subtype == FunctionSubtype::Constructor;
         let name = &decl.name;
@@ -53,20 +57,22 @@ impl CongruencePass<'_> {
         } else {
             FunctionRole::FunctionView
         };
-        let merge = if eclass {
+        let (merge, origin) = if eclass {
             let parent = self.parent(output);
-            format!(
+            let merge = format!(
                 ":merge ((set ({parent} (ordering-max old new)) (ordering-min old new)) (ordering-min old new))"
-            )
+            );
+            (merge, Some(Origin::ViewCollision))
         } else if let Some(merge) = &decl.merge {
             let (actions, value) = self.value(&merge.result);
-            if actions.is_empty() {
+            let merge = if actions.is_empty() {
                 format!(":merge {value}")
             } else {
                 format!(":merge ({} {value})", actions.join(" "))
-            }
+            };
+            (merge, Some(Origin::Merge(name.clone())))
         } else {
-            ":no-merge".to_owned()
+            (":no-merge".to_owned(), None)
         };
         let primitive = if eclass {
             let intern = self.parser.symbol_gen.fresh(&format!("intern_{name}"));
@@ -77,9 +83,10 @@ impl CongruencePass<'_> {
             self.state.roots.insert(name.clone(), root.clone());
             format!("(root {root})")
         };
-        let mut commands = self.parse(&format!(
+        let table = format!(
             "(function {name} ({inputs}) {output} {merge} :internal-role {role}{flags} :internal-identity-vals 1 :internal-primitives ({primitive}))"
-        ));
+        );
+        let mut commands = self.emit(&table, origin);
         let indexable = if eclass {
             view.columns.len()
         } else {
@@ -98,33 +105,34 @@ impl CongruencePass<'_> {
         for (sort, positions) in sorts {
             let index = self.parser.symbol_gen.fresh(&format!("{name}Occ_{sort}"));
             let positions: Vec<_> = positions.iter().map(ToString::to_string).collect();
-            commands.extend(self.parse(&format!(
-                "(index {index} {name} (any {}))",
-                positions.join(" ")
-            )));
+            let code = format!("(index {index} {name} (any {}))", positions.join(" "));
+            commands.extend(self.emit(&code, None));
             view.indexes.push((index, sort));
         }
         commands.extend(self.rebuild_view(name, &view));
         commands
     }
 
+    /// A rule of the rebuilding ruleset. `eval` is its evaluation flag, or
+    /// empty.
     fn maintenance_rule(
         &mut self,
         facts: &[String],
         actions: &[String],
-        reads: bool,
-    ) -> Vec<Command> {
+        eval: &str,
+        origin: Option<Origin>,
+    ) -> Vec<LoweredCommand> {
         let name = self.parser.symbol_gen.fresh("rebuild_rule");
         let ruleset = &self.state.rebuilding;
-        let eval = if reads { ":unsafe-seminaive" } else { "" };
-        self.parse(&format!(
+        let code = format!(
             "(rule ({}) ({}) :ruleset {ruleset} {eval} :name {name:?} :internal-include-subsumed)",
             facts.join(" "),
             actions.join(" ")
-        ))
+        );
+        self.emit(&code, origin)
     }
 
-    fn rebuild_view(&mut self, name: &str, view: &View) -> Vec<Command> {
+    fn rebuild_view(&mut self, name: &str, view: &View) -> Vec<LoweredCommand> {
         let nkeys = view.columns.len() - 1;
         let keys: Vec<_> = (0..nkeys).map(|i| format!("c{i}")).collect();
         let key_string = keys.join(" ");
@@ -164,9 +172,16 @@ impl CongruencePass<'_> {
             }
             actions.push(format!("(delete ({name} {key_string}))"));
             actions.push(format!("(set ({name} {}) {value})", updated.join(" ")));
-            let rules = self.maintenance_rule(&facts, &actions, true);
-            self.mark_rebuild(&rules, name, rebuilt.clone());
-            commands.extend(rules);
+            let origin = Origin::Rebuild {
+                function: name.to_owned(),
+                columns: rebuilt.clone(),
+            };
+            commands.extend(self.maintenance_rule(
+                &facts,
+                &actions,
+                ":unsafe-seminaive",
+                Some(origin),
+            ));
         }
         for (column, ty) in view.columns.iter().enumerate() {
             let output = column == nkeys;
@@ -200,37 +215,18 @@ impl CongruencePass<'_> {
             } else {
                 vec![insert, delete]
             };
-            let rule_name = self.parser.symbol_gen.fresh("rebuild_rule");
-            self.origins.insert(
-                rule_name.clone(),
-                Origin::Rebuild {
-                    function: name.to_owned(),
-                    columns: vec![column],
-                },
-            );
-            let ruleset = &self.state.rebuilding;
             let eval = if ty.is_eq_container_sort() {
                 ":naive"
             } else {
                 ""
             };
-            commands.extend(self.parse(&format!("(rule ({}) ({}) :ruleset {ruleset} {eval} :name {rule_name:?} :internal-include-subsumed)", facts.join(" "), actions.join(" "))));
+            let origin = Origin::Rebuild {
+                function: name.to_owned(),
+                columns: vec![column],
+            };
+            commands.extend(self.maintenance_rule(&facts, &actions, eval, Some(origin)));
         }
         commands
-    }
-
-    fn mark_rebuild(&mut self, commands: &[Command], function: &str, columns: Vec<usize>) {
-        for command in commands {
-            if let Command::Rule { rule } = command {
-                self.origins.insert(
-                    rule.name.clone(),
-                    Origin::Rebuild {
-                        function: function.to_owned(),
-                        columns: columns.clone(),
-                    },
-                );
-            }
-        }
     }
 
     pub(super) fn subsume_marker(&mut self, function: &FuncType) -> String {
@@ -246,12 +242,13 @@ impl CongruencePass<'_> {
         let sorts: Vec<_> = columns.iter().map(|sort| sort.name()).collect();
         let rule = self.parser.symbol_gen.fresh("subsume_rule");
         let ruleset = &self.state.subsumption;
-        let mut commands = self.parse(&format!(
+        let code = format!(
             "(function {marker} ({}) Unit :no-merge :internal-hidden)
              (rule (({marker} {key_string}) (= value ({name} {key_string})))
                    ((subsume ({name} {key_string}))) :ruleset {ruleset} :name {rule:?})",
             sorts.join(" ")
-        ));
+        );
+        let mut commands = self.emit(&code, None);
         for (column, ty) in columns.iter().enumerate() {
             if !ty.is_eq_sort() {
                 continue;
@@ -270,14 +267,11 @@ impl CongruencePass<'_> {
                     format!("(set ({marker} {}) ())", updated.join(" ")),
                     format!("(delete ({marker} {key_string}))"),
                 ],
-                false,
+                "",
+                None,
             ));
         }
-        self.pending
-            .extend(commands.into_iter().map(|command| LoweredCommand {
-                command,
-                origin: None,
-            }));
+        self.pending.extend(commands);
         marker
     }
 }
