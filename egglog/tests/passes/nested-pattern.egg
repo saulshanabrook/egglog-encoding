@@ -1,0 +1,15 @@
+; A rule that matches a nested pattern over a constructor with e-class
+; children, and unions two terms.
+
+(sort Math)
+(constructor Num (i64) Math)
+(constructor Add (Math Math) Math)
+
+(Add (Num 1) (Num 2))
+
+(rule ((= e (Add (Num a) b)))
+      ((union e (Add b (Num a))))
+      :name "commute")
+
+(run 1)
+(check (= (Add (Num 1) (Num 2)) (Add (Num 2) (Num 1))))

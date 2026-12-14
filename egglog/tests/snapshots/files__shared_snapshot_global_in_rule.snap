@@ -1,0 +1,6 @@
+---
+source: egglog/tests/files.rs
+expression: shared_snapshot
+---
+((Neg 1)
+ (Num 1))

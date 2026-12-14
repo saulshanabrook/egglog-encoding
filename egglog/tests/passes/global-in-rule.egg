@@ -1,0 +1,15 @@
+; A global read in a rule's query and written to in its actions.
+
+(sort Math)
+(constructor Num (i64) Math)
+(constructor Neg (Math) Math)
+
+(let zero (Num 0))
+(Neg zero)
+
+(rule ((= e (Neg zero)))
+      ((union e zero))
+      :name "negate-zero")
+
+(run 1)
+(check (= (Neg (Num 0)) (Num 0)))

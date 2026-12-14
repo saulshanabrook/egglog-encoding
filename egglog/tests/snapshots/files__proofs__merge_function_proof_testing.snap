@@ -1,0 +1,32 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let prf (Fiat (= () ())))
+(Rule
+  (= (@ExistsConstructor) (@ExistsConstructor))
+  (name "@prove_exists_rule")
+  (premises
+    (Rule
+      (= (lo 0 2) (lo 0 2))
+      (name "lower")
+      (premises
+        (Rule
+          (= (lo 0 3) (lo 0 3))
+          (name "lower")
+          (premises
+            (Rule
+              (= (lo 0 4) (lo 0 4))
+              (name "lower")
+              (premises (Fiat (= (lo 0 5) (lo 0 5))) (Fiat (= 5 5)) prf)
+              (substitution (@n 5) (x 5)))
+            (Fiat (= 4 4))
+            prf)
+          (substitution (@n 4) (x 4)))
+        (Fiat (= 3 3))
+        prf)
+      (substitution (@n 3) (x 3)))
+    (Fiat (= 2 2)))
+  (substitution (@n_1 2)))
+)

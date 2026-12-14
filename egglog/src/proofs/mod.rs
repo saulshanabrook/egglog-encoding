@@ -7,6 +7,8 @@ pub(crate) mod flatten;
 pub(crate) mod ground;
 mod ground_evidence;
 pub(crate) mod input;
+#[cfg(test)]
+mod pass_snapshots;
 pub(crate) mod proof_builder;
 pub(crate) mod proof_certificate;
 pub(crate) mod proof_checker;

@@ -1,0 +1,11 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(Rule
+  (= (Neg (Num 0)) (Num 0))
+  (name "negate-zero")
+  (premises (Fiat (= (Neg (Num 0)) (Neg (Num 0)))))
+  (substitution (e (Neg (Num 0)))))
+)

@@ -1,0 +1,84 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: passes(&source)
+---
+; Each command in proof normal form, then after every pass that changes it.
+
+; ==== proof normal form
+(function lo (i64) i64 :merge (min old new) :unextractable)
+; ---- congruence lowering
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(function lo (i64) i64 :merge ((let @cv (min old new)) @cv) :unextractable :internal-role function-view :internal-identity-vals 1 :internal-primitives ((root @root_lo)))
+; ---- provenance recording
+(sort @Proof)
+(constructor @Missing () @Proof :internal-hidden)
+(sort @ReadTrace (Vec @Proof))
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(function @Fired (@Proof i64 @Proof i64 @Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record)))
+(function lo (i64) (i64 @Proof i64) :merge ((let @firing (get-fresh! "@Proof")) (let @cv (min old0 new0)) (let @evidence (select-eq @cv old0 old1 (select-eq @cv new0 new1 (@Missing)))) (let @evidence_1 (select-eq @cv old0 old2 (select-eq @cv new0 new2 0))) (let @evidence_2 (select-eq @evidence (@Missing) @firing @evidence)) (let @evidence_3 (select-eq @evidence_2 @firing @firing (@Missing))) (let @evidence_4 (@record @firing @evidence_3 old1 old2 new1 new2)) (values @cv @evidence_2 (select-eq @evidence (@Missing) 0 @evidence_1))) :unextractable :internal-role function-view :internal-identity-vals 1 :internal-primitives ((root @root_lo) (evidence @firing_of @write_of)))
+
+; ==== proof normal form
+(set (lo 0) 5)
+; ---- congruence lowering
+(begin
+   (set (lo 0) 5)
+)
+; ---- provenance recording
+(function @Fired_1 (@Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record_1)))
+(begin
+   (let @firing_1 (get-fresh! "@Proof"))
+   (set (lo 0) (values 5 @firing_1 2))
+   (set (@Fired_1 @firing_1) ())
+)
+
+; ==== proof normal form
+(rule ((= (lo 0) @n)
+       (= x @n)
+       (> x 2))
+      ((set (lo 0) (- x 1)))
+         :name "lower")
+; ---- congruence lowering
+(rule ((= @local_2 (lo 0))
+       (= @local_2 @local_3)
+       (= @local_1 @local_3)
+       (= @local_4 (> @local_1 2)))
+      ((let @local (- @local_1 1))
+       (set (lo 0) @local))
+         :name "lower")
+; ---- provenance recording
+(function @Fired_2 (i64 @Proof i64 @Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record_2)))
+(rule ((= (values @local_2 @evidence_5 @evidence_6) (lo 0))
+       (= @local_2 @local_3)
+       (= @local_1 @local_3)
+       (= @local_4 (> @local_1 2)))
+      ((let @firing_2 (get-fresh! "@Proof"))
+       (let @local (- @local_1 1))
+       (set (lo 0) (values @local @firing_2 4))
+       (set (@Fired_2 @local_2 @evidence_5 @evidence_6 @firing_2) ()))
+         :name "lower")
+
+; ==== proof normal form
+(run-schedule (repeat 5 (run)))
+; ---- congruence lowering
+(run-schedule (repeat 5 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+
+; ==== proof normal form
+(check (= (lo 0) @n_1)
+(= @n_1 2))
+; ---- congruence lowering
+(check (= @cv_4 (lo 0))
+(= @cv_4 @n_1)
+(= @n_1 2))
+(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+; ---- provenance recording
+(check (= (values @cv_4 @evidence_7 @evidence_8) (lo 0))
+(= @cv_4 @n_1)
+(= @n_1 2))
+(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
