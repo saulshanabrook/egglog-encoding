@@ -60,7 +60,6 @@ expression: program
          :name "negate-zero")
 
 (run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
 
 (check (= @cv_5 (Num 0))
 (= @flatten-v @cv_5)

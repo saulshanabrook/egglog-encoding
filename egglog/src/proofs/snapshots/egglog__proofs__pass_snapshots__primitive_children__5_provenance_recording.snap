@@ -56,7 +56,6 @@ expression: program
          :name "commutativity")
 
 (run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
 
 (check (= (values @cv_4 @evidence_22 @evidence_23) (Add 1 2))
 (= (values @cv_5 @evidence_24 @evidence_25) (Add 2 1))

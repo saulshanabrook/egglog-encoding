@@ -170,7 +170,6 @@ expression: program
          :name "second")
 
 (run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
 
 (check (= (values @cv_9 @evidence_89 @evidence_90) (A))
 (= @flatten-v @cv_9)

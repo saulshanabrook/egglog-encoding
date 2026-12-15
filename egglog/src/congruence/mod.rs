@@ -529,6 +529,9 @@ fn skips_rebuild(command: &ResolvedNCommand) -> bool {
         | ResolvedNCommand::NormRule { .. }
         | ResolvedNCommand::AddRuleset(..)
         | ResolvedNCommand::UnstableCombinedRuleset(..)
+        // A lowered schedule rebuilds after each of its runs, and a lowered
+        // `fail` after each of its commands.
+        | ResolvedNCommand::RunSchedule(..)
         | ResolvedNCommand::Fail(..) => true,
         ResolvedNCommand::CoreAction(item) => action(item),
         ResolvedNCommand::CoreActions(items) => items.0.iter().all(action),
