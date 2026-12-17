@@ -1,0 +1,41 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(sort Math :internal-uf @UF_Math @canon_Math)
+(function @UF_Math (Math) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :unextractable :internal-hidden :internal-identity-vals 1)
+(rule ((= @local_2 (@UF_Math @local))
+       (= @local_1 (@UF_Math @local_2))
+       (!= @local_2 @local_1))
+      ((set (@UF_Math @local) @local_1))
+        :ruleset @parent :name "@uf_path_compress")
+
+(function Add (i64 i64) Math :merge ((set (@UF_Math (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_Add)))
+(index @AddOcc_Math Add (any 2))
+(rule ((= @local_7 (@UF_Math @local_8))
+       (!= @local_8 @local_7)
+       (@AddOcc_Math @local_8 @local_5 @local_6 @local_4))
+      ((let @local_3 (@canon_Math @local_4 @local_4))
+       (delete (Add @local_5 @local_6))
+       (set (Add @local_5 @local_6) @local_3))
+        :ruleset @rebuilding :name "@rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
+
+(begin
+   (let @cv (@intern_Add 1 2))
+)
+
+(rule ((= @local_13 (Add @local_10 @local_11)))
+      ((let @local_9 (@intern_Add @local_10 @local_11))
+       (set (Add @local_11 @local_10) @local_9)
+       (let @local_12 @local_9))
+         :name "commutativity")
+
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
+
+(check (= @cv_4 (Add 1 2))
+(= @cv_5 (Add 2 1))
+(= @cv_4 @cv_5))

@@ -1,0 +1,24 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(sort Math)
+
+(constructor Num (i64) Math)
+
+(constructor Add (Math Math) Math)
+
+(Add (Num 1) (Num 2))
+
+(rule ((= @flatten-v (Num a))
+       (= e (Add @flatten-v b)))
+      ((union e (Add b (Num a))))
+         :name "commute")
+
+(run-schedule (repeat 1 (run)))
+
+(check (= @flatten-v (Num 1))
+(= @flatten-v_1 (Num 2))
+(= @flatten-v_2 (Num 2))
+(= @flatten-v_3 (Num 1))
+(= (Add @flatten-v @flatten-v_1) (Add @flatten-v_2 @flatten-v_3)))

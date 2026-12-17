@@ -101,7 +101,7 @@ impl EGraph {
 fn canonical_value(egraph: &EGraph, value: Value, sort: &ArcSort) -> Value {
     use crate::exec_state::{Core, Internal};
     use crate::extract::find_canonical;
-    use crate::proofs::proof_container_rebuild::rebuild_with_leaders;
+    use crate::proofs::container_primitives::rebuild_with_leaders;
 
     if !sort.is_eq_container_sort() {
         return find_canonical(egraph, value, sort);

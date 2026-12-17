@@ -19,12 +19,14 @@ pub(crate) fn desugar_command(
             role,
             unextractable,
             identity_vals,
+            primitives,
             cost,
         } => {
             let mut fdecl = FunctionDecl::function(span, name, schema, merge);
             fdecl.internal_hidden = hidden;
             fdecl.role = role;
             fdecl.identity_vals = identity_vals;
+            fdecl.primitives = primitives;
             fdecl.cost = cost;
             // A view table is extractable unless explicitly marked unextractable
             if fdecl.role.is_view() {
@@ -69,7 +71,6 @@ pub(crate) fn desugar_command(
                         presort_and_args: None,
                         uf: None,
                         container_rebuild: None,
-                        proof_constructors: None,
                         unionable: true,
                     });
                 }
@@ -90,7 +91,6 @@ pub(crate) fn desugar_command(
                     presort_and_args: Some((sort, args)),
                     uf: None,
                     container_rebuild: None,
-                    proof_constructors: None,
                     unionable: true,
                 });
             }
@@ -138,7 +138,6 @@ pub(crate) fn desugar_command(
             presort_and_args,
             uf,
             container_rebuild,
-            proof_constructors,
             unionable,
         } => vec![NCommand::Sort {
             span,
@@ -146,7 +145,6 @@ pub(crate) fn desugar_command(
             presort_and_args,
             uf,
             container_rebuild,
-            proof_constructors,
             unionable,
         }],
         Command::Index {
@@ -264,18 +262,8 @@ pub(crate) fn desugar_command(
             }
             return Ok(vec![NCommand::Fail(span, desugared)]);
         }
-        Command::Input {
-            span,
-            name,
-            file,
-            proof_base,
-        } => {
-            vec![NCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            }]
+        Command::Input { span, name, file } => {
+            vec![NCommand::Input { span, name, file }]
         }
         Command::UserDefined(span, name, args) => {
             vec![NCommand::UserDefined(span, name, args)]
@@ -345,7 +333,6 @@ pub(crate) fn desugar_prove(parser: &mut Parser, span: Span, query: Vec<Fact>) -
             presort_and_args: None,
             uf: None,
             container_rebuild: None,
-            proof_constructors: None,
             unionable: false,
         },
         NCommand::Function(FunctionDecl::constructor(
@@ -396,7 +383,6 @@ fn desugar_datatype(span: Span, name: String, variants: Vec<Variant>) -> Vec<NCo
         presort_and_args: None,
         uf: None,
         container_rebuild: None,
-        proof_constructors: None,
         unionable: true,
     }]
     .into_iter()
@@ -507,7 +493,6 @@ fn desugar_relation(
             presort_and_args: None,
             uf: None,
             container_rebuild: None,
-            proof_constructors: None,
             unionable: false,
         },
         NCommand::Function(FunctionDecl::constructor(

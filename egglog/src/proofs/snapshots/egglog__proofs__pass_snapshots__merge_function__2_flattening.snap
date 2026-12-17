@@ -1,0 +1,18 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(function lo (i64) i64 :merge (min old new) :unextractable)
+
+(set (lo 0) 5)
+
+(rule ((= (lo 0) @n)
+       (= x @n)
+       (> x 2))
+      ((set (lo 0) (- x 1)))
+         :name "lower")
+
+(run-schedule (repeat 5 (run)))
+
+(check (= (lo 0) @n_1)
+(= @n_1 2))

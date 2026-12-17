@@ -1,0 +1,27 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(function lo (i64) i64 :merge ((let @cv (min old new)) @cv) :unextractable :internal-role function-view :internal-identity-vals 1 :internal-primitives ((root @root_lo)))
+
+(begin
+   (set (lo 0) 5)
+)
+
+(rule ((= @local_2 (lo 0))
+       (= @local_2 @local_3)
+       (= @local_1 @local_3)
+       (= @local_4 (> @local_1 2)))
+      ((let @local (- @local_1 1))
+       (set (lo 0) @local))
+         :name "lower")
+
+(run-schedule (repeat 5 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
+
+(check (= @cv_4 (lo 0))
+(= @cv_4 @n_1)
+(= @n_1 2))

@@ -27,36 +27,18 @@ pub use parse::*;
 pub struct ContainerRebuildSpec {
     /// The value-rebuild primitive.
     pub internal_rebuild_prim: String,
-    /// The proof-producing rebuild primitive; `None` in term-only mode.
-    pub internal_rebuild_proof_prim: Option<String>,
+    /// Read trace primitive and its vector-of-evidence output sort.
+    pub internal_read_trace: Option<Box<(String, String)>>,
 }
 
 impl Display for ContainerRebuildSpec {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "(container-rebuild-spec {}", self.internal_rebuild_prim)?;
-        if let Some(proof_prim) = &self.internal_rebuild_proof_prim {
-            write!(f, " {proof_prim}")?;
+        if let Some((primitive, sort)) = self.internal_read_trace.as_deref() {
+            write!(f, " :reads {primitive} {sort}")?;
         }
         write!(f, ")")
     }
-}
-
-/// The program-global proof constructor names, recorded on the `Proof` sort as
-/// the `:internal-proof-names` annotation (the `Proof` datatype name is the
-/// sort's own name).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ProofConstructorNames {
-    pub congr: String,
-    pub congr_all: String,
-    pub trans: String,
-    pub sym: String,
-    pub normalize: String,
-    /// Prefix of the per-sort `Fiat` justification constructors.
-    pub fiat: String,
-    /// The `Proj` justification constructor.
-    pub proj: String,
-    /// Prefix of the per-arity primitive-projection `ProjPrim` constructors.
-    pub proj_prim: String,
 }
 
 /// A lowered rule plus the execution options needed to rebuild it for scheduling.
@@ -113,17 +95,14 @@ where
         span: Span,
         name: String,
         presort_and_args: Option<(String, Vec<GenericExpr<String, String>>)>,
-        /// The union-find `(constructor, optional function-index)` table names
-        /// for this sort: `UF_<E>` (scanned by extraction's `find_canonical`)
-        /// and the optional `UF_<E>f` index (single-key leader lookup).
+        /// This sort's union-find table (scanned by extraction's
+        /// `find_canonical`) and, when a lowering pass names one, the
+        /// primitive that returns a term's leader in it.
         uf: Option<(String, Option<String>)>,
         /// For container sorts under the term/proof encoding: the spec for the
         /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
         /// as the `:internal-container-rebuild` annotation.
         container_rebuild: Option<ContainerRebuildSpec>,
-        /// The global proof constructor names (see [`ProofConstructorNames`]),
-        /// recorded once on the `Proof` sort as `:internal-proof-names`.
-        proof_constructors: Option<ProofConstructorNames>,
         /// Whether values of this sort can be unioned.
         /// Defaults to true for user-defined sorts.
         /// Set to false for relations and term tables that should not allow union.
@@ -180,11 +159,6 @@ where
         span: Span,
         name: String,
         file: String,
-        /// `:internal-proof-base`: where this input's per-row actions start in
-        /// the program proof checking reads. The rows are loaded at run time,
-        /// possibly by an e-graph that did no encoding, so the fiat justifying
-        /// each row gets its position from here rather than from encoder state.
-        proof_base: Option<usize>,
     },
     UserDefined(Span, String, Vec<Expr>),
 }
@@ -202,7 +176,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericCommand::Sort {
                 span: span.clone(),
@@ -210,7 +183,6 @@ where
                 presort_and_args: presort_and_args.clone(),
                 uf: uf.clone(),
                 container_rebuild: container_rebuild.clone(),
-                proof_constructors: proof_constructors.clone(),
                 unionable: *unionable,
             },
             GenericNCommand::Function(f) => match f.subtype {
@@ -232,6 +204,7 @@ where
                     role: f.role,
                     unextractable: f.unextractable,
                     identity_vals: f.identity_vals,
+                    primitives: f.primitives.clone(),
                     cost: f.cost,
                 },
             },
@@ -291,16 +264,10 @@ where
                 span.clone(),
                 cmds.iter().map(|cmd| cmd.to_command()).collect(),
             ),
-            GenericNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericCommand::Input {
+            GenericNCommand::Input { span, name, file } => GenericCommand::Input {
                 span: span.clone(),
                 name: name.clone(),
                 file: file.clone(),
-                proof_base: *proof_base,
             },
             GenericNCommand::UserDefined(span, name, exprs) => {
                 GenericCommand::UserDefined(span.clone(), name.clone(), exprs.clone())
@@ -362,7 +329,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericNCommand::Sort {
                 span,
@@ -370,7 +336,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             },
             GenericNCommand::Function(func) => GenericNCommand::Function(func.visit_exprs(f)),
@@ -437,17 +402,9 @@ where
                     .map(|cmd| cmd.visit_exprs(&mut *f))
                     .collect(),
             ),
-            GenericNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericNCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            },
+            GenericNCommand::Input { span, name, file } => {
+                GenericNCommand::Input { span, name, file }
+            }
             GenericNCommand::UserDefined(span, name, exprs) => {
                 // We can't map `f` over UserDefined because UserDefined always assumes plain `Expr`s
                 GenericNCommand::UserDefined(span, name, exprs)
@@ -712,9 +669,6 @@ where
         /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
         /// as the `:internal-container-rebuild` annotation.
         container_rebuild: Option<ContainerRebuildSpec>,
-        /// The global proof constructor names (see [`ProofConstructorNames`]),
-        /// recorded once on the `Proof` sort as `:internal-proof-names`.
-        proof_constructors: Option<ProofConstructorNames>,
         /// Whether values of this sort can be unioned.
         /// Defaults to true for user-defined sorts.
         /// Set to false for relations and term tables that should not allow union.
@@ -867,6 +821,8 @@ where
         /// leaves them unchanged is skipped and the existing row kept. Only
         /// valid for merges that are idempotent on equal inputs.
         identity_vals: Option<usize>,
+        /// The primitives this declaration registers.
+        primitives: TablePrimitives,
         /// Extraction head cost, from `:internal-cost`. Used by view tables to
         /// record the user operation's cost for the extractor.
         cost: Option<DefaultCost>,
@@ -1102,8 +1058,6 @@ where
         span: Span,
         name: String,
         file: String,
-        /// See [`GenericNCommand::Input`].
-        proof_base: Option<usize>,
     },
     /// Extract and output a set of expressions to a file.
     Output {
@@ -1171,29 +1125,14 @@ where
                 name,
                 presort_and_args: None,
                 uf,
-                proof_constructors,
                 ..
             } => {
                 write!(f, "(sort {name}")?;
-                if let Some((uf_ctor, uf_index)) = uf {
+                if let Some((uf_ctor, canonicalizer)) = uf {
                     write!(f, " :internal-uf {uf_ctor}")?;
-                    if let Some(uf_index) = uf_index {
-                        write!(f, " {uf_index}")?;
+                    if let Some(canonicalizer) = canonicalizer {
+                        write!(f, " {canonicalizer}")?;
                     }
-                }
-                if let Some(pc) = proof_constructors {
-                    write!(
-                        f,
-                        " :internal-proof-names {} {} {} {} {} {} {} {}",
-                        pc.congr,
-                        pc.congr_all,
-                        pc.trans,
-                        pc.sym,
-                        pc.normalize,
-                        pc.fiat,
-                        pc.proj,
-                        pc.proj_prim
-                    )?;
                 }
                 write!(f, ")")
             }
@@ -1218,6 +1157,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => {
                 write!(f, "(function {name} {schema}")?;
@@ -1237,6 +1177,9 @@ where
                 }
                 if let Some(k) = identity_vals {
                     write!(f, " :internal-identity-vals {k}")?;
+                }
+                if !primitives.is_empty() {
+                    write!(f, " :internal-primitives {primitives}")?;
                 }
                 if let Some(c) = cost {
                     write!(f, " :internal-cost {c}")?;
@@ -1338,13 +1281,8 @@ where
                 span: _,
                 name,
                 file,
-                proof_base,
             } => {
-                write!(f, "(input {name} {}", Literal::String(file.clone()))?;
-                if let Some(base) = proof_base {
-                    write!(f, " :internal-proof-base {base}")?;
-                }
-                write!(f, ")")
+                write!(f, "(input {name} {})", Literal::String(file.clone()))
             }
             GenericCommand::Output {
                 span: _,
@@ -1479,14 +1417,14 @@ pub type FunctionDecl = GenericFunctionDecl<String, String>;
 pub(crate) type ResolvedFunctionDecl = GenericFunctionDecl<ResolvedCall, ResolvedVar>;
 
 /// A function's role in the lowered program.
-/// Encoded view declarations return the source result followed by its evidence
-/// (`Unit` when proofs are disabled). Their role preserves the source operation's
-/// meaning for [`TypeInfo::source_types`].
+/// Encoded views return the source result, followed by evidence in proof
+/// mode. Their role preserves the source operation's meaning for
+/// [`TypeInfo::source_types`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FunctionRole {
     #[default]
     Ordinary,
-    /// A global lowered to a zero-argument function.
+    /// A table of the global bindings of one sort, keyed by name.
     Global,
     /// An encoded constructor or relation.
     ConstructorView,
@@ -1529,6 +1467,59 @@ impl Display for FunctionRole {
             Self::GlobalView => write!(f, "global-view"),
             Self::TermNode => write!(f, "term-node"),
         }
+    }
+}
+
+/// The names of the primitives a table's declaration registers, written
+/// `:internal-primitives ((<kind> <name>+)*)`. The passes that lower a program
+/// generate the names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TablePrimitives {
+    /// `intern`: returns the e-class of the row with a key, adding the row
+    /// when it is missing.
+    pub intern: Option<String>,
+    /// `root`: reads the first output of the row with a key.
+    pub root: Option<String>,
+    /// `evidence`: read the second and the third output of the row with a
+    /// key, or return a fallback when there is no such row.
+    pub evidence: Option<(String, String)>,
+    /// `record`: adds a row to a [`FunctionRole::TermNode`] table when the
+    /// ID it is given is the one an interner kept.
+    pub record: Option<String>,
+}
+
+impl TablePrimitives {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Rename every primitive.
+    pub fn map_names(self, f: &mut impl FnMut(String) -> String) -> Self {
+        Self {
+            intern: self.intern.map(&mut *f),
+            root: self.root.map(&mut *f),
+            evidence: self.evidence.map(|(proof, index)| (f(proof), f(index))),
+            record: self.record.map(&mut *f),
+        }
+    }
+}
+
+impl Display for TablePrimitives {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        let mut entries = Vec::new();
+        if let Some(name) = &self.intern {
+            entries.push(format!("(intern {name})"));
+        }
+        if let Some(name) = &self.root {
+            entries.push(format!("(root {name})"));
+        }
+        if let Some((proof, index)) = &self.evidence {
+            entries.push(format!("(evidence {proof} {index})"));
+        }
+        if let Some(name) = &self.record {
+            entries.push(format!("(record {name})"));
+        }
+        write!(f, "({})", entries.join(" "))
     }
 }
 
@@ -1580,6 +1571,8 @@ where
     /// columns — a merge that leaves them unchanged is skipped and the existing
     /// row kept. Only valid for merges that are idempotent on equal inputs.
     pub identity_vals: Option<usize>,
+    /// The primitives this declaration registers.
+    pub primitives: TablePrimitives,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1681,6 +1674,7 @@ impl FunctionDecl {
             role: FunctionRole::Ordinary,
             span,
             identity_vals: None,
+            primitives: TablePrimitives::default(),
         }
     }
 
@@ -1705,6 +1699,7 @@ impl FunctionDecl {
             role: FunctionRole::Ordinary,
             span,
             identity_vals: None,
+            primitives: TablePrimitives::default(),
         }
     }
 }
@@ -1730,6 +1725,7 @@ where
             role: self.role,
             span: self.span,
             identity_vals: self.identity_vals,
+            primitives: self.primitives,
         }
     }
 }
@@ -2042,15 +2038,32 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericCommand::Sort {
                 span,
                 name: fun(name),
-                presort_and_args,
-                uf: uf.map(|(ctor, index)| (fun(ctor), index.map(&mut *fun))),
-                container_rebuild,
-                proof_constructors,
+                presort_and_args: presort_and_args.map(|(name, args)| {
+                    let name = fun(name);
+                    let args = args
+                        .into_iter()
+                        .map(|arg| {
+                            arg.visit_exprs(&mut |expr| match expr {
+                                Expr::Call(span, name, args) => Expr::Call(span, fun(name), args),
+                                Expr::Var(span, name) => Expr::Var(span, fun(name)),
+                                other => other,
+                            })
+                        })
+                        .collect();
+                    (name, args)
+                }),
+                uf: uf.map(|(ctor, canonicalizer)| (fun(ctor), canonicalizer.map(&mut *fun))),
+                container_rebuild: container_rebuild.map(|spec| ContainerRebuildSpec {
+                    internal_rebuild_prim: fun(spec.internal_rebuild_prim),
+                    internal_read_trace: spec.internal_read_trace.map(|trace| {
+                        let (primitive, sort) = *trace;
+                        Box::new((fun(primitive), fun(sort)))
+                    }),
+                }),
                 unionable,
             },
             GenericCommand::Datatype {
@@ -2138,6 +2151,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => GenericCommand::Function {
                 span,
@@ -2151,6 +2165,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives: primitives.map_names(fun),
                 cost,
             },
             GenericCommand::Index {
@@ -2217,16 +2232,10 @@ where
                 GenericCommand::PrintFunction(span, fun(name), n, file, mode)
             }
             GenericCommand::PrintSize(span, name) => GenericCommand::PrintSize(span, name.map(fun)),
-            GenericCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericCommand::Input {
+            GenericCommand::Input { span, name, file } => GenericCommand::Input {
                 span,
                 name: fun(name),
                 file,
-                proof_base,
             },
             GenericCommand::Output { span, file, exprs } => {
                 GenericCommand::Output { span, file, exprs }
@@ -2261,6 +2270,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => GenericCommand::Function {
                 span,
@@ -2271,6 +2281,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             },
             GenericCommand::Rule { rule } => GenericCommand::Rule {
@@ -2360,7 +2371,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             } => GenericCommand::Sort {
                 span,
@@ -2368,7 +2378,6 @@ where
                 presort_and_args,
                 uf,
                 container_rebuild,
-                proof_constructors,
                 unionable,
             },
             GenericCommand::Datatype {
@@ -2412,6 +2421,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             } => GenericCommand::Function {
                 span,
@@ -2422,6 +2432,7 @@ where
                 role,
                 unextractable,
                 identity_vals,
+                primitives,
                 cost,
             },
             GenericCommand::Index {
@@ -2494,17 +2505,9 @@ where
                 GenericCommand::PrintFunction(span, name, n, file, mode)
             }
             GenericCommand::PrintSize(span, name) => GenericCommand::PrintSize(span, name),
-            GenericCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            } => GenericCommand::Input {
-                span,
-                name,
-                file,
-                proof_base,
-            },
+            GenericCommand::Input { span, name, file } => {
+                GenericCommand::Input { span, name, file }
+            }
             GenericCommand::Output { span, file, exprs } => GenericCommand::Output {
                 span,
                 file,

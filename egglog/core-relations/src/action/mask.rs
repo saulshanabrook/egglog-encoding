@@ -230,7 +230,7 @@ pub(crate) trait MaskIter {
         }
     }
 
-    /// Iterate over the contents of the iterator.
+    #[cfg(test)]
     fn for_each(self, mut f: impl for<'a> FnMut(Self::Item))
     where
         Self: Sized,

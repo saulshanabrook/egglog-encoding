@@ -1,0 +1,15 @@
+; `primitive-children.egg` over e-class children: each e-class column of a
+; constructor gets an index and a rebuild rule.
+
+(sort Math)
+(constructor Num (i64) Math)
+(constructor Add (Math Math) Math)
+
+(Add (Num 1) (Num 2))
+
+(rule ((Add a b))
+      ((union (Add a b) (Add b a)))
+      :name "commutativity")
+
+(run 1)
+(check (= (Add (Num 1) (Num 2)) (Add (Num 2) (Num 1))))

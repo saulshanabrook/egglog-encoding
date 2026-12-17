@@ -1,0 +1,45 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(Rule
+  (= (T (A)) (T (A)))
+  (name
+    "(rule ((= x $g))
+      ((T x))
+         )")
+  (premises (Sym (= (A) (F (B))) (Fiat (= (F (B)) (A)))))
+  (substitution (x (A))))
+)
+(
+(Rule
+  (= (U (C)) (U (C)))
+  (name
+    "(rule ((= x $h))
+      ((U x))
+         )")
+  (premises (Sym (= (C) (F (D))) (Fiat (= (F (D)) (C)))))
+  (substitution (x (C))))
+)
+(
+(let t (W (vec-of (A) (C))))
+(let t_1 (V t))
+(Rule
+  (= (@ExistsConstructor_2) (@ExistsConstructor_2))
+  (name "@prove_exists_rule_2")
+  (premises
+    (Fiat (= (A) (A)))
+    (Fiat (= (C) (C)))
+    (Eval)
+    (Rule
+      (= t_1 t_1)
+      (name
+        "(rule ((= w (W v))
+       (= $g (vec-get v 0)))
+      ((V w))
+         )")
+      (premises (Fiat (= t t)) (Fiat (= (F (B)) (A))))
+      (substitution (w t) (v (vec-of (A) (C))))))
+  (substitution (@v (A)) (@v_1 (C)) (@v_2 (vec-of (A) (C)))))
+)

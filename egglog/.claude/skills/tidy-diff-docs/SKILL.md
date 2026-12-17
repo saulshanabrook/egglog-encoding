@@ -56,6 +56,13 @@ Two guardrails:
   scope. A qualified one-off *call* such as `std::mem::take(..)` is idiomatic
   and not worth an import.
 
+- **Import aliases.** Do not rename an item where it is imported
+  (`use crate::congruence::State as EqualityState;`): the reader then meets
+  one item under two names. Use the item's own name. If two items would clash,
+  give them distinct names where they are defined, or call a function through
+  its module (`flatten::lift(..)`). Importing a trait for its methods with
+  `as _` is not an alias.
+
 ## Keep these
 
 - What the item does and the shape of what it returns.

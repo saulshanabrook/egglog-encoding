@@ -1,0 +1,17 @@
+; Rule names with characters that must survive printing a lowered program and
+; parsing it again. A rule without `:name` is named by its own text.
+
+(datatype E (S String) (T E) (U E) (V E))
+(S "I ❤️ egglog")
+(S "café")
+(S "plain")
+
+(rule ((= x (S "I ❤️ egglog"))) ((T x)))
+(rule ((= x (S "café"))) ((U x)))
+(rule ((= x (S "plain"))) ((V x))
+      :name "a \"quoted\" name\twith a tab\nand a second line \\ and a backslash")
+(run 1)
+
+(check (T (S "I ❤️ egglog")))
+(check (U (S "café")))
+(check (V (S "plain")))

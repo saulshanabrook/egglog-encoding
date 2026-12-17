@@ -1,0 +1,23 @@
+; A rule head that subsumes or deletes a row and then writes others.
+
+(datatype E (A) (F E) (G E) (H E) (K E))
+(relation go (E))
+(go (A))
+(F (A))
+(F (G (A)))
+
+(rule ((go x))
+      ((subsume (F x))
+       (H x)
+       (union (H x) (K x)))
+      :name "subsume-then-write")
+(rule ((go x))
+      ((delete (F (G x)))
+       (K (G x)))
+      :name "delete-then-write")
+(run 1)
+
+(check (H (A)))
+(check (= (H (A)) (K (A))))
+(check (K (G (A))))
+(fail (check (F (G (A)))))

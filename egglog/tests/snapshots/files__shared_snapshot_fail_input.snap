@@ -1,0 +1,5 @@
+---
+source: egglog/tests/files.rs
+expression: shared_snapshot
+---
+((R 2))

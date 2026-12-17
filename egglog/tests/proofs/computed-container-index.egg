@@ -1,0 +1,19 @@
+; A rule reads a container at an index an earlier fact computes. No row holds
+; the index, so its value comes from the fact that computes it.
+
+(datatype E (A) (B))
+(sort Es (Vec E))
+(relation Holds (i64 Es))
+(relation Found (E))
+
+(Holds 0 (vec-of (A) (B)))
+
+(rule ((Holds a v)
+       (= n (+ a 1))
+       (= x (vec-get v n)))
+      ((Found x))
+      :name "read-at-computed-index")
+
+(run 1)
+
+(prove (Found (B)))

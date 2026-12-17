@@ -1,0 +1,50 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (lo (Add (Num 1) (Num 1)) 14))
+(let t_1 (lo (Num 1) 5))
+(let t_2 (view-root-lo (Num 1) 9))
+(Rule
+  (= (@ExistsConstructor) (@ExistsConstructor))
+  (name "@prove_exists_rule")
+  (premises
+    (Rule
+      (= t t)
+      (name
+        "(rule ((= x (lo e))
+       (= y (view-root-lo e)))
+      ((set (lo (Add e e)) (+ x y))
+       (union (intern-Num! x) (Num y)))
+         )")
+      (premises
+        (Fiat (= t_1 t_1))
+        (Fiat (= 5 5))
+        (Fiat (= t_2 t_2))
+        (Fiat (= 9 9)))
+      (substitution (e (Num 1)) (@n 5) (x 5) (@n_1 9) (y 9)))
+    (Fiat (= 14 14)))
+  (substitution (@n_2 14)))
+)
+(
+(let t (lo (Num 1) 5))
+(let t_1 (view-root-lo (Num 1) 9))
+(Rule
+  (= (intern-Num! 5) (Num 9))
+  (name
+    "(rule ((= x (lo e))
+       (= y (view-root-lo e)))
+      ((set (lo (Add e e)) (+ x y))
+       (union (intern-Num! x) (Num y)))
+         )")
+  (premises (Fiat (= t t)) (Fiat (= 5 5)) (Fiat (= t_1 t_1)) (Fiat (= 9 9)))
+  (substitution (e (Num 1)) (@n 5) (x 5) (@n_1 9) (y 9)))
+)
+(
+(Congr
+  (= (D (C 1)) (D (C 2)))
+  (Fiat (= (D (C 1)) (D (C 1))))
+  (Fiat (= (C 1) (C 2)))
+  0)
+)

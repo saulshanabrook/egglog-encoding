@@ -1,43 +1,36 @@
-use crate::proofs::proof_encoding::ProofInstrumentor;
-use crate::proofs::proof_extractor::extract_root;
-use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
-use crate::proofs::proof_lifting::{ProofVisitor, lift_proof};
-use crate::util::HashSet;
-use crate::{ResolvedCall, TermDag, Value};
-use thiserror::Error;
+#![doc = include_str!("proof_extraction.md")]
 
-impl crate::EGraph {
+use crate::ast::{Fact, NCommand, ResolvedNCommand, desugar::desugar_prove};
+use crate::proofs::ground_evidence::Proofs;
+use crate::proofs::proof_format::{Justification, ProofId, ProofStore};
+use crate::proofs::proof_origin::ProofVisitor;
+use crate::{EGraph, Error, ResolvedCall, Value};
+
+impl EGraph {
     /// The original resolved commands used to check proofs in this graph.
-    pub fn proof_checking_program(&self) -> &[crate::ast::ResolvedNCommand] {
+    pub fn proof_checking_program(&self) -> &[ResolvedNCommand] {
         &self.proof_check_program
     }
     /// Prove a query while visiting its recorded source positions during lifting.
     /// The visitor borrows temporary lifting state; returned proof IDs are stable.
     pub fn prove_facts_with_visitor(
         &mut self,
-        facts: Vec<crate::ast::Fact>,
+        facts: Vec<Fact>,
         visit: &mut ProofVisitor<'_>,
-    ) -> Result<(ProofStore, ProofId), crate::Error> {
+    ) -> Result<(ProofStore, ProofId), Error> {
         let span = crate::span!();
-        let mut commands =
-            crate::ast::desugar::desugar_prove(&mut self.parser, span.clone(), facts);
-        let Some(crate::ast::NCommand::ProveExists(_, name)) = commands.pop() else {
+        let mut commands = desugar_prove(&mut self.parser, span.clone(), facts);
+        let Some(NCommand::ProveExists(_, name)) = commands.pop() else {
             unreachable!("query desugaring ends with prove-exists")
         };
-        self.run_program(
-            commands
-                .iter()
-                .map(crate::ast::NCommand::to_command)
-                .collect(),
-        )?;
+        self.run_program(commands.iter().map(NCommand::to_command).collect())?;
         let call = ResolvedCall::Func(self.functions[&name].func_type.clone());
-        ProofInstrumentor::new(self)
-            .prove_exists_with(&call, Some(visit))
-            .map_err(|error| crate::Error::ProofError { span, error })
+        self.prove_exists_with(&call, Some(visit))
+            .map_err(|error| Error::ProofError { span, error })
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ProveExistsError {
     #[error("prove-exists requires a constructor")]
     RequiresConstructor,
@@ -74,17 +67,11 @@ fn wrapped_premise(store: &ProofStore, proof_id: ProofId) -> Option<ProofId> {
     }
 }
 
-impl ProofInstrumentor<'_> {
+impl EGraph {
     /// Prove that a row of `call`'s view exists, or fail if no proof can be
     /// found. Any encoded function has such a view, so this reaches a custom
-    /// function's rows too, not only a constructor's.
-    pub(crate) fn prove_exists(
-        &mut self,
-        call: &ResolvedCall,
-    ) -> Result<(ProofStore, ProofId), ProveExistsError> {
-        self.prove_exists_with(call, None)
-    }
-
+    /// function's rows too, not only a constructor's. `visit` receives the
+    /// source positions of the head conclusions the proof depends on.
     pub(crate) fn prove_exists_with(
         &mut self,
         call: &ResolvedCall,
@@ -103,70 +90,36 @@ impl ProofInstrumentor<'_> {
         // The witness is a row of the function's view, whose proof column states
         // `eclass = f(children)` — the constructor's existence. The guards below
         // only catch a name the encoding never rewrote.
-        let Some(view) = self.egraph.functions.get(&func.name) else {
+        let Some(view) = self.functions.get(&func.name) else {
             return Err(ProveExistsError::RequiresConstructor);
         };
         let view_id = view.backend_id;
         let named = func.name.clone();
-        let Some(proof_sort) = view.func_type.outputs.last().cloned() else {
+        if view.func_type.outputs.is_empty() {
             return Err(ProveExistsError::RequiresConstructor);
-        };
-        // The view row is `[children…, value, proof]`; the proof is the last column.
-        let proof_index = view.func_type.input.len() + view.func_type.outputs.len() - 1;
-
-        let mut termdag = TermDag::default();
+        }
+        // The view row is `[children…, value, firing, index]`.
+        let index = view.func_type.input.len() + view.func_type.outputs.len() - 1;
 
         // Pick the lexicographically-smallest row as the witness rather than the
         // first row in storage iteration order. This keeps extracted existence
         // proofs and their snapshots stable.
         let mut best_row: Option<Vec<Value>> = None;
-        self.egraph.backend.for_each(view_id, |row| {
+        self.backend.for_each(view_id, |row| {
             if best_row.as_deref().is_none_or(|best| row.vals < best) {
                 best_row = Some(row.vals.to_vec());
             }
         });
-        let proof_value = best_row.map(|row| row[proof_index]).ok_or_else(|| {
-            ProveExistsError::QueryDidNotMatch {
+        let evidence = best_row
+            .map(|row| (row[index - 1], row[index]))
+            .ok_or_else(|| ProveExistsError::QueryDidNotMatch {
                 constructor: named.clone(),
-            }
-        })?;
+            })?;
 
-        let proof_term_id = extract_root(self.egraph, &mut termdag, proof_value, proof_sort)
-            .unwrap_or_else(|| panic!("failed to extract proof term for constructor {named}"));
-
-        let container_normalizers = self
-            .egraph
-            .type_info
-            .sorts
-            .values()
-            .filter_map(|sort| sort.rebuild_container_normalizer())
-            .collect();
-        // A base sort's value-constructor head is treated by the checker as an
-        // unambiguous value marker, so it must resolve to exactly one primitive
-        // (no overloads) — otherwise ignoring the head would be unsound.
-        let mut prim_value_constructors: HashSet<String> = HashSet::default();
-        for sort in self.egraph.type_info.sorts.values() {
-            if let Some(head) = sort.prim_value_constructor() {
-                let count = self.egraph.type_info.get_prims(&head).map_or(0, <[_]>::len);
-                assert!(
-                    count == 1,
-                    "sort `{}` declares `{head}` as its primitive value constructor, but `{head}` \
-                     resolves to {count} primitives; a value constructor must name exactly one \
-                     primitive (no overloads)",
-                    sort.name(),
-                );
-                prim_value_constructors.insert(head);
-            }
-        }
-        let (mut proof_store, proof_id) = lift_proof(
-            &self.egraph.proof_state.proof_names,
-            termdag,
-            proof_term_id,
-            &self.egraph.proof_check_program,
-            container_normalizers,
-            prim_value_constructors,
-            visit,
-        );
+        let (proofs, lifted) = Proofs::lift(self, &[evidence])
+            .unwrap_or_else(|error| panic!("could not reconstruct proof of {named}: {error}"));
+        let proof_id = lifted[0];
+        let mut proof_store = proofs.finish(&[proof_id], visit);
 
         // If the existence proof is a single-premise rule, strip that wrapping rule
         // and use its premise; otherwise use the proof as-is (an existence proof need
@@ -176,9 +129,9 @@ impl ProofInstrumentor<'_> {
         let extra_rule_removed = wrapped_premise(&proof_store, proof_id).unwrap_or(proof_id);
 
         // Check the proof before simplification
-        if self.egraph.proof_state.verify_proofs
+        if self.proof_state.verify_proofs
             && let Result::Err(e) =
-                proof_store.check_proof(extra_rule_removed, &self.egraph.proof_check_program)
+                proof_store.check_proof(extra_rule_removed, &self.proof_check_program)
         {
             log::debug!(
                 "failing existence proof:\n{}",
@@ -188,16 +141,16 @@ impl ProofInstrumentor<'_> {
         }
 
         // Extensions may need the original rule premises for proof translation.
-        let simplified_proof = if !self.egraph.proof_state.simplify_proofs {
+        let simplified_proof = if !self.proof_state.simplify_proofs {
             extra_rule_removed
         } else {
             proof_store.simplify(extra_rule_removed)
         };
 
         // Check the proof after simplification
-        if self.egraph.proof_state.verify_proofs {
+        if self.proof_state.verify_proofs {
             proof_store
-                .check_proof(simplified_proof, &self.egraph.proof_check_program)
+                .check_proof(simplified_proof, &self.proof_check_program)
                 .expect("simplified existence proof should still be valid");
         }
 

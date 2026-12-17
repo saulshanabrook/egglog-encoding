@@ -24,24 +24,35 @@ expression: proof_snapshot
 (let t (g* (inv (aConst)) (aConst)))
 (let t_1 (g* (bConst) t))
 (let t_2 (g* t_1 (inv (bConst))))
-(Congr
-  (= t_2 (g* (bConst) (inv (bConst))))
-  (Fiat (= t_2 t_2))
+(let t_3 (g* (bConst) (inv (bConst))))
+(let prop (= t_2 t_3))
+(let prop_1 (= t_3 t_2))
+(let prf
   (Rule
-    (= t_1 (bConst))
-    (name "(rewrite (g* a $I) a)")
-    (premises
-      (Congr
-        (= t_1 (g* (bConst) (IConst)))
-        (Fiat (= t_1 t_1))
-        (Rule
-          (= t (IConst))
-          (name "(rewrite (g* (inv a) a) $I)")
-          (premises (Fiat (= t t)))
-          (substitution (@rewrite_var___4 t) (a (aConst))))
-        1))
-    (substitution (@rewrite_var___3 t_1) (a (bConst))))
-  0)
+                    (= t (IConst))
+                    (name "(rewrite (g* (inv a) a) $I)")
+                    (premises (Fiat (= t t)))
+                    (substitution (@rewrite_var___4 t) (a (aConst)))))
+(let prf_1 (Congr (= t_1 (g* (bConst) (IConst))) (Fiat (= t_1 t_1)) prf 1))
+(let prf_2
+  (Rule
+              (= t_1 (bConst))
+              (name "(rewrite (g* a $I) a)")
+              (premises prf_1)
+              (substitution (@rewrite_var___3 t_1) (a (bConst)))))
+(let prf_3 (Congr prop (Fiat (= t_2 t_2)) prf_2 0))
+(let prop_2 (= (bConst) t_1))
+(Sym
+  prop
+  (Congr
+    prop_1
+    (Trans (= t_3 t_3) (Sym prop_1 prf_3) prf_3)
+    (Congr
+      prop_2
+      (Trans (= (bConst) (g* (bConst) (IConst))) (Sym prop_2 prf_2) prf_1)
+      (Sym (= (IConst) t) prf)
+      1)
+    0))
 )
 (
 (let t (g* (bConst) (inv (bConst))))

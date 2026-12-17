@@ -427,6 +427,27 @@ impl RuleBuilder<'_> {
             }));
             return res;
         }
+        if let Some(plan) = self.egraph.selected_insert_plan(func, args.len()) {
+            self.query.add_rule.push(Box::new(move |inner, rb| {
+                let all = inner.convert_all(&args);
+                let (candidate, selected) = (all[0], all[1]);
+                let mut row = all[2..].to_vec();
+                row.push(candidate);
+                row.extend(plan.tail.iter().copied().map(DstVar::Const));
+                plan.math.write_table_row(
+                    &mut row,
+                    RowVals {
+                        timestamp: inner.next_ts(),
+                        subsume: plan.math.subsume.then_some(DstVar::Const(NOT_SUBSUMED)),
+                        ret_val: None,
+                    },
+                );
+                rb.insert_if_eq(plan.table, candidate, selected, &row)?;
+                inner.mapping.insert(res.id, selected);
+                Ok(())
+            }));
+            return res;
+        }
         // Interning is exactly a lookup-or-insert on the view.
         if let Some(plan) = self.egraph.intern_plan(func, args.len()) {
             self.query.add_rule.push(Box::new(move |inner, rb| {

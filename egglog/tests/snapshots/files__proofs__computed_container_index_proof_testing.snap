@@ -1,0 +1,16 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (Holds 0 (vec-of (A) (B))))
+(let prf (Fiat (= t t)))
+(Rule
+  (= (Found (B)) (Found (B)))
+  (name "read-at-computed-index")
+  (premises
+    prf
+    (Fiat (= 1 1))
+    (Proj (= (B) (B)) (Proj (= (vec-of (A) (B)) (vec-of (A) (B))) prf 1) 1))
+  (substitution (a 0) (v (vec-of (A) (B))) (n 1) (x (B))))
+)

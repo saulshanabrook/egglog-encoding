@@ -1,0 +1,22 @@
+---
+source: egglog/src/proofs/pass_snapshots.rs
+expression: program
+---
+(sort Math)
+
+(constructor Num (i64) Math)
+
+(constructor Neg (Math) Math)
+
+(let zero (Num 0))
+
+(Neg zero)
+
+(rule ((= e (Neg zero)))
+      ((union e zero))
+         :name "negate-zero")
+
+(run-schedule (repeat 1 (run)))
+
+(check (= @flatten-v (Num 0))
+(= (Neg @flatten-v) (Num 0)))

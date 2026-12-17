@@ -12,7 +12,7 @@ struct ManualProofDisable {
 const MANUAL_PROOF_DISABLED_FILES: &[ManualProofDisable] = &[
     ManualProofDisable {
         file: "delete-then-set.egg",
-        reason: "the encoding defers a head's `delete` past its `set` of the same key, so the set merges with the old value instead of replacing it",
+        reason: "proof-testing cannot prove a check about a container of base values: the checker rejects the reflexive `Fiat` over it",
     },
     ManualProofDisable {
         file: "eggcc-2mm.egg",

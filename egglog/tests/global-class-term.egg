@@ -1,0 +1,27 @@
+; Rules that equate a variable or a container element with a global whose
+; e-class is named by a different term than the one the global was defined as.
+
+(datatype E (A) (B) (C) (D) (F E) (T E) (U E) (V E))
+(sort EV (Vec E))
+(constructor W (EV) E)
+
+; `$g` is unioned into an older class after it is defined.
+(A)
+(let $g (F (B)))
+(union $g (A))
+
+; `$h` is defined as a term that was already merged into an older class.
+(C)
+(union (F (D)) (C))
+(let $h (F (D)))
+
+(W (vec-of (A) (C)))
+
+(rule ((= x $g)) ((T x)))
+(rule ((= x $h)) ((U x)))
+(rule ((= w (W v)) (= $g (vec-get v 0))) ((V w)))
+(run 1)
+
+(check (T (A)))
+(check (U (C)))
+(check (V (W (vec-of (A) (C)))))

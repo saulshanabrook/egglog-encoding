@@ -1,0 +1,25 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(Rule
+  (= (H (A)) (H (A)))
+  (name "subsume-then-write")
+  (premises (Fiat (= (go (A)) (go (A)))))
+  (substitution (x (A))))
+)
+(
+(Rule
+  (= (H (A)) (K (A)))
+  (name "subsume-then-write")
+  (premises (Fiat (= (go (A)) (go (A)))))
+  (substitution (x (A))))
+)
+(
+(Rule
+  (= (K (G (A))) (K (G (A))))
+  (name "delete-then-write")
+  (premises (Fiat (= (go (A)) (go (A)))))
+  (substitution (x (A))))
+)

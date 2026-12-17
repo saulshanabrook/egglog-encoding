@@ -1,0 +1,735 @@
+//! Whether a program supports proofs, and which query facts need no premise.
+
+use std::path::Path;
+
+use crate::{
+    ArcSort, EGraph, TypeInfo,
+    ast::{
+        FunctionRole, GenericCommand, ResolvedAction, ResolvedCommand, ResolvedExpr,
+        ResolvedExprExt, ResolvedFact,
+    },
+    core::ResolvedCall,
+    proofs::proof_checker::is_container_side_condition,
+    util::{HashMap, HashSet},
+};
+
+pub fn file_supports_proofs(path: &Path) -> bool {
+    file_supports_proofs_with_egraph(path, EGraph::default())
+}
+
+/// Reads a file, resolves it with the provided e-graph, and checks that its
+/// commands support the proof encoding.
+pub fn file_supports_proofs_with_egraph(path: &Path, mut egraph: EGraph) -> bool {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(_) => return false,
+    };
+
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) => return false,
+    };
+
+    let filename = canonical.to_string_lossy().into_owned();
+    let desugared = match egraph.resolve_program(Some(filename.clone()), &contents) {
+        Ok(commands) => commands,
+        Err(_) => return false,
+    };
+
+    program_supports_proofs(&desugared, &egraph.type_info)
+}
+
+/// Reasons why a command doesn't support proof encoding
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ProofEncodingUnsupportedReason {
+    #[error("primitive `{0}` lacks a validator function")]
+    PrimitiveWithoutValidator(String),
+    #[error(
+        "a declared index names a user function, which the term/proof encoding replaces with a view whose columns differ; the encoding does not yet rewrite index declarations"
+    )]
+    IndexDeclaration,
+    #[error(
+        "action contains a function lookup. Finding the output of a function is only supported in queries."
+    )]
+    FunctionLookupInAction,
+    #[error(
+        "a container constructed in the query (a container-producing primitive result) is used in the actions. A query-built container is a side condition with no carryable proof, so it cannot be carried into an action."
+    )]
+    ContainerCreatedInQueryUsedInAction,
+    #[error(
+        "a rule premise proves an equality about a container the query itself built (a container-producing primitive result), or about a value read out of one. No view row names that value, so the encoding has no row to project its reflexive proof out of; match the value with an atom instead."
+    )]
+    ContainerCreatedInQueryProvedAbout,
+    #[error(
+        "a rule premise proves an equality about an eq-sort value a primitive computed without being handed a container to read it out of. No view row names that value, so the encoding has no row to project its reflexive proof out of; match the value with an atom instead."
+    )]
+    EqSortPrimitiveResultWithoutContainer,
+    #[error(
+        "a primitive whose result could come from more than one of its container arguments is \
+         not supported by proof encoding. The proof projects the element out of one container, \
+         so which one has to be unambiguous."
+    )]
+    ElementFromSeveralContainers,
+    #[error(
+        "sort has a presort (custom sort container implementation). Custom sorts are not supported by proof encoding."
+    )]
+    SortWithPresort,
+    #[error(
+        "sort has a :internal-uf annotation. The :internal-uf annotation is used internally by term encoding and cannot be specified manually in proof mode."
+    )]
+    SortWithUfAnnotation,
+    #[error("user-defined commands are not supported.")]
+    UserDefinedCommand,
+    #[error("`output` commands are not supported when proofs are enabled.")]
+    OutputCommand,
+    #[error(
+        "container-valued global bindings are not supported by the term/proof encoding; bind the container inside a rule instead"
+    )]
+    LetBindingWithContainer,
+    #[error(
+        "rule uses `:unsafe-seminaive`. Arbitrary RHS database reads are not representable by the term/proof encoding."
+    )]
+    UnsafeSeminaive,
+    #[error(
+        "rule uses `:naive` with an eq-sort primitive in the body. Proof encoding can only look up proofs for primitive eq-sort fact results under seminaive-safe query evaluation."
+    )]
+    NaiveEqSortPrimitiveFact,
+    #[error("tuple-output functions are not supported by the term/proof encoding.")]
+    TupleOutputFunction,
+    #[error(
+        "a user-written `begin` block (or `(let <var> (begin ...))`) is not supported by the term/proof encoding, which models top-level actions individually. Write the actions at the top level instead."
+    )]
+    UserWrittenBeginBlock,
+    #[error(
+        "a `:merge` action block (actions before the result value) is not supported by the term/proof encoding."
+    )]
+    MergeActionBlock,
+    #[error(
+        "eq-sort-output `:no-merge` functions are not supported by the term/proof encoding (their conflict check needs union-find leaders); run without term/proof encoding, or give the function a `:merge` (e.g. `:merge old`). Primitive/`Unit`-output `:no-merge` functions are supported."
+    )]
+    NoMergeEqSortFunction,
+}
+
+/// Checks whether a desugared program supports proof encoding.
+pub fn program_supports_proofs(commands: &[ResolvedCommand], type_info: &TypeInfo) -> bool {
+    for command in commands {
+        if let Err(reason) = command_supports_proof_encoding(command, type_info, true) {
+            let cmd = command.to_string();
+            log::debug!(
+                "program does not support proofs: {reason}\n  command: {}",
+                &cmd[..cmd.len().min(160)]
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// The name of the first primitive in `expr` without a validator, if any.
+fn expr_primitive_without_validator(expr: &ResolvedExpr) -> Option<String> {
+    use crate::ast::GenericExpr;
+    use crate::core::ResolvedCall;
+
+    let mut missing = None;
+    expr.walk(
+        &mut |e| {
+            if let GenericExpr::Call(_, ResolvedCall::Primitive(prim), _) = e
+                && prim.validator().is_none()
+            {
+                missing.get_or_insert_with(|| prim.name().to_owned());
+            }
+        },
+        &mut |_| {},
+    );
+    missing
+}
+
+/// Check if an action contains non-global function lookups in any of its expressions
+fn action_has_function_lookup(action: &ResolvedAction, type_info: &TypeInfo) -> bool {
+    let mut has_lookup = false;
+    action.clone().visit_exprs(&mut |expr| {
+        if type_info.expr_has_function_lookup(&expr).is_some() {
+            has_lookup = true;
+        }
+        expr
+    });
+    has_lookup
+}
+
+/// Whether a fact contains a primitive call whose result is an eq-sort or
+/// container value.
+fn fact_has_eq_sort_primitive_result(fact: &ResolvedFact) -> bool {
+    let mut has_eq_sort_primitive = false;
+    fact.clone().visit_exprs(&mut |expr| {
+        if let ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), _) = &expr
+            && (prim.output().is_eq_sort() || prim.output().is_eq_container_sort())
+        {
+            has_eq_sort_primitive = true;
+        }
+        expr
+    });
+    has_eq_sort_primitive
+}
+
+/// Whether `expr`'s premise proof is a reflexive fiat over a base value: a
+/// literal, a base-sorted variable, or a base-output primitive over those.
+/// `is_global` marks a variable naming a global, whose value no gated fact may
+/// depend on (see [`recomputable_premises`]).
+fn is_base_value_expr(expr: &ResolvedExpr, is_global: &dyn Fn(&str) -> bool) -> bool {
+    let is_base = |sort: &ArcSort| !sort.is_eq_sort() && !sort.is_eq_container_sort();
+    match expr {
+        ResolvedExpr::Lit(..) => true,
+        ResolvedExpr::Var(_, var) => is_base(&var.sort) && !is_global(&var.name),
+        ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), args) => {
+            is_base(prim.output()) && args.iter().all(|arg| is_base_value_expr(arg, is_global))
+        }
+        ResolvedExpr::Call(..) => false,
+    }
+}
+
+/// Whether every variable `expr` reads is in `bound`.
+fn reads_only(expr: &ResolvedExpr, bound: &HashSet<String>) -> bool {
+    match expr {
+        ResolvedExpr::Lit(..) => true,
+        ResolvedExpr::Var(_, var) => bound.contains(&var.name),
+        ResolvedExpr::Call(_, _, args) => args.iter().all(|arg| reads_only(arg, bound)),
+    }
+}
+
+/// Record every variable `expr` mentions as bound.
+fn bind_vars(expr: &ResolvedExpr, bound: &mut HashSet<String>) {
+    match expr {
+        ResolvedExpr::Lit(..) => {}
+        ResolvedExpr::Var(_, var) => {
+            bound.insert(var.name.clone());
+        }
+        ResolvedExpr::Call(_, _, args) => args.iter().for_each(|arg| bind_vars(arg, bound)),
+    }
+}
+
+/// Which of a rule body's facts match no row: the fact computes a base value,
+/// so its premise is a reflexive fiat that proof lifting builds by evaluating
+/// the fact against the bindings the earlier facts give. Answered per fact, in
+/// body order, since a fact is only recomputable once one of its sides reads
+/// nothing but variables the body has already bound.
+///
+/// `is_global` says which variables name globals. A fact that reads one is
+/// not recomputable: its premise comes from the global's row.
+pub(crate) fn recomputable_premises(
+    body: &[ResolvedFact],
+    is_global: &dyn Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut bound: HashSet<String> = HashSet::default();
+    let mut out = Vec::with_capacity(body.len());
+    for fact in body {
+        // A side is usable when it evaluates here, or is the bare variable
+        // unification binds from the proposition.
+        let usable = |expr: &ResolvedExpr, bound: &HashSet<String>| {
+            reads_only(expr, bound) || matches!(expr, ResolvedExpr::Var(..))
+        };
+        let recomputable = !is_container_side_condition(fact)
+            && match fact {
+                ResolvedFact::Fact(expr) => {
+                    is_base_value_expr(expr, is_global) && reads_only(expr, &bound)
+                }
+                ResolvedFact::Eq(_, lhs, rhs) => {
+                    is_base_value_expr(lhs, is_global)
+                        && is_base_value_expr(rhs, is_global)
+                        && usable(lhs, &bound)
+                        && usable(rhs, &bound)
+                        && (reads_only(lhs, &bound) || reads_only(rhs, &bound))
+                }
+            };
+        out.push(recomputable);
+        match fact {
+            ResolvedFact::Fact(expr) => bind_vars(expr, &mut bound),
+            ResolvedFact::Eq(_, lhs, rhs) => {
+                bind_vars(lhs, &mut bound);
+                bind_vars(rhs, &mut bound);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `sort` is a container that can hold an element of `element`.
+pub(super) fn holds_sort(sort: &ArcSort, element: &str) -> bool {
+    sort.is_eq_container_sort()
+        && sort
+            .inner_sorts()
+            .iter()
+            .any(|inner| inner.name() == element || holds_sort(inner, element))
+}
+
+/// Whether `expr` is a container-producing primitive call — the query computing
+/// a container rather than reading one out of the database.
+fn builds_a_container(expr: &ResolvedExpr) -> bool {
+    matches!(
+        expr,
+        ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), _)
+            if prim.output().is_eq_container_sort()
+    )
+}
+
+/// The variables a rule body binds to a container the query builds.
+fn query_built_containers(body: &[ResolvedFact]) -> Vec<String> {
+    let mut built = Vec::new();
+    for fact in body {
+        if let ResolvedFact::Eq(_, lhs, rhs) = fact {
+            for (var_side, call_side) in [(lhs, rhs), (rhs, lhs)] {
+                if let ResolvedExpr::Var(_, v) = var_side
+                    && builds_a_container(call_side)
+                {
+                    built.push(v.name.clone());
+                }
+            }
+        }
+    }
+    built
+}
+
+/// One value a rule body binds: a variable, or one occurrence of a call the
+/// query evaluates. Two occurrences of the same call are two values.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum BodyValue {
+    Var(String),
+    Call(usize),
+}
+
+/// What one body expression contributes to a [`BodyAnchorScan`].
+struct Scanned {
+    /// The value the expression denotes.
+    value: BodyValue,
+    /// Whether its proof proves `t = t`.
+    reflexive: bool,
+    /// When that proof is a reflexive anchor, the reason to report if the body
+    /// turns out to supply none.
+    anchor: Option<ProofEncodingUnsupportedReason>,
+}
+
+/// The existence witnesses a rule body supplies and its premises require.
+#[derive(Default)]
+struct BodyAnchorScan {
+    /// Values a view atom's row proof reaches.
+    rows: HashSet<BodyValue>,
+    /// Values the body's equalities force equal, so either one's anchor serves
+    /// both.
+    aliases: Vec<(BodyValue, BodyValue)>,
+    /// A value a primitive read out of a container, and the arguments it could
+    /// have come out of.
+    elements: HashMap<BodyValue, Vec<BodyValue>>,
+    /// The anchors the body's premises read, with [`Scanned::anchor`]'s reason.
+    requests: Vec<(BodyValue, ProofEncodingUnsupportedReason)>,
+    /// Calls scanned so far, numbering [`BodyValue::Call`].
+    calls: usize,
+}
+
+impl BodyAnchorScan {
+    fn scan(body: &[ResolvedFact]) -> Self {
+        let mut scan = Self::default();
+        for fact in body {
+            scan.fact(fact);
+        }
+        scan
+    }
+
+    fn fresh(&mut self) -> BodyValue {
+        self.calls += 1;
+        BodyValue::Call(self.calls)
+    }
+
+    fn fact(&mut self, fact: &ResolvedFact) {
+        // A container side condition's premise is the `Eval` marker, which
+        // reads no anchor.
+        if is_container_side_condition(fact) {
+            return;
+        }
+        match fact {
+            // A custom function's view atom: its row proof is reflexive over the
+            // whole application, so it reaches the arguments and the output.
+            ResolvedFact::Eq(
+                _,
+                ResolvedExpr::Call(_, ResolvedCall::Func(func_type), args),
+                ResolvedExpr::Var(_, out),
+            ) if func_type.subtype == crate::ast::FunctionSubtype::Custom => {
+                for arg in args {
+                    let scanned = self.expr(arg);
+                    self.rows.insert(scanned.value);
+                }
+                self.rows.insert(BodyValue::Var(out.name.clone()));
+            }
+            ResolvedFact::Eq(_, lhs, rhs) => {
+                let (lhs, rhs) = (self.expr(lhs), self.expr(rhs));
+                self.aliases.push((lhs.value, rhs.value.clone()));
+                // The premise composes `Sym(left)` with `right` and drops
+                // whichever side is reflexive, so the right-hand anchor is read
+                // exactly when the left-hand proof is itself reflexive.
+                if lhs.reflexive
+                    && let Some(reason) = rhs.anchor
+                {
+                    self.requests.push((rhs.value, reason));
+                }
+            }
+            // A guard's premise *is* its expression's proof: there is no second
+            // side for the composition to drop it against, so the anchor is read
+            // whenever the expression has one.
+            ResolvedFact::Fact(expr) => {
+                let scanned = self.expr(expr);
+                if let Some(reason) = scanned.anchor {
+                    self.requests.push((scanned.value, reason));
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &ResolvedExpr) -> Scanned {
+        match expr {
+            // A literal is proved by a reflexive `Fiat`, which needs no anchor.
+            ResolvedExpr::Lit(..) => Scanned {
+                value: self.fresh(),
+                reflexive: true,
+                anchor: None,
+            },
+            // `remove_globals` reads a global reference off its view, whose
+            // row proof reaches the value.
+            ResolvedExpr::Var(_, var) if var.is_global_ref => {
+                let value = BodyValue::Var(var.name.clone());
+                self.rows.insert(value.clone());
+                Scanned {
+                    value,
+                    reflexive: false,
+                    anchor: None,
+                }
+            }
+            ResolvedExpr::Var(_, var) => Scanned {
+                value: BodyValue::Var(var.name.clone()),
+                reflexive: true,
+                anchor: if var.sort.is_eq_container_sort() {
+                    Some(ProofEncodingUnsupportedReason::ContainerCreatedInQueryProvedAbout)
+                } else if var.sort.is_eq_sort() {
+                    Some(ProofEncodingUnsupportedReason::EqSortPrimitiveResultWithoutContainer)
+                } else {
+                    None
+                },
+            },
+            ResolvedExpr::Call(_, call, args) => {
+                let args: Vec<Scanned> = args.iter().map(|arg| self.expr(arg)).collect();
+                let value = self.fresh();
+                match call {
+                    // A view atom: its row proof reads `eclass = f(children)`,
+                    // reaching the call's own value and every argument.
+                    ResolvedCall::Func(_) => {
+                        self.rows.insert(value.clone());
+                        self.rows.extend(args.into_iter().map(|arg| arg.value));
+                        Scanned {
+                            value,
+                            reflexive: false,
+                            anchor: None,
+                        }
+                    }
+                    ResolvedCall::Primitive(prim) if prim.output().is_eq_container_sort() => {
+                        Scanned {
+                            value,
+                            reflexive: false,
+                            anchor: None,
+                        }
+                    }
+                    // An eq-sort result is an element the primitive read out of
+                    // whichever arguments can hold its sort.
+                    ResolvedCall::Primitive(prim) if prim.output().is_eq_sort() => {
+                        let containers: Vec<BodyValue> = prim
+                            .input()
+                            .iter()
+                            .zip(&args)
+                            .filter(|(sort, _)| holds_sort(sort, prim.output().name()))
+                            .map(|(_, arg)| arg.value.clone())
+                            .collect();
+                        let anchor = if containers.is_empty() {
+                            ProofEncodingUnsupportedReason::EqSortPrimitiveResultWithoutContainer
+                        } else {
+                            ProofEncodingUnsupportedReason::ContainerCreatedInQueryProvedAbout
+                        };
+                        self.elements.insert(value.clone(), containers);
+                        Scanned {
+                            value,
+                            reflexive: true,
+                            anchor: Some(anchor),
+                        }
+                    }
+                    // A base result is a literal, proved by a reflexive `Fiat`.
+                    ResolvedCall::Primitive(_) => Scanned {
+                        value,
+                        reflexive: true,
+                        anchor: None,
+                    },
+                    ResolvedCall::Values(_) => Scanned {
+                        value,
+                        reflexive: false,
+                        anchor: None,
+                    },
+                }
+            }
+        }
+    }
+
+    /// Every value the body's equalities relate to `value`, itself included.
+    fn alias_class(&self, value: &BodyValue) -> HashSet<BodyValue> {
+        let mut class: HashSet<BodyValue> = HashSet::default();
+        let mut frontier = vec![value.clone()];
+        while let Some(value) = frontier.pop() {
+            if !class.insert(value.clone()) {
+                continue;
+            }
+            for (left, right) in &self.aliases {
+                if *left == value {
+                    frontier.push(right.clone());
+                } else if *right == value {
+                    frontier.push(left.clone());
+                }
+            }
+        }
+        class
+    }
+
+    /// Whether an anchor for `value` can be projected out of a view row the body
+    /// reads: one naming it, or one naming a container it was read out of.
+    ///
+    /// Which read of an alias class proof lifting uses is not fixed, so a
+    /// class of reads counts as anchored only when every read in it is.
+    fn anchored(&self, value: &BodyValue, visiting: &mut HashSet<BodyValue>) -> bool {
+        if !visiting.insert(value.clone()) {
+            return false;
+        }
+        let class = self.alias_class(value);
+        let reads: Vec<&Vec<BodyValue>> =
+            class.iter().filter_map(|v| self.elements.get(v)).collect();
+        let anchored = class.iter().any(|v| self.rows.contains(v))
+            || (!reads.is_empty()
+                && reads.iter().all(|containers| {
+                    containers
+                        .iter()
+                        .any(|container| self.anchored(container, visiting))
+                }));
+        visiting.remove(value);
+        anchored
+    }
+}
+
+/// Why a rule's body cannot be proved, if it cannot: a premise reads the
+/// reflexive anchor of a value the query computed, which no view row names.
+fn body_premise_without_anchor(body: &[ResolvedFact]) -> Option<ProofEncodingUnsupportedReason> {
+    let scan = BodyAnchorScan::scan(body);
+    // Proof lifting projects an element out of one container, so a read whose
+    // result could have come from several has no one container to name.
+    if scan
+        .elements
+        .values()
+        .any(|containers| containers.len() > 1)
+    {
+        return Some(ProofEncodingUnsupportedReason::ElementFromSeveralContainers);
+    }
+    scan.requests
+        .iter()
+        .find(|(value, _)| !scan.anchored(value, &mut HashSet::default()))
+        .map(|(_, reason)| reason.clone())
+}
+
+/// Checks the constraints shared by term/proof encoding. `proofs_enabled`
+/// additionally checks commands that are unsupported only when recording proofs.
+pub(crate) fn command_supports_proof_encoding(
+    command: &ResolvedCommand,
+    type_info: &TypeInfo,
+    proofs_enabled: bool,
+) -> Result<(), ProofEncodingUnsupportedReason> {
+    // `:unsafe-seminaive` rules perform arbitrary reads against the live
+    // database; the term/proof encoding can't represent that.
+    if let crate::ast::GenericCommand::Rule { rule } = command
+        && rule.eval_mode == crate::ast::RuleEvalMode::UnsafeSeminaive
+    {
+        return Err(ProofEncodingUnsupportedReason::UnsafeSeminaive);
+    }
+    if let crate::ast::GenericCommand::Rule { rule } = command
+        && rule.eval_mode == crate::ast::RuleEvalMode::Naive
+        && rule.body.iter().any(fact_has_eq_sort_primitive_result)
+    {
+        return Err(ProofEncodingUnsupportedReason::NaiveEqSortPrimitiveFact);
+    }
+    // A declared index refers to a function's columns by position. The encoding
+    // rewrites that function into a view with a different shape, so the
+    // declaration would silently point at the wrong columns.
+    if matches!(command, crate::ast::GenericCommand::Index { .. }) {
+        return Err(ProofEncodingUnsupportedReason::IndexDeclaration);
+    }
+    // Tuple-output functions store multiple value columns, which the term/proof encoding (built
+    // around single-output constructor views) does not model.
+    if let crate::ast::GenericCommand::Function { schema, .. } = command
+        && schema.is_tuple_output()
+    {
+        return Err(ProofEncodingUnsupportedReason::TupleOutputFunction);
+    }
+
+    // A user-written `begin` block keeps its bindings local, but proof checking
+    // models top-level actions one at a time, so those locals have no checkable
+    // representation. The encoding's own generated blocks are unaffected: they are
+    // produced after this check, and proof checking runs against the pre-encoding
+    // program.
+    if matches!(
+        command,
+        crate::ast::GenericCommand::Actions(..) | crate::ast::GenericCommand::LetBegin(..)
+    ) {
+        return Err(ProofEncodingUnsupportedReason::UserWrittenBeginBlock);
+    }
+
+    // A function without a merge reports a conflict when two outputs differ.
+    // For an e-class output that comparison needs union-find leaders, which
+    // the lowered program cannot consult where the conflict arises, so such a
+    // function is unsupported. Base and `Unit` outputs compare directly. A
+    // table of global bindings is generated, not written, and is exempt.
+    if let crate::ast::GenericCommand::Function {
+        merge: None,
+        role: FunctionRole::Ordinary,
+        schema,
+        ..
+    } = command
+        && type_info
+            .get_sort_by_name(schema.output())
+            .is_some_and(|sort| sort.is_eq_sort())
+    {
+        return Err(ProofEncodingUnsupportedReason::NoMergeEqSortFunction);
+    }
+
+    // A `:merge` action block runs actions before its result; the proof encoding only instruments
+    // the merged value, so mark it unsupported rather than emit silently-incomplete proofs.
+    if let crate::ast::GenericCommand::Function {
+        merge: Some(merge), ..
+    } = command
+        && !merge.actions.is_empty()
+    {
+        return Err(ProofEncodingUnsupportedReason::MergeActionBlock);
+    }
+    // Check all expressions for primitives without validators
+    let mut primitive_without_validator = None;
+    command.clone().visit_exprs(&mut |expr| {
+        if let Some(name) = expr_primitive_without_validator(&expr) {
+            primitive_without_validator.get_or_insert(name);
+        }
+        expr
+    });
+
+    if let Some(name) = primitive_without_validator {
+        return Err(ProofEncodingUnsupportedReason::PrimitiveWithoutValidator(
+            name,
+        ));
+    }
+
+    // Check actions (not queries) for function lookups
+    // Egglog supports lookups in actions at the global level, but not in proofs mode
+    // Global reads are supported by the encoding.
+    let mut has_function_lookup_in_action = false;
+    command.clone().visit_actions(&mut |action| {
+        has_function_lookup_in_action |= action_has_function_lookup(&action, type_info);
+        action
+    });
+
+    if has_function_lookup_in_action {
+        return Err(ProofEncodingUnsupportedReason::FunctionLookupInAction);
+    }
+    if let GenericCommand::Function {
+        merge: Some(merge), ..
+    } = command
+        && type_info.expr_has_function_lookup(&merge.result).is_some()
+    {
+        return Err(ProofEncodingUnsupportedReason::FunctionLookupInAction);
+    }
+
+    // A value the query computes is anchored by projecting it out of a view row
+    // the body reads, and a container a body primitive built is named by no such
+    // row.
+    if let GenericCommand::Rule { rule } = command {
+        let constructed = query_built_containers(&rule.body);
+        if !constructed.is_empty() {
+            let mut used_in_action = false;
+            for action in &rule.head.0 {
+                action.clone().visit_exprs(&mut |expr| {
+                    expr.walk(
+                        &mut |e| {
+                            if let ResolvedExpr::Var(_, v) = e
+                                && constructed.contains(&v.name)
+                            {
+                                used_in_action = true;
+                            }
+                        },
+                        &mut |_| {},
+                    );
+                    expr
+                });
+            }
+            if used_in_action {
+                return Err(ProofEncodingUnsupportedReason::ContainerCreatedInQueryUsedInAction);
+            }
+        }
+        if let Some(reason) = body_premise_without_anchor(&rule.body) {
+            return Err(reason);
+        }
+    }
+
+    // Now check command-specific constraints
+    match command {
+        GenericCommand::Sort {
+            name,
+            presort_and_args: Some(_),
+            ..
+        } => type_info
+            .get_sort_by_name(name)
+            .filter(|sort| sort.is_container_sort())
+            .map(|_| ())
+            .ok_or(ProofEncodingUnsupportedReason::SortWithPresort),
+        GenericCommand::Sort { uf: Some(_), .. } => {
+            Err(ProofEncodingUnsupportedReason::SortWithUfAnnotation)
+        }
+        GenericCommand::UserDefined(..) => Err(ProofEncodingUnsupportedReason::UserDefinedCommand),
+        GenericCommand::Output { .. } if proofs_enabled => {
+            Err(ProofEncodingUnsupportedReason::OutputCommand)
+        }
+        // A direct nullary function root reads an existing row. Other custom
+        // lookups, including the variant count, still have action semantics.
+        GenericCommand::Extract(_, expr, variants) => {
+            let function_root = matches!(
+                expr,
+                ResolvedExpr::Call(_, ResolvedCall::Func(func), args)
+                    if func.subtype == crate::FunctionSubtype::Custom && args.is_empty()
+            );
+            if (!function_root && type_info.expr_has_function_lookup(expr).is_some())
+                || type_info.expr_has_function_lookup(variants).is_some()
+            {
+                Err(ProofEncodingUnsupportedReason::FunctionLookupInAction)
+            } else {
+                Ok(())
+            }
+        }
+        GenericCommand::Fail(_, commands) => {
+            for command in commands {
+                command_supports_proof_encoding(command, type_info, proofs_enabled)?;
+            }
+            Ok(())
+        }
+        ResolvedCommand::Action(ResolvedAction::Let(_, _, expr)) => {
+            if expr.output_type().is_container_sort() {
+                Err(ProofEncodingUnsupportedReason::LetBindingWithContainer)
+            } else {
+                Ok(())
+            }
+        }
+        // After global desugar it may look like this
+        ResolvedCommand::Action(ResolvedAction::Set(_span, head, _children, expr)) => {
+            if matches!(head, ResolvedCall::Func(func) if func.role.is_global())
+                && expr.output_type().is_container_sort()
+            {
+                Err(ProofEncodingUnsupportedReason::LetBindingWithContainer)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}

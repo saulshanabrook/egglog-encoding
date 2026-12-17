@@ -1,0 +1,19 @@
+; A naive rule fires again on the same match after the row it wrote is
+; deleted. The two firings build the same terms, which by then resolve to
+; different e-classes.
+
+(datatype E (A) (B) (F E) (G E))
+(function f (E) i64 :no-merge)
+(relation go ())
+(B)
+(go)
+(rule ((go))
+      ((let t (F (A)))
+       (G t)
+       (set (f t) 5))
+      :name "r" :naive)
+(run 1)
+(union (F (A)) (B))
+(delete (f (B)))
+(run 1)
+(check (= (f (B)) 5))
