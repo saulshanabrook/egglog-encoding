@@ -428,6 +428,11 @@ pub struct EGraph {
     provenance_registry: Option<ProvenanceRegistry>,
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
     proof_check_program: Vec<ResolvedNCommand>,
+    /// While replaying a lowered program (see
+    /// [`EGraph::set_proof_checking_program`]), how many commands of
+    /// `proof_check_program` the lowered program has reached. Proofs are
+    /// checked against that prefix.
+    proof_replay_reached: Option<usize>,
 }
 
 /// A user-defined command allows users to inject custom command that can be called
@@ -543,6 +548,21 @@ impl Default for EGraph {
     }
 }
 
+/// The index of the first `push` or `pop` of `program` at or after `from`, or
+/// `program.len()` if there is none.
+fn next_scope_command(program: &[ResolvedNCommand], from: usize) -> usize {
+    program
+        .iter()
+        .skip(from)
+        .position(|command| {
+            matches!(
+                command,
+                ResolvedNCommand::Push(_) | ResolvedNCommand::Pop(_, _)
+            )
+        })
+        .map_or(program.len(), |offset| from + offset)
+}
+
 /// Compare equal literals or distinct literals with recoverable runtime value IDs.
 /// Returns `None` for distinct strings, floats, and boxed integers.
 fn literal_order(termdag: &TermDag, a: TermId, b: TermId) -> Option<Ordering> {
@@ -588,6 +608,7 @@ impl EGraph {
             provenance_state: None,
             provenance_registry: None,
             proof_check_program: vec![],
+            proof_replay_reached: None,
         };
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
         add_base_sort(&mut eg, StringSort, span!()).unwrap();
@@ -983,19 +1004,18 @@ impl EGraph {
                 // Preserve the symbol generator so that fresh symbols
                 // generated after pop don't collide with ones generated before pop.
                 swap(&mut self.parser.symbol_gen, &mut e.parser.symbol_gen);
-                // Likewise the global-action numbering a fiat names: the program
-                // proof checking reads keeps what the popped scope contributed,
-                // so the count it is an index into must not go back either.
+                // The command history only grows, so a proof recorded inside the
+                // popped scope can still be lifted and checked against the prefix
+                // it was recorded at. Checking and lifting skip the commands of
+                // popped scopes themselves.
+                swap(&mut self.proof_check_program, &mut e.proof_check_program);
+                swap(&mut self.proof_replay_reached, &mut e.proof_replay_reached);
+                // Everything numbered by position in that history keeps counting:
+                // top-level actions, and the lowered program's lists and writes.
                 swap(
                     &mut self.proof_state.global_actions_numbered,
                     &mut e.proof_state.global_actions_numbered,
                 );
-                // And the program itself, for the same reason: a command that
-                // ran is one proof checking has to know about, and dropping it
-                // would renumber everything a later fiat names.
-                swap(&mut self.proof_check_program, &mut e.proof_check_program);
-                // Reconstruction metadata describes the emitted program, which
-                // retains commands from popped scopes just like source checking.
                 swap(&mut self.provenance_registry, &mut e.provenance_registry);
                 if let (Some(current), Some(saved)) =
                     (&mut self.provenance_state, &mut e.provenance_state)
@@ -1417,6 +1437,8 @@ impl EGraph {
     /// This enables testing of a desugared egglog proof program outside of proof mode.
     /// When proof_testing is true, rewrites checks and extracts outside `fail` into proof commands.
     /// Commands inside `fail` retain their ordinary behavior.
+    /// Proofs are checked against `prog` up to its next top-level `push` or
+    /// `pop`, counting those the desugared program has run on this e-graph.
     /// Not intended for general use but needed in files.rs, so public but hidden.
     #[doc(hidden)]
     pub fn set_proof_checking_program(
@@ -1424,6 +1446,10 @@ impl EGraph {
         prog: Vec<Command>,
         proof_testing: bool,
     ) -> Result<(), Error> {
+        debug_assert!(
+            !self.are_proofs_enabled(),
+            "a proof-mode e-graph records its own checking program"
+        );
         // make a new e-graph, desugar the program in proof mode
         let mut proof_check_eg = EGraph::new_with_proofs();
         proof_check_eg
@@ -1436,8 +1462,19 @@ impl EGraph {
             .process_program_internal(ProgramSource::from_commands(prog.into_iter()), false)?;
 
         self.proof_check_program = resolved.resolved_before_proofs;
+        self.proof_replay_reached = Some(next_scope_command(&self.proof_check_program, 0));
         self.provenance_registry = proof_check_eg.provenance_registry;
         Ok(())
+    }
+
+    /// Record that a top-level `push` or `pop` ran: when replaying, the
+    /// lowered program has passed the source program's own and reached the
+    /// next.
+    pub(crate) fn replay_scope_command(&mut self) {
+        if let Some(reached) = self.proof_replay_reached {
+            self.proof_replay_reached =
+                Some(next_scope_command(&self.proof_check_program, reached + 1));
+        }
     }
 
     /// Print the size of a function. If no function name is provided,
