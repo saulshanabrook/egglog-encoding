@@ -30,9 +30,8 @@ expression: program
        (set (@Fired_2 @local_2 @evidence_5 @evidence_6 @firing_2) ()))
          :name "lower")
 
-(run-schedule (repeat 5 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 5 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= (values @cv_4 @evidence_7 @evidence_8) (lo 0))
 (= @cv_4 @n_1)
 (= @n_1 2))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

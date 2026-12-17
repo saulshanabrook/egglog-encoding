@@ -84,7 +84,7 @@ expression: program
        (set (@Fired @evidence_40 @evidence_41 @evidence_43 @evidence_44 @firing_7) ()))
          :name "commutativity")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= (values @cv_6 @evidence_45 @evidence_46) (Num 1))
 (= @flatten-v @cv_6)
@@ -97,4 +97,3 @@ expression: program
 (= (values @cv_10 @evidence_53 @evidence_54) (Add @flatten-v @flatten-v_1))
 (= (values @cv_11 @evidence_55 @evidence_56) (Add @flatten-v_2 @flatten-v_3))
 (= @cv_10 @cv_11))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

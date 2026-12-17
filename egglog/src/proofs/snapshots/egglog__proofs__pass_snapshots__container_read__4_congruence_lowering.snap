@@ -90,14 +90,14 @@ expression: program
    (let @cv_2 (vec-of @cv @cv_1))
    (let @cv_3 (@intern_Holds @cv_2))
 )
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+(run-schedule (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))
 
 (begin
    (let @cv_4 (@intern_A))
    (set (B) @cv_4)
    (let @cv_5 @cv_4)
 )
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+(run-schedule (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))
 
 (rule ((= @local_39 (Holds @local_40))
        (= @local_41 (vec-get @local_40 1))
@@ -105,9 +105,8 @@ expression: program
       ((let @local_37 (@intern_Found @local_38)))
          :name "second")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= @cv_9 (A))
 (= @flatten-v @cv_9)
 (= @cv_10 (Found @flatten-v)))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

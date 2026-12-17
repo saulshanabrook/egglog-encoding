@@ -41,7 +41,13 @@ values. Container columns use a native traversal to rebuild their elements;
 custom function outputs retain their source merge behavior. Subsumption has
 its own bookkeeping and maintenance rules.
 
-Schedules run compression and rebuilding around source operations until the
-explicit tables are canonical. The table layouts, indexes, and function merges
-are implementation optimizations of the extended egglog paper's explicit
-union-find translation. Their semantics do not depend on proof mode.
+The tables are rebuilt between source commands: every row holds
+representatives, and every row marked for subsumption is subsumed. The
+maintenance schedule runs compression and rebuilding until that holds. It
+follows each run of a source schedule and each top-level action that can leave
+rows to rebuild. Declarations and commands that only read are lowered without
+it.
+
+The table layouts, indexes, and function merges are implementation
+optimizations of the extended egglog paper's explicit union-find translation.
+Their semantics do not depend on proof mode.

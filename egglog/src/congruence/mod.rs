@@ -6,11 +6,12 @@ pub(crate) mod query;
 
 use crate::ArcSort;
 use crate::ast::{
-    Change, Command, ContainerRebuildSpec, FunctionSubtype, Literal, Parser, ResolvedAction,
-    ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule, ResolvedSchedule,
-    RunConfig, Schedule,
+    Change, Command, ContainerRebuildSpec, FunctionSubtype, GenericRunConfig, GenericSchedule,
+    Literal, Parser, ResolvedAction, ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand,
+    ResolvedRule, ResolvedSchedule, RunConfig, Schedule,
 };
 use crate::core::ResolvedCall;
+use crate::span;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
 use head::FlatHead;
@@ -110,6 +111,30 @@ impl CongruenceState {
             declared: false,
         }
     }
+
+    /// The schedule that rebuilds the tables. The tables are rebuilt when it
+    /// has nothing left to do: every row holds leaders, and every row marked
+    /// for subsumption is subsumed.
+    pub(crate) fn maintenance<Head, Leaf>(&self) -> GenericSchedule<Head, Leaf> {
+        let run = |ruleset: &String| {
+            let ruleset = ruleset.clone();
+            GenericSchedule::Run(
+                span!(),
+                GenericRunConfig {
+                    ruleset,
+                    until: None,
+                },
+            )
+        };
+        let saturate = |schedule| GenericSchedule::Saturate(span!(), Box::new(schedule));
+        let rebuild = vec![
+            run(&self.cleanup),
+            saturate(run(&self.compression)),
+            run(&self.rebuilding),
+        ];
+        let rebuild = saturate(GenericSchedule::Sequence(span!(), rebuild));
+        GenericSchedule::Sequence(span!(), vec![rebuild, run(&self.subsumption)])
+    }
 }
 
 pub(crate) struct CongruencePass<'a> {
@@ -155,9 +180,6 @@ impl<'a> CongruencePass<'a> {
             out.extend(lowered);
             if matches!(command, ResolvedNCommand::CoreAction(_)) {
                 next_action += 1;
-            }
-            if !skips_rebuild(&command) {
-                out.push(Command::RunSchedule(pass.maintenance()).into());
             }
         }
         out
@@ -315,18 +337,11 @@ impl<'a> CongruencePass<'a> {
         (actions, value.expect("an expression action has a value"))
     }
 
-    fn maintenance(&mut self) -> Schedule {
-        let code = format!(
-            "(run-schedule (seq (saturate {} (saturate {}) {}) {}))",
-            self.state.cleanup,
-            self.state.compression,
-            self.state.rebuilding,
-            self.state.subsumption
-        );
-        let Command::RunSchedule(schedule) = self.parse(&code).pop().unwrap() else {
-            unreachable!()
-        };
-        schedule
+    /// The maintenance schedule if running `actions` can leave rows to
+    /// rebuild.
+    fn rebuild_after(&self, actions: &[ResolvedAction]) -> Option<LoweredCommand> {
+        let rebuild = actions.iter().any(leaves_rows_to_rebuild);
+        rebuild.then(|| Command::RunSchedule(self.state.maintenance()).into())
     }
 
     fn schedule(&mut self, schedule: &ResolvedSchedule) -> Schedule {
@@ -353,7 +368,7 @@ impl<'a> CongruencePass<'a> {
                                 until,
                             },
                         ),
-                        self.maintenance(),
+                        self.state.maintenance(),
                     ],
                 )
             }
@@ -399,6 +414,11 @@ impl<'a> CongruencePass<'a> {
 
     /// Lower `source`, which follows `action` top-level actions of the
     /// program.
+    ///
+    /// The tables are rebuilt when a source command starts, and its lowering
+    /// leaves them rebuilt: the maintenance schedule follows whatever can
+    /// leave rows to rebuild. Every kind of command is named here, so a new
+    /// one has to say how it keeps the tables rebuilt.
     fn command(&mut self, source: &ResolvedNCommand, action: usize) -> Vec<LoweredCommand> {
         match source {
             ResolvedNCommand::Sort {
@@ -443,11 +463,15 @@ impl<'a> CongruencePass<'a> {
             ResolvedNCommand::CoreAction(item) => {
                 let actions = self.actions(from_ref(item));
                 let code = format!("(begin {})", actions.join(" "));
-                self.emit(&code, Some(Origin::Action(action)))
+                let mut out = self.emit(&code, Some(Origin::Action(action)));
+                out.extend(self.rebuild_after(from_ref(item)));
+                out
             }
             ResolvedNCommand::CoreActions(actions) => {
-                let actions = self.actions(&actions.0);
-                self.emit(&format!("(begin {})", actions.join(" ")), None)
+                let lowered = self.actions(&actions.0);
+                let mut out = self.emit(&format!("(begin {})", lowered.join(" ")), None);
+                out.extend(self.rebuild_after(&actions.0));
+                out
             }
             ResolvedNCommand::Check(span, facts) => {
                 let facts = self.query(facts);
@@ -458,22 +482,26 @@ impl<'a> CongruencePass<'a> {
                 // A failure is reported where the source wrote the check.
                 vec![Command::Check(span.clone(), facts).into()]
             }
+            // The lowered schedule rebuilds after each of its runs.
             ResolvedNCommand::RunSchedule(schedule) => {
                 vec![Command::RunSchedule(self.schedule(schedule)).into()]
             }
+            // A `fail` is one command with no origin of its own. The engine
+            // undoes what its commands wrote.
             ResolvedNCommand::Fail(span, nested) => {
                 let mut out = Vec::new();
-                // A `fail` is one command with no origin of its own.
                 for command in nested {
                     let lowered = self.command(command, action);
                     out.extend(lowered.into_iter().map(|item| item.command));
-                    if !matches!(command, ResolvedNCommand::Check(..)) && !skips_rebuild(command) {
-                        out.push(Command::RunSchedule(self.maintenance()));
-                    }
                 }
                 vec![Command::Fail(span.clone(), out).into()]
             }
             ResolvedNCommand::Extract(span, expr, variants) => {
+                // The extraction reads rebuilt tables.
+                let evaluated = [expr, variants];
+                let evaluated =
+                    evaluated.map(|expr| ResolvedAction::Expr(span.clone(), expr.clone()));
+                let rebuild = self.rebuild_after(&evaluated);
                 let mut actions = Vec::new();
                 let value = match expr {
                     ResolvedExpr::Call(_, ResolvedCall::Func(func), args)
@@ -493,7 +521,7 @@ impl<'a> CongruencePass<'a> {
                 let (lowered, variants) = self.value(variants);
                 actions.extend(lowered);
                 let mut out = self.emit(&actions.join(" "), None);
-                out.push(Command::RunSchedule(self.maintenance()).into());
+                out.extend(rebuild);
                 let mut extract = self.parse(&format!("(extract {value} {variants})"));
                 let Command::Extract(_, value, variants) = extract.pop().unwrap() else {
                     unreachable!()
@@ -501,41 +529,46 @@ impl<'a> CongruencePass<'a> {
                 out.push(Command::Extract(span.clone(), value, variants).into());
                 out
             }
-            ResolvedNCommand::LetBegin(..) => {
-                unreachable!("global bindings are lowered before congruence")
+            // These write no rows. `pop` restores tables that `push` saved
+            // between two commands.
+            ResolvedNCommand::AddRuleset(..)
+            | ResolvedNCommand::UnstableCombinedRuleset(..)
+            | ResolvedNCommand::ProveExtract(..)
+            | ResolvedNCommand::ProveExists(..)
+            | ResolvedNCommand::PrintOverallStatistics(..)
+            | ResolvedNCommand::PrintFunction(..)
+            | ResolvedNCommand::PrintSize(..)
+            | ResolvedNCommand::Push(..)
+            | ResolvedNCommand::Pop(..) => vec![source.to_command().make_unresolved().into()],
+            // The engine evaluates an output's expressions as actions, which
+            // this pass does not see.
+            ResolvedNCommand::Output { .. } => vec![
+                source.to_command().make_unresolved().into(),
+                Command::RunSchedule(self.state.maintenance()).into(),
+            ],
+            ResolvedNCommand::LetBegin(..) | ResolvedNCommand::Input { .. } => {
+                unreachable!("global bindings and inputs are lowered before congruence")
             }
-            _ => vec![source.to_command().make_unresolved().into()],
+            ResolvedNCommand::Index { .. } | ResolvedNCommand::UserDefined(..) => {
+                unreachable!("the encodings reject index declarations and user-defined commands")
+            }
         }
     }
 }
 
-fn skips_rebuild(command: &ResolvedNCommand) -> bool {
+/// Whether running `action` at the top level can leave rows to rebuild. A
+/// term built over leaders is already rebuilt. Every kind of action is named,
+/// so a new one has to be placed; `true` is always safe.
+fn leaves_rows_to_rebuild(action: &ResolvedAction) -> bool {
     fn container(expr: &ResolvedExpr) -> bool {
         expr.output_type().is_eq_container_sort()
             || matches!(expr, ResolvedExpr::Call(_, _, args) if args.iter().any(container))
     }
-    fn action(action: &ResolvedAction) -> bool {
-        match action {
-            ResolvedAction::Expr(_, expr) | ResolvedAction::Let(_, _, expr) => !container(expr),
-            ResolvedAction::Set(_, _, args, value) => {
-                !args.iter().chain(once(value)).any(container)
-            }
-            _ => false,
-        }
-    }
-    match command {
-        ResolvedNCommand::Sort { .. }
-        | ResolvedNCommand::Function(..)
-        | ResolvedNCommand::NormRule { .. }
-        | ResolvedNCommand::AddRuleset(..)
-        | ResolvedNCommand::UnstableCombinedRuleset(..)
-        // A lowered schedule rebuilds after each of its runs, and a lowered
-        // `fail` after each of its commands.
-        | ResolvedNCommand::RunSchedule(..)
-        | ResolvedNCommand::Fail(..) => true,
-        ResolvedNCommand::CoreAction(item) => action(item),
-        ResolvedNCommand::CoreActions(items) => items.0.iter().all(action),
-        _ => false,
+    match action {
+        ResolvedAction::Expr(_, expr) | ResolvedAction::Let(_, _, expr) => container(expr),
+        ResolvedAction::Set(_, _, args, value) => args.iter().chain(once(value)).any(container),
+        ResolvedAction::Union(..) | ResolvedAction::Change(..) => true,
+        ResolvedAction::Panic(..) => false,
     }
 }
 
@@ -545,6 +578,7 @@ mod tests {
     use crate::EGraph;
     use crate::proofs::flatten::flatten_program;
     use crate::proofs::proof_normal_form::proof_form;
+    use rayon::iter::{ParallelBridge, ParallelIterator};
 
     #[test]
     fn lowered_program_executes_without_proof_instrumentation() {
@@ -578,6 +612,39 @@ mod tests {
     fn lowered_analysis_programs_preserve_source_checks() {
         check_translation(include_str!("../../tests/intersection.egg"));
         check_translation(include_str!("../../tests/web-demo/typecheck.egg"));
+    }
+
+    /// Runs every test program one command at a time under term encoding, up
+    /// to its first error.
+    #[test]
+    fn every_command_leaves_the_tables_rebuilt() {
+        let programs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/**/*.egg");
+        let programs = glob::glob(programs).unwrap().par_bridge();
+        programs.for_each(|entry| {
+            let path = entry.unwrap();
+            // The programs under `proofs` need proof mode.
+            if path.parent().unwrap().ends_with("proofs") {
+                return;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let mut graph = EGraph::new_with_term_encoding();
+            let Ok(commands) = graph.parse_program(None, &source) else {
+                return;
+            };
+            for command in commands {
+                let text = command.to_string();
+                if graph.run_program(vec![command]).is_err() {
+                    break;
+                }
+                let Some(state) = &graph.congruence_state else {
+                    continue;
+                };
+                let maintenance = state.maintenance();
+                let report = graph.run_schedule(&maintenance).unwrap();
+                let file = path.display();
+                assert!(!report.updated, "{file}: rows left to rebuild by {text}");
+            }
+        });
     }
 
     fn check_translation(source: &str) {

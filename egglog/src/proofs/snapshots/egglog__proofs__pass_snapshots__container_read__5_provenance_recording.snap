@@ -145,7 +145,7 @@ expression: program
    (let @evidence_78 (@write_of_4 @cv_2 36))
    (set (@Fired_1 @evidence_71 @evidence_72 @evidence_74 @evidence_75 @evidence_77 @evidence_78 @firing_16) ())
 )
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+(run-schedule (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))
 
 (function @Fired_4 (@Proof i64 @Proof) Unit :no-merge :internal-hidden :internal-role term-node :internal-primitives ((record @record_4)))
 (begin
@@ -156,7 +156,7 @@ expression: program
    (set (B) (values @evidence_79 @firing_17 40))
    (set (@Fired_4 @evidence_80 @evidence_81 @firing_17) ())
 )
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
+(run-schedule (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))
 
 (rule ((= (values @local_39 @evidence_82 @evidence_83) (Holds @local_40))
        (= @local_41 (vec-get @local_40 1))
@@ -169,9 +169,8 @@ expression: program
        (let @evidence_88 (@record @firing_18 @evidence_87 @evidence_82 @evidence_83 @evidence_85 @evidence_86)))
          :name "second")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= (values @cv_9 @evidence_89 @evidence_90) (A))
 (= @flatten-v @cv_9)
 (= (values @cv_10 @evidence_91 @evidence_92) (Found @flatten-v)))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

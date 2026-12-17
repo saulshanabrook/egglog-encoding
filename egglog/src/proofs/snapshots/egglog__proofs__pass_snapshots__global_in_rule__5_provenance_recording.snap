@@ -97,11 +97,10 @@ expression: program
        (set (@Fired @evidence_39 @evidence_40 @evidence_41 @evidence_42 @firing_9) ()))
          :name "negate-zero")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= (values @cv_5 @evidence_44 @evidence_45) (Num 0))
 (= @flatten-v @cv_5)
 (= (values @cv_6 @evidence_46 @evidence_47) (Neg @flatten-v))
 (= (values @cv_7 @evidence_48 @evidence_49) (Num 0))
 (= @cv_6 @cv_7))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

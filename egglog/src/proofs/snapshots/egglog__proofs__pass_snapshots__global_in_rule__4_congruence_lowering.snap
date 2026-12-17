@@ -59,11 +59,10 @@ expression: program
       ((set (@UF_Math (ordering-max @local_17 @local_18)) (ordering-min @local_17 @local_18)))
          :name "negate-zero")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= @cv_5 (Num 0))
 (= @flatten-v @cv_5)
 (= @cv_6 (Neg @flatten-v))
 (= @cv_7 (Num 0))
 (= @cv_6 @cv_7))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

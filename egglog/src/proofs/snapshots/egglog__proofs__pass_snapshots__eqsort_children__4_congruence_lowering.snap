@@ -48,7 +48,7 @@ expression: program
        (let @local_19 @local_16))
          :name "commutativity")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= @cv_6 (Num 1))
 (= @flatten-v @cv_6)
@@ -61,4 +61,3 @@ expression: program
 (= @cv_10 (Add @flatten-v @flatten-v_1))
 (= @cv_11 (Add @flatten-v_2 @flatten-v_3))
 (= @cv_10 @cv_11))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

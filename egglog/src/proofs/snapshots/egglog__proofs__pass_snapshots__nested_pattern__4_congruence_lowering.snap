@@ -51,7 +51,7 @@ expression: program
        (let @local_20 @local_19))
          :name "commute")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= @cv_7 (Num 1))
 (= @flatten-v @cv_7)
@@ -64,4 +64,3 @@ expression: program
 (= @cv_11 (Add @flatten-v @flatten-v_1))
 (= @cv_12 (Add @flatten-v_2 @flatten-v_3))
 (= @cv_11 @cv_12))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))

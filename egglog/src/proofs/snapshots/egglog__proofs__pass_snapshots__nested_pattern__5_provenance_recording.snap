@@ -87,7 +87,7 @@ expression: program
        (set (@Fired_1 @local_17 @evidence_40 @evidence_41 @evidence_42 @evidence_43 @evidence_45 @evidence_46 @firing_7) ()))
          :name "commute")
 
-(run-schedule (repeat 1 (seq (run) (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))))
+(run-schedule (repeat 1 (seq (run) (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))))
 
 (check (= (values @cv_7 @evidence_47 @evidence_48) (Num 1))
 (= @flatten-v @cv_7)
@@ -100,4 +100,3 @@ expression: program
 (= (values @cv_11 @evidence_55 @evidence_56) (Add @flatten-v @flatten-v_1))
 (= (values @cv_12 @evidence_57 @evidence_58) (Add @flatten-v_2 @flatten-v_3))
 (= @cv_11 @cv_12))
-(run-schedule (seq (seq (saturate (seq (run @rebuilding_cleanup) (saturate (seq (run @parent))) (run @rebuilding))) (run @subsume_ruleset))))
