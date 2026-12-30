@@ -2,17 +2,18 @@
 mod tests {
     use crate::ast::{
         GenericAction, GenericNCommand, Literal, ResolvedAction, ResolvedCommand, ResolvedExpr,
-        ResolvedFact, RuleEvalMode, remove_globals::remove_globals,
+        RuleEvalMode,
     };
     use crate::congruence::Origin;
-    use crate::proofs::congruence_lifting::global_bindings;
-    use crate::proofs::flatten::{self, flat_body, flatten_program};
+    use crate::proofs::flatten::flat_rule;
+    use crate::proofs::globals::read_variable;
+    use crate::proofs::pipeline::Lowered;
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
     use crate::proofs::proof_head::{Firing, HeadPlan, HeadWalk};
-    use crate::util::{HashMap, HashSet, IndexMap, SymbolGen};
+    use crate::util::{HashMap, HashSet, IndexMap};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
         add_primitive_with_validator,
@@ -829,7 +830,11 @@ mod tests {
     /// A bridge supply for a firing where every term the head builds is new, so
     /// each one interns into itself. It never runs dry, so a walk drawing on it
     /// reaches the end of the head.
-    fn interns_into_itself(store: &mut ProofBuilder, to_canonical: ProofId) -> Option<ProofId> {
+    fn interns_into_itself(
+        store: &mut ProofBuilder,
+        to_canonical: Option<ProofId>,
+    ) -> Option<ProofId> {
+        let to_canonical = to_canonical.expect("these heads read no global");
         Some(store.reflexive(to_canonical))
     }
 
@@ -843,15 +848,9 @@ mod tests {
                  (rule ((= x (A))) ((let first (F x)) (let second (G first))) :name \"build\")",
             )
             .unwrap();
-        let rule = graph
-            .proof_check_program
-            .iter()
-            .find_map(|command| match command {
-                GenericNCommand::NormRule { rule } if rule.name == "build" => Some(rule),
-                _ => None,
-            })
-            .unwrap();
-        let plan = HeadPlan::new(&rule.head.0);
+        let lowered = Lowered::new(&graph.proof_check_program);
+        let rule = lowered.rule("build").unwrap();
+        let plan = HeadPlan::new(rule.head.0.clone());
         let mut dag = TermDag::default();
         let inputs = head_input_bindings(&rule.head.0, &mut dag);
         let mut whole = ProofBuilder::new(ProofStore::new(
@@ -949,7 +948,8 @@ mod tests {
     /// A rule head's proofs are the flat array the encoder names positions of and
     /// proof lifting rebuilds, so the array has to reach everything the head
     /// concludes — nothing may be left with no column to be named by. Pin it:
-    /// walking each head states every proposition processing that head derives.
+    /// walking each lowered head states every proposition the head as written
+    /// derives.
     #[test]
     fn walking_a_rule_head_states_every_proposition_it_concludes() {
         let source = r#"
@@ -1003,12 +1003,13 @@ mod tests {
             );
         }
 
+        let lowered = Lowered::new(&egraph.proof_check_program);
         for rule in rules {
             let actions = &rule.head.0;
             let mut term_dag = TermDag::default();
             let inputs = head_input_bindings(actions, &mut term_dag);
 
-            let plan = HeadPlan::new(actions);
+            let plan = HeadPlan::new(lowered.rule(&rule.name).unwrap().head.0.clone());
             let mut store = ProofStore::new(term_dag, HashMap::default(), HashSet::default());
             let expected = head_conclusions(&rule.name, actions, inputs.clone(), &mut store);
             let mut proofs = ProofBuilder::new(store);
@@ -1033,9 +1034,9 @@ mod tests {
                 .into_iter()
                 .map(|proof| proofs.store.get(proof).proposition().clone())
                 .collect();
-            for (what, prop) in expected {
+            for (what, either) in expected {
                 assert!(
-                    stated.contains(&prop),
+                    either.iter().any(|prop| stated.contains(prop)),
                     "rule '{}' concludes {what}, which no column of its head states",
                     rule.name
                 );
@@ -1069,7 +1070,7 @@ mod tests {
                   ((set (Cost e) 1))
                   :name "cost")
 
-            ;; A head reading a global, so `remove_globals` appends a body fact.
+            ;; A head reading a global, so global lowering adds a body fact.
             (rule ((Seen s))
                   ((Seen (Add s g)))
                   :name "with_global")
@@ -1136,13 +1137,13 @@ mod tests {
             );
         }
         let program = graph.proof_checking_program();
-        let mut store = ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
-        let globals = global_bindings(program, &mut store.term_dag).unwrap();
+        let lowered = Lowered::new(program);
+        let store = ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
         let mut proofs = ProofBuilder::new(store);
         let roots = registry
-            .lift(&graph, &roots, &globals, &mut proofs)
+            .lift(&graph, &lowered, &roots, &mut proofs)
             .unwrap();
-        flatten::lift(program, &mut proofs);
+        lowered.lift(&mut proofs);
         for proof in roots {
             proofs
                 .store
@@ -1153,13 +1154,14 @@ mod tests {
 
     /// What a rule head concludes, derived independently of the walk that
     /// produces its proofs: every call it evaluates exists, and every `union`
-    /// holds in both directions.
+    /// holds. Each conclusion comes with the two propositions that state it,
+    /// which differ for a `union`: its two directions.
     fn head_conclusions(
         rule_name: &str,
         actions: &[ResolvedAction],
         mut bindings: HashMap<String, TermId>,
         store: &mut ProofStore,
-    ) -> Vec<(String, Proposition)> {
+    ) -> Vec<(String, [Proposition; 2])> {
         fn eval(
             rule_name: &str,
             expr: &ResolvedExpr,
@@ -1175,7 +1177,7 @@ mod tests {
             expr: &ResolvedExpr,
             bindings: &HashMap<String, TermId>,
             store: &mut ProofStore,
-            out: &mut Vec<(String, Proposition)>,
+            out: &mut Vec<(String, [Proposition; 2])>,
         ) {
             let ResolvedExpr::Call(_, _, args) = expr else {
                 return;
@@ -1184,7 +1186,8 @@ mod tests {
                 exists(rule_name, arg, bindings, store, out);
             }
             let term = eval(rule_name, expr, bindings, store);
-            out.push((format!("that {expr} exists"), Proposition::new(term, term)));
+            let exists = Proposition::new(term, term);
+            out.push((format!("that {expr} exists"), [exists.clone(), exists]));
         }
 
         let mut out = vec![];
@@ -1203,11 +1206,10 @@ mod tests {
                     let rhs_term = eval(rule_name, rhs, &bindings, store);
                     out.push((
                         format!("{lhs} = {rhs}"),
-                        Proposition::new(lhs_term, rhs_term),
-                    ));
-                    out.push((
-                        format!("{rhs} = {lhs}"),
-                        Proposition::new(rhs_term, lhs_term),
+                        [
+                            Proposition::new(lhs_term, rhs_term),
+                            Proposition::new(rhs_term, lhs_term),
+                        ],
                     ));
                 }
                 GenericAction::Set(span, func, args, value) => {
@@ -1420,9 +1422,9 @@ mod tests {
     }
 
     /// A lowered body is the reads of the globals its rule mentions, then the
-    /// flat facts in order. Congruence lifting pairs matched rows with the flat
-    /// facts by that position; flattening's lifter then reconstructs the
-    /// written facts for the source checker.
+    /// flat facts of the body as written, in order. The lifter of global
+    /// lowering drops the leading reads, and flattening's lifter then
+    /// reconstructs the written facts from the rest.
     #[test]
     fn globals_preserve_written_body_fact_order() {
         let source = r#"
@@ -1441,66 +1443,35 @@ mod tests {
             (prove (Seen (Add (Num 1) (Num 7))))
         "#;
 
-        // The rules as the checker replays them: before `remove_globals`.
         let mut checker = EGraph::new_with_proofs();
         checker.parse_and_run_program(None, source).unwrap();
-        let written: HashMap<String, Vec<ResolvedFact>> = checker
-            .proof_check_program
-            .iter()
-            .filter_map(|cmd| match cmd {
-                GenericNCommand::NormRule { rule } => Some((rule.name.clone(), rule.body.clone())),
-                _ => None,
-            })
-            .collect();
-        let flattened: HashMap<String, Vec<ResolvedFact>> = checker
-            .proof_check_program
-            .iter()
-            .filter_map(|cmd| match cmd {
-                GenericNCommand::NormRule { rule } => Some((rule.name.clone(), flat_body(rule))),
-                _ => None,
-            })
-            .collect();
-
-        for (name, facts) in &flattened {
-            assert!(!facts.is_empty(), "{name} must have a body to reconstruct");
-        }
-
-        // The reads *leading* is what makes pairing by position correct, and it
-        // rests entirely on `remove_globals` putting them first and mapping the
-        // flat facts in place after them. No written body here mentions a
-        // global, so the mapping is the identity and the suffix compares exactly.
-        let removed = remove_globals(
-            flatten_program(checker.proof_check_program.clone()),
-            &mut SymbolGen::new("premise_order".to_string()),
-            &mut Default::default(),
-        );
+        let lowered = Lowered::new(&checker.proof_check_program);
         let mut compared = 0;
-        for command in &removed {
+        for command in &checker.proof_check_program {
             let GenericNCommand::NormRule { rule } = command else {
                 continue;
             };
-            let before = &flattened[&rule.name];
+            // No written body here mentions a global, so its flat facts are
+            // the lowered ones exactly.
+            let written = flat_rule(rule).0.body;
+            assert!(!written.is_empty(), "{} must have a body", rule.name);
+            let after = lowered.rule(&rule.name).unwrap();
+            let reads = after.body.len() - written.len();
+            assert_eq!(reads, usize::from(rule.name == "with_global"));
             assert!(
-                rule.body.len() >= before.len(),
-                "`remove_globals` dropped a body fact of rule '{}'",
+                after.body[..reads]
+                    .iter()
+                    .all(|fact| read_variable(fact).is_some())
+            );
+            assert_eq!(
+                after.body[reads..],
+                written,
+                "rule '{}' does not keep its written facts after its reads",
                 rule.name
             );
-            let reads = rule.body.len() - before.len();
-            assert_eq!(reads, usize::from(rule.name == "with_global"));
-            for (at, (after, before)) in rule.body[reads..].iter().zip(before).enumerate() {
-                assert_eq!(
-                    after, before,
-                    "rule '{}' fact {at} is not the written one after `remove_globals`",
-                    rule.name
-                );
-            }
             compared += 1;
         }
-        assert_eq!(
-            compared,
-            written.len(),
-            "every rule the checker replays should have been compared"
-        );
+        assert_eq!(compared, 4, "every rule the checker replays is compared");
     }
 
     /// An e-graph with proofs on and `proof-id`: a primitive returning an

@@ -1,7 +1,6 @@
 //! Report where the source program states the head conclusions of a proof.
 
-use super::congruence_lifting::rules_by_name;
-use super::proof_checker::gather_global_actions;
+use super::pipeline::Lowered;
 use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_head::HeadPlan;
 use crate::{
@@ -9,7 +8,6 @@ use crate::{
     ast::{ResolvedNCommand, ResolvedRule},
     util::HashMap,
 };
-use std::slice::from_ref;
 
 /// Where the source program states a head conclusion. All references are
 /// valid only during the visitor call; the proof store retains no positions.
@@ -50,27 +48,24 @@ impl RecordedProofs {
         graph: &EGraph,
         visit: &mut ProofVisitor<'_>,
     ) -> (ProofStore, Vec<ProofId>) {
-        visit_origins(
-            self.checking_program(graph),
-            &self.store,
-            &self.conclusions,
-            visit,
-        );
+        let program = self.checking_program(graph);
+        let lowered = Lowered::new(program);
+        visit_origins(program, &lowered, &self.store, &self.conclusions, visit);
         (self.store.clone(), self.roots.clone())
     }
 }
 
 /// Report where `program` states each of `conclusions`, a result of
 /// [`ProofBuilder::conclusions`](super::proof_builder::ProofBuilder::conclusions)
-/// for proofs in `store`.
+/// for proofs in `store`. `lowered` is `program` as congruence lowering took
+/// it.
 pub(super) fn visit_origins(
     program: &[ResolvedNCommand],
+    lowered: &Lowered,
     store: &ProofStore,
     conclusions: &[(ProofId, HeadConclusion)],
     visit: &mut ProofVisitor<'_>,
 ) {
-    let actions: Vec<_> = gather_global_actions(program).collect();
-    let rules = rules_by_name(program);
     let mut action_plans: HashMap<usize, HeadPlan> = HashMap::default();
     let mut rule_plans: HashMap<&str, HeadPlan> = HashMap::default();
     for &(proof, conclusion) in conclusions {
@@ -93,17 +88,18 @@ pub(super) fn visit_origins(
                 column,
                 union: None,
             } => {
-                let (_, path) = action_plans
-                    .entry(action)
-                    .or_insert_with(|| HeadPlan::new(from_ref(actions[action])))
-                    .source_position(column);
+                let plan = action_plans.entry(action).or_insert_with(|| {
+                    let actions = lowered.action(action);
+                    HeadPlan::new(actions.expect("a conclusion names an action").0.clone())
+                });
+                let path = lowered.action_path(action, plan.action_at(column));
                 visit(
                     store,
                     proof,
                     ProofOrigin::GlobalTerm {
                         program,
                         action,
-                        path,
+                        path: &path.expect("the plan's actions have sources"),
                     },
                 );
             }
@@ -111,11 +107,13 @@ pub(super) fn visit_origins(
                 let Justification::Rule { name, .. } = store.get(proof).justification() else {
                     unreachable!("a rule head's conclusion has a rule justification");
                 };
-                let rule = rules[name.as_str()];
-                let (action, path) = rule_plans
-                    .entry(rule.name.as_str())
-                    .or_insert_with(|| HeadPlan::new(&rule.head.0))
-                    .source_position(column);
+                let rule: &ResolvedRule = lowered.source_rule(name).expect("a proof names a rule");
+                let plan = rule_plans.entry(rule.name.as_str()).or_insert_with(|| {
+                    let lowered = lowered.rule(name).expect("the rule is lowered");
+                    HeadPlan::new(lowered.head.0.clone())
+                });
+                let source = lowered.rule_source(name, plan.action_at(column));
+                let (action, path) = source.expect("the plan's actions have sources");
                 visit(
                     store,
                     proof,
@@ -123,7 +121,7 @@ pub(super) fn visit_origins(
                         program,
                         rule,
                         action,
-                        path,
+                        path: &path,
                     },
                 );
             }

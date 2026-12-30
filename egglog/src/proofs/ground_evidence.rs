@@ -1,23 +1,39 @@
 //! Import existing evidence and compose proofs for ground terms.
 
-use super::congruence_lifting::global_bindings;
-use super::flatten;
 use super::ground::{Node, Row, fail};
+use super::pipeline::Lowered;
 use super::proof_builder::{ProofBuilder, reflexive_at_rhs};
+use super::proof_checker::{ProofCheckError, eval_expr};
 use super::proof_format::{Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_origin::{ProofVisitor, visit_origins};
 use super::provenance_extraction::Evidence;
 use crate::*;
 use std::iter::once;
 
+/// Evaluate top-level let definitions in declaration order.
+pub(in crate::proofs) fn global_bindings(
+    program: &[ResolvedNCommand],
+    dag: &mut TermDag,
+) -> Result<HashMap<String, TermId>, ProofCheckError> {
+    let mut bindings = HashMap::default();
+    for command in program {
+        if let ResolvedNCommand::CoreAction(GenericAction::Let(_, var, expr)) = command {
+            let term = eval_expr("global_action", expr, dag, &bindings)?;
+            bindings.insert(var.name.clone(), term);
+        }
+    }
+    Ok(bindings)
+}
+
 /// One ground request's proofs. Until [`Proofs::finish`] or
-/// [`Proofs::record`] they are about the checking program with its queries
-/// flattened.
+/// [`Proofs::record`] they are about the checking program as congruence
+/// lowering took it.
 pub(super) struct Proofs<'program> {
     pub(super) builder: ProofBuilder,
     /// The term the checking program binds each global to.
     pub(super) globals: HashMap<String, TermId>,
     program: &'program [ResolvedNCommand],
+    lowered: Lowered<'program>,
 }
 
 impl<'program> Proofs<'program> {
@@ -57,8 +73,9 @@ impl<'program> Proofs<'program> {
             builder: ProofBuilder::new(store),
             globals,
             program,
+            lowered: Lowered::new(program),
         };
-        let lifted = registry.lift(egraph, rows, &proofs.globals, &mut proofs.builder)?;
+        let lifted = registry.lift(egraph, &proofs.lowered, rows, &mut proofs.builder)?;
         Ok((proofs, lifted))
     }
 
@@ -322,11 +339,11 @@ impl<'program> Proofs<'program> {
         roots: &[ProofId],
         visit: Option<&mut ProofVisitor<'_>>,
     ) -> ProofStore {
-        let program = self.program;
-        flatten::lift(program, &mut self.builder);
+        self.lowered.lift(&mut self.builder);
         if let Some(visit) = visit {
             let conclusions = self.builder.conclusions(roots);
-            visit_origins(program, &self.builder.store, &conclusions, visit);
+            let store = &self.builder.store;
+            visit_origins(self.program, &self.lowered, store, &conclusions, visit);
         }
         self.builder.store
     }
@@ -334,11 +351,10 @@ impl<'program> Proofs<'program> {
     /// Capture the proofs `roots`, lifted to the checking program as written,
     /// for later use.
     pub(super) fn record(mut self, roots: Vec<ProofId>) -> RecordedProofs {
-        let program = self.program;
-        flatten::lift(program, &mut self.builder);
+        self.lowered.lift(&mut self.builder);
         let conclusions = self.builder.conclusions(&roots);
         RecordedProofs {
-            program_len: program.len(),
+            program_len: self.program.len(),
             store: self.builder.store,
             roots,
             conclusions,

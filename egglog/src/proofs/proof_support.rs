@@ -9,6 +9,7 @@ use crate::{
         ResolvedExprExt, ResolvedFact,
     },
     core::ResolvedCall,
+    proofs::flatten::flat::{FlatFact, reads_table},
     proofs::proof_checker::is_container_side_condition,
     util::{HashMap, HashSet},
 };
@@ -173,15 +174,13 @@ fn fact_has_eq_sort_primitive_result(fact: &ResolvedFact) -> bool {
 
 /// Whether `expr`'s premise proof is a reflexive fiat over a base value: a
 /// literal, a base-sorted variable, or a base-output primitive over those.
-/// `is_global` marks a variable naming a global, whose value no gated fact may
-/// depend on (see [`recomputable_premises`]).
-fn is_base_value_expr(expr: &ResolvedExpr, is_global: &dyn Fn(&str) -> bool) -> bool {
+fn is_base_value_expr(expr: &ResolvedExpr) -> bool {
     let is_base = |sort: &ArcSort| !sort.is_eq_sort() && !sort.is_eq_container_sort();
     match expr {
         ResolvedExpr::Lit(..) => true,
-        ResolvedExpr::Var(_, var) => is_base(&var.sort) && !is_global(&var.name),
+        ResolvedExpr::Var(_, var) => is_base(&var.sort),
         ResolvedExpr::Call(_, ResolvedCall::Primitive(prim), args) => {
-            is_base(prim.output()) && args.iter().all(|arg| is_base_value_expr(arg, is_global))
+            is_base(prim.output()) && args.iter().all(is_base_value_expr)
         }
         ResolvedExpr::Call(..) => false,
     }
@@ -207,18 +206,29 @@ fn bind_vars(expr: &ResolvedExpr, bound: &mut HashSet<String>) {
     }
 }
 
-/// Which of a rule body's facts match no row: the fact computes a base value,
-/// so its premise is a reflexive fiat that proof lifting builds by evaluating
-/// the fact against the bindings the earlier facts give. Answered per fact, in
-/// body order, since a fact is only recomputable once one of its sides reads
-/// nothing but variables the body has already bound.
+/// Which facts of a flat rule body match no row: the fact computes a base
+/// value, so its premise is a reflexive fiat that proof lifting builds by
+/// evaluating the fact against the bindings the earlier facts give. Answered
+/// per fact, in body order, since a fact is only recomputable once one of its
+/// sides reads nothing but variables the body has already bound.
 ///
-/// `is_global` says which variables name globals. A fact that reads one is
-/// not recomputable: its premise comes from the global's row.
-pub(crate) fn recomputable_premises(
-    body: &[ResolvedFact],
-    is_global: &dyn Fn(&str) -> bool,
-) -> Vec<bool> {
+/// A fact that equates a call with a variable a matched row holds is not
+/// recomputable: the row gives the value.
+pub(crate) fn recomputable_premises(body: &[ResolvedFact]) -> Vec<bool> {
+    let mut held: HashSet<&str> = HashSet::default();
+    for fact in body {
+        if let FlatFact::Read { args, output, .. } = FlatFact::new(fact, reads_table) {
+            for operand in args.iter().chain(output) {
+                if let ResolvedExpr::Var(_, var) = operand {
+                    held.insert(&var.name);
+                }
+            }
+        }
+    }
+    let held = |side: &ResolvedExpr, other: &ResolvedExpr| {
+        matches!(side, ResolvedExpr::Var(_, var) if held.contains(var.name.as_str()))
+            && matches!(other, ResolvedExpr::Call(..))
+    };
     let mut bound: HashSet<String> = HashSet::default();
     let mut out = Vec::with_capacity(body.len());
     for fact in body {
@@ -229,12 +239,12 @@ pub(crate) fn recomputable_premises(
         };
         let recomputable = !is_container_side_condition(fact)
             && match fact {
-                ResolvedFact::Fact(expr) => {
-                    is_base_value_expr(expr, is_global) && reads_only(expr, &bound)
-                }
+                ResolvedFact::Fact(expr) => is_base_value_expr(expr) && reads_only(expr, &bound),
                 ResolvedFact::Eq(_, lhs, rhs) => {
-                    is_base_value_expr(lhs, is_global)
-                        && is_base_value_expr(rhs, is_global)
+                    !held(lhs, rhs)
+                        && !held(rhs, lhs)
+                        && is_base_value_expr(lhs)
+                        && is_base_value_expr(rhs)
                         && usable(lhs, &bound)
                         && usable(rhs, &bound)
                         && (reads_only(lhs, &bound) || reads_only(rhs, &bound))

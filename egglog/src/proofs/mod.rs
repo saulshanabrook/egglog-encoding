@@ -2,13 +2,16 @@
 
 pub(crate) mod congruence_lifting;
 pub(crate) mod congruence_provenance;
+pub(crate) mod construct_into;
 pub(crate) mod container_primitives;
 pub(crate) mod flatten;
+pub(crate) mod globals;
 pub(crate) mod ground;
 mod ground_evidence;
 pub(crate) mod input;
 #[cfg(test)]
 mod pass_snapshots;
+pub(crate) mod pipeline;
 pub(crate) mod proof_builder;
 pub(crate) mod proof_certificate;
 pub(crate) mod proof_checker;

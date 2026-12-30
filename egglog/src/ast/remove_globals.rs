@@ -4,6 +4,7 @@
 //! A rule reads each global it mentions once, in a query fact that binds a
 //! fresh variable.
 
+use crate::util::INTERNAL_SYMBOL_PREFIX;
 use crate::*;
 use crate::{core::ResolvedCall, typechecking::FuncType, util::IndexMap};
 use egglog_ast::generic_ast::{GenericAction, GenericExpr, GenericFact, GenericRule};
@@ -17,6 +18,26 @@ pub(crate) struct GlobalTables {
 }
 
 impl GlobalTables {
+    /// The tables global lowering gives the globals `program` binds at its
+    /// top level. Their names are generated afresh, so they differ from those
+    /// of any other lowering of `program`.
+    pub(crate) fn of(program: &[ResolvedNCommand]) -> Self {
+        let mut tables = Self::default();
+        let mut remover = GlobalRemover {
+            fresh: &mut SymbolGen::new(INTERNAL_SYMBOL_PREFIX.to_owned()),
+            globals: &mut tables,
+            declarations: vec![],
+        };
+        for command in program {
+            if let GenericNCommand::CoreAction(GenericAction::Let(span, name, _))
+            | GenericNCommand::LetBegin(span, name, _) = command
+            {
+                remover.bind(span, name);
+            }
+        }
+        tables
+    }
+
     fn read(&self, span: Span, var: &ResolvedVar) -> ResolvedExpr {
         GenericExpr::Call(
             span.clone(),
@@ -38,6 +59,77 @@ impl GlobalTables {
 
     fn action(&self, action: ResolvedAction) -> ResolvedAction {
         action.visit_exprs(&mut |expr| self.replace_global_vars(expr))
+    }
+
+    /// Lower a merge of a program whose globals all have tables.
+    pub(crate) fn merge(&self, merge: ResolvedMerge) -> ResolvedMerge {
+        merge.visit_exprs(&mut |expr| self.replace_global_vars(expr))
+    }
+
+    /// The row holding the global `name`, as a table and a key.
+    fn row(&self, span: &Span, name: &ResolvedVar) -> (ResolvedCall, Vec<ResolvedExpr>) {
+        let table = ResolvedCall::Func(self.bindings[&name.name].clone());
+        let key = GenericExpr::Lit(span.clone(), Literal::String(name.name.clone()));
+        (table, vec![key])
+    }
+
+    /// Lower a top-level action of a program whose globals all have tables.
+    pub(crate) fn top_level(&self, action: ResolvedAction) -> ResolvedAction {
+        match action {
+            GenericAction::Let(span, name, expr) => {
+                let (table, key) = self.row(&span, &name);
+                GenericAction::Set(span, table, key, self.expr(expr))
+            }
+            action => self.action(action),
+        }
+    }
+
+    /// Lower a rule of a program whose globals all have tables. The result
+    /// depends on the rule alone.
+    pub(crate) fn rule(&self, rule: ResolvedRule) -> ResolvedRule {
+        let globals = mentioned_globals(&rule.body, &rule.head);
+        if globals.is_empty() {
+            return rule;
+        }
+        let mut taken = HashSet::default();
+        for fact in &rule.body {
+            fact.visit_vars(&mut |_, var| {
+                taken.insert(var.name.clone());
+            });
+        }
+        rule.head.visit_vars(&mut |_, var| {
+            taken.insert(var.name.clone());
+        });
+        let stem = format!("{INTERNAL_SYMBOL_PREFIX}global-");
+        let mut names = SymbolGen::apart_from(&stem, &taken);
+        // The variable bound to each global the rule mentions, by the
+        // global's name.
+        let bound: IndexMap<String, (ResolvedVar, ResolvedExpr)> = globals
+            .into_iter()
+            .map(|global| {
+                let local = ResolvedVar {
+                    name: names.fresh(&global.name),
+                    sort: global.sort.clone(),
+                    is_global_ref: false,
+                };
+                let local = GenericExpr::Var(rule.span.clone(), local);
+                (global.name.clone(), (global, local))
+            })
+            .collect();
+        let reads = bound.values().map(|(global, local)| {
+            GenericFact::Eq(local.span(), self.read(local.span(), global), local.clone())
+        });
+        let mut localize = |expr: ResolvedExpr| match expr.get_global_var() {
+            Some(global) => bound[&global.name].1.clone(),
+            None => expr,
+        };
+        let facts = rule.body.into_iter();
+        let facts = facts.map(|fact| fact.visit_exprs(&mut localize));
+        GenericRule {
+            body: reads.chain(facts).collect(),
+            head: rule.head.visit_exprs(&mut localize),
+            ..rule
+        }
     }
 }
 
@@ -147,13 +239,7 @@ impl GlobalRemover<'_> {
         self.globals
             .bindings
             .insert(name.name.clone(), table.clone());
-        (
-            ResolvedCall::Func(table.clone()),
-            vec![GenericExpr::Lit(
-                span.clone(),
-                Literal::String(name.name.clone()),
-            )],
-        )
+        self.globals.row(span, name)
     }
 
     fn remove_globals_cmd(&mut self, cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
@@ -192,56 +278,9 @@ impl GlobalRemover<'_> {
                 vec![GenericNCommand::CoreActions(GenericActions(new_acts))]
             }
             GenericNCommand::NormRule { rule } => {
-                // The variable bound to each global the rule mentions, by the
-                // global's name.
-                let bound: IndexMap<String, (ResolvedVar, ResolvedExpr)> =
-                    mentioned_globals(&rule.body, &rule.head)
-                        .into_iter()
-                        .map(|global| {
-                            let local = ResolvedVar {
-                                name: self.fresh.fresh(&global.name),
-                                sort: global.sort.clone(),
-                                is_global_ref: false,
-                            };
-                            let local = GenericExpr::Var(rule.span.clone(), local);
-                            (global.name.clone(), (global, local))
-                        })
-                        .collect();
-                if bound.is_empty() {
-                    return vec![GenericNCommand::NormRule { rule }];
-                }
-                let reads: Vec<ResolvedFact> = bound
-                    .values()
-                    .map(|(global, local)| {
-                        GenericFact::Eq(
-                            local.span(),
-                            self.globals.read(local.span(), global),
-                            local.clone(),
-                        )
-                    })
-                    .collect();
-                let mut localize = |expr: ResolvedExpr| match expr.get_global_var() {
-                    Some(global) => bound[&global.name].1.clone(),
-                    None => expr,
-                };
-                let new_rule = GenericRule {
-                    span: rule.span,
-                    body: reads
-                        .into_iter()
-                        .chain(
-                            rule.body
-                                .into_iter()
-                                .map(|fact| fact.visit_exprs(&mut localize)),
-                        )
-                        .collect(),
-                    head: rule.head.visit_exprs(&mut localize),
-                    name: rule.name,
-                    ruleset: rule.ruleset,
-                    eval_mode: rule.eval_mode,
-                    no_decomp: rule.no_decomp,
-                    include_subsumed: rule.include_subsumed,
-                };
-                vec![GenericNCommand::NormRule { rule: new_rule }]
+                vec![GenericNCommand::NormRule {
+                    rule: self.globals.rule(rule),
+                }]
             }
             // Handle commands inside fail that reference existing globals.
             GenericNCommand::Fail(span, cmds) => {

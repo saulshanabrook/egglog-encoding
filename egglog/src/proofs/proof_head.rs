@@ -1,22 +1,29 @@
-//! Replay a source head to recover its equality conclusions.
+//! Replay the head congruence lowering took to recover its equality
+//! conclusions.
 //!
-//! [`HeadPlan`] flattens the head as congruence lowering does, so the two walk
-//! the same actions in the same order. [`HeadLayout`] numbers the conclusions
-//! and their connectors; [`Firing`] reconstructs them from the source
-//! substitution and recorded reads.
+//! [`HeadLayout`] numbers the conclusions of the head's actions and their
+//! connectors; [`Firing`] reconstructs them from the query's substitution
+//! and the rows the head read.
 
-use crate::congruence::head::{FlatHead, constructor_operand};
 use crate::{
     TermId,
-    ast::{Change, GenericAction, ResolvedAction, ResolvedExpr, Span},
+    ast::{Change, ResolvedAction, ResolvedExpr},
     core::ResolvedCall,
     proofs::{
+        construct_into::is_constructor,
+        flatten::flat::FlatAction,
         proof_builder::{ProofBuilder, RuleFiringId, SynthKey},
         proof_checker::eval_expr,
         proof_format::{Justification, Proof, ProofId, Proposition},
     },
+    span,
     util::{HashMap, IndexMap},
 };
+
+/// Whether `head` is a table of global bindings.
+fn binds_globals(head: &ResolvedCall) -> bool {
+    matches!(head, ResolvedCall::Func(function) if function.role.is_global())
+}
 
 /// One proof a head's walk produces, naming what a column holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,11 +34,15 @@ pub(crate) enum HeadProof {
     Canonical,
     /// The term as written equals the e-class the head interned it into.
     Connector,
-    /// A construct-into guest's dropped `union`, stated `target = guest`.
-    DroppedEdge,
-    /// A construct-into guest's view row: the target's e-class equals the guest's
-    /// term over its children's representatives.
-    GuestView,
+    /// The conclusion of a `union` that builds a term into its other
+    /// operand's e-class, stated with that operand first.
+    IntoEdge,
+    /// The view row such a `union` writes: the other operand's e-class equals
+    /// the term over its children's representatives.
+    IntoView,
+    /// The row binding a global: its e-class equals the term the global is
+    /// defined as.
+    Binding,
     /// A `union`'s union-find edge — the `@UF` row's arrow from a term to its
     /// parent, proving `term = parent` — with the left operand as the term.
     /// Which operand that is comes out of the value ordering at run time, so the
@@ -47,38 +58,40 @@ pub(crate) enum HeadProof {
 pub(crate) enum HeadPosition {
     /// A term the head builds.
     Built,
-    /// A term built into another operand's e-class rather than a fresh one.
-    Guest,
-    /// Any other call: a primitive, a relation, a global lookup.
+    /// A `union` that builds a term into its other operand's e-class.
+    Into,
+    /// A call of a primitive.
     Call,
-    /// A `union`.
+    /// A `union` of two variables.
     Union,
-    /// A `set`.
+    /// A `set` of a function.
     Set,
+    /// A `set` of a global's row.
+    Bind,
     /// A `subsume`, which writes a row and concludes nothing.
     Subsume,
 }
 
 impl HeadPosition {
-    /// The position of `action`, an action of `head`, if it produces proofs.
-    fn of(action: &ResolvedAction, head: &FlatHead) -> Option<HeadPosition> {
-        Some(match action {
-            GenericAction::Let(_, var, call @ ResolvedExpr::Call(..)) => {
-                if head.construct_into.contains_key(&var.name) {
-                    HeadPosition::Guest
-                } else if constructor_operand(call).is_some() {
-                    HeadPosition::Built
-                } else {
-                    HeadPosition::Call
-                }
-            }
-            GenericAction::Union(..) => HeadPosition::Union,
-            GenericAction::Set(..) => HeadPosition::Set,
-            GenericAction::Change(_, Change::Subsume, ..) => HeadPosition::Subsume,
-            GenericAction::Let(..)
-            | GenericAction::Expr(..)
-            | GenericAction::Change(..)
-            | GenericAction::Panic(..) => return None,
+    /// The position of `action`, if it produces proofs.
+    fn of(action: &ResolvedAction) -> Option<HeadPosition> {
+        Some(match FlatAction::new(action) {
+            FlatAction::Call { head, .. } if is_constructor(head) => HeadPosition::Built,
+            // The row a global's read finds is recorded with the firing.
+            FlatAction::Call { head, .. } if binds_globals(head) => return None,
+            FlatAction::Call { .. } => HeadPosition::Call,
+            FlatAction::Into { .. } => HeadPosition::Into,
+            FlatAction::Union(..) => HeadPosition::Union,
+            FlatAction::Set { head, .. } if binds_globals(head) => HeadPosition::Bind,
+            FlatAction::Set { .. } => HeadPosition::Set,
+            FlatAction::Change {
+                change: Change::Subsume,
+                ..
+            } => HeadPosition::Subsume,
+            FlatAction::Alias { .. }
+            | FlatAction::Value(..)
+            | FlatAction::Change { .. }
+            | FlatAction::Panic => return None,
         })
     }
 
@@ -87,10 +100,11 @@ impl HeadPosition {
         use HeadProof::*;
         match self {
             HeadPosition::Built => &[Own, Canonical, Connector],
-            HeadPosition::Guest => &[Own, DroppedEdge, GuestView, Connector],
+            HeadPosition::Into => &[Own, IntoEdge, IntoView],
             HeadPosition::Call => &[Own],
             HeadPosition::Union => &[Own, EdgeFromLhs, EdgeFromRhs],
             HeadPosition::Set => &[Own, Canonical],
+            HeadPosition::Bind => &[Binding],
             HeadPosition::Subsume => &[],
         }
     }
@@ -103,7 +117,7 @@ pub(crate) struct HeadRun {
     position: HeadPosition,
     /// The run's first column.
     first: usize,
-    /// The index of the flat action at this position.
+    /// The index of the action at this position.
     action: usize,
 }
 
@@ -124,7 +138,8 @@ impl HeadRun {
     pub(crate) fn row(self, swapped: bool) -> usize {
         let proof = match self.position {
             HeadPosition::Built | HeadPosition::Set => HeadProof::Canonical,
-            HeadPosition::Guest => HeadProof::GuestView,
+            HeadPosition::Into => HeadProof::IntoView,
+            HeadPosition::Bind => HeadProof::Binding,
             HeadPosition::Union if swapped => HeadProof::EdgeFromRhs,
             HeadPosition::Union => HeadProof::EdgeFromLhs,
             HeadPosition::Call => panic!("a call writes no row"),
@@ -134,17 +149,17 @@ impl HeadRun {
     }
 }
 
-/// The columns of a flat head's positions, in order.
+/// The columns of a head's positions, in order.
 #[derive(Clone)]
 pub(crate) struct HeadLayout {
     runs: Vec<HeadRun>,
 }
 
 impl HeadLayout {
-    fn new(head: &FlatHead) -> HeadLayout {
+    fn new(actions: &[ResolvedAction]) -> HeadLayout {
         let mut runs: Vec<HeadRun> = vec![];
-        for (action, flat) in head.actions.iter().enumerate() {
-            if let Some(position) = HeadPosition::of(flat, head) {
+        for (action, flat) in actions.iter().enumerate() {
+            if let Some(position) = HeadPosition::of(flat) {
                 let first = runs
                     .last()
                     .map_or(0, |run| run.first + run.position.proofs().len());
@@ -167,23 +182,20 @@ impl HeadLayout {
     }
 }
 
-/// A source head in flat form and the layout used to reconstruct its proofs.
+/// A head as congruence lowering took it, and the layout used to reconstruct
+/// its proofs.
 pub(crate) struct HeadPlan {
-    pub head: FlatHead,
+    pub actions: Vec<ResolvedAction>,
     pub layout: HeadLayout,
 }
 
 impl HeadPlan {
-    /// The plan of a source head. The local names it generates do not occur
-    /// in any proof.
-    pub(crate) fn new(actions: &[ResolvedAction]) -> Self {
-        let mut generated = 0usize;
-        let head = FlatHead::new(actions, &mut || {
-            generated += 1;
-            format!("@head-{generated}")
-        });
-        let layout = HeadLayout::new(&head);
-        HeadPlan { head, layout }
+    /// The plan of `actions`, which are flat.
+    pub(crate) fn new(actions: Vec<ResolvedAction>) -> Self {
+        HeadPlan {
+            layout: HeadLayout::new(&actions),
+            actions,
+        }
     }
 
     /// The columns of the head's `index`th position that writes a row.
@@ -196,31 +208,24 @@ impl HeadPlan {
             .copied()
     }
 
-    /// The source action that produced the proof at `column`, and the path
-    /// of the expression it is about (see [`FlatHead::sources`]).
-    pub(crate) fn source_position(&self, column: usize) -> (usize, &[usize]) {
+    /// The index of the action that produced the proof at `column`.
+    pub(crate) fn action_at(&self, column: usize) -> usize {
         let run = self
             .layout
             .runs
             .iter()
             .find(|run| (run.first..run.first + run.position.proofs().len()).contains(&column))
             .expect("the head column was evaluated");
-        let (action, path) = &self.head.sources[run.action];
-        (*action, path)
+        run.action
     }
 }
 
 /// The row a `set` writes, as a call the head can evaluate: a custom function
 /// stores its output as the last argument.
-fn set_row_expr(
-    span: &Span,
-    func: &ResolvedCall,
-    args: &[ResolvedExpr],
-    value: &ResolvedExpr,
-) -> ResolvedExpr {
+fn set_row_expr(func: &ResolvedCall, args: &[ResolvedExpr], value: &ResolvedExpr) -> ResolvedExpr {
     let mut row = args.to_vec();
     row.push(value.clone());
-    ResolvedExpr::Call(span.clone(), func.clone(), row)
+    ResolvedExpr::Call(span!(), func.clone(), row)
 }
 
 /// How far a rule head's walk has got, and everything it produced on the way.
@@ -312,17 +317,20 @@ pub(crate) struct Firing<'a> {
     rule_name: &'a str,
     global_action: Option<usize>,
     merge: Option<(String, ProofId, ProofId)>,
-    result: Option<ProofId>,
+    /// The term the head's last expression evaluates to, and its connector
+    /// when it holds a term the head built.
+    result: Option<(TermId, Option<ProofId>)>,
     plan: &'a HeadPlan,
     /// The position being filled, and how many of its columns are filled.
     open: Option<(HeadRun, usize)>,
     /// The premises the rule body matched, one per body fact.
     body_premises: Vec<ProofId>,
     substitution: IndexMap<String, TermId>,
-    /// The bridges recorded with the row being proved, in the order the head
-    /// interned them, each asked for with the proof of the term being interned.
-    /// The supply runs dry inside the action that wrote the row.
-    bridges: Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'a>,
+    /// The proofs of the rows the head read before writing the row being
+    /// proved, in order. Each is asked for with the proof of the term being
+    /// interned, or with `None` for the row of a global. The supply runs dry
+    /// inside the action that wrote the row.
+    bridges: Box<dyn FnMut(&mut ProofBuilder, Option<ProofId>) -> Option<ProofId> + 'a>,
     walk: HeadWalk,
     /// Where the action being walked began.
     action_start: ActionStart,
@@ -340,7 +348,7 @@ impl<'a> Firing<'a> {
         walk: HeadWalk,
         body_premises: Vec<ProofId>,
         substitution: IndexMap<String, TermId>,
-        bridges: Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'a>,
+        bridges: Box<dyn FnMut(&mut ProofBuilder, Option<ProofId>) -> Option<ProofId> + 'a>,
     ) -> Self {
         Firing {
             rule_name,
@@ -362,7 +370,7 @@ impl<'a> Firing<'a> {
         action: usize,
         plan: &'a HeadPlan,
         walk: HeadWalk,
-        bridges: Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'a>,
+        bridges: Box<dyn FnMut(&mut ProofBuilder, Option<ProofId>) -> Option<ProofId> + 'a>,
     ) -> Self {
         let mut firing = Self::new(
             "global action",
@@ -380,25 +388,21 @@ impl<'a> Firing<'a> {
         self.merge = Some((function, old, new));
     }
 
-    pub(crate) fn result(&mut self, proofs: &mut ProofBuilder) -> Option<ProofId> {
+    /// The term the head's last expression evaluates to, and its connector
+    /// when it holds a term the head built. `None` if the walk does not
+    /// reach that expression.
+    pub(crate) fn result(
+        &mut self,
+        proofs: &mut ProofBuilder,
+    ) -> Option<(TermId, Option<ProofId>)> {
         self.fill(proofs);
         self.result
     }
 
+    /// Give the walk the connector of each of `connectors`' variables, which
+    /// the query bound.
     pub(crate) fn connectors(&mut self, connectors: HashMap<String, ProofId>) {
         self.walk.connectors.extend(connectors);
-    }
-
-    pub(crate) fn binding(&mut self, proofs: &mut ProofBuilder) -> ProofId {
-        self.fill(proofs);
-        let Some(GenericAction::Let(_, var, _)) = self.plan.head.actions.last() else {
-            panic!("a global binding comes from a let action");
-        };
-        if let Some(&connector) = self.walk.connectors.get(&var.name) {
-            return proofs.sym(connector);
-        }
-        let term = self.walk.bindings[&var.name];
-        proofs.fiat(term, term)
     }
 
     /// The walk to hand the next row of this firing. The action the supply ran
@@ -435,30 +439,41 @@ impl<'a> Firing<'a> {
     /// Walk the head as far as this row's bridges reach: to the end of the action
     /// that asks for one past them, which is the action that wrote the row.
     fn fill(&mut self, proofs: &mut ProofBuilder) {
-        let head = &self.plan.head;
-        while !self.dry && self.walk.next_action < head.actions.len() {
+        let plan = self.plan;
+        while !self.dry && self.walk.next_action < plan.actions.len() {
             self.action_start = self.walk.mark();
             let at = self.walk.next_action;
             self.walk.next_action += 1;
-            match &head.actions[at] {
-                GenericAction::Let(_, var, expr) => {
-                    let connector = match (expr, head.construct_into.get(&var.name)) {
-                        (ResolvedExpr::Call(..), Some(into)) => {
-                            self.guest(proofs, expr, &into.target)
-                        }
-                        (ResolvedExpr::Call(..), None) => self.call(proofs, expr),
-                        _ => self.connector(expr),
+            match FlatAction::new(&plan.actions[at]) {
+                FlatAction::Call {
+                    var, call, head, ..
+                } => {
+                    let (term, connector) = if binds_globals(head) {
+                        // The row proves the global's e-class equals the
+                        // term the global is defined as, which is what the
+                        // read stands for.
+                        let Some(row) = self.take_bridge(proofs, None) else {
+                            continue;
+                        };
+                        (proofs.store.get(row).rhs(), Some(proofs.sym(row)))
+                    } else {
+                        let connector = self.call(proofs, call);
+                        (self.eval(proofs, call), connector)
                     };
-                    let term = self.eval(proofs, expr);
-                    self.walk.bindings.insert(var.name.clone(), term);
-                    if let Some(connector) = connector {
-                        self.walk.connectors.insert(var.name.clone(), connector);
+                    match var {
+                        Some(var) => self.bind(&var.name, term, connector),
+                        None => self.result = Some((term, connector)),
                     }
                 }
-                GenericAction::Expr(_, value) => {
-                    self.result = self.connector(value);
+                FlatAction::Alias { var, value } => {
+                    let term = self.eval(proofs, value);
+                    self.bind(&var.name, term, self.connector(value));
                 }
-                GenericAction::Union(_, lhs, rhs) => {
+                FlatAction::Value(value) => {
+                    let term = self.eval(proofs, value);
+                    self.result = Some((term, self.connector(value)));
+                }
+                FlatAction::Union(lhs, rhs) => {
                     let lhs_connector = self.connector(lhs);
                     let rhs_connector = self.connector(rhs);
                     let lhs_term = self.eval(proofs, lhs);
@@ -487,12 +502,25 @@ impl<'a> Firing<'a> {
                         }
                     });
                 }
-                GenericAction::Set(span, func, args, value) => {
+                FlatAction::Into {
+                    call, args, target, ..
+                } => self.into(proofs, call, args, target),
+                FlatAction::Set { head, value, .. } if binds_globals(head) => {
+                    let term = self.eval(proofs, value);
+                    let binding = match self.connector(value) {
+                        Some(connector) => proofs.sym(connector),
+                        None => proofs.fiat(term, term),
+                    };
+                    self.claim(HeadPosition::Bind, |this| {
+                        this.push(HeadProof::Binding, Some(binding));
+                    });
+                }
+                FlatAction::Set { head, args, value } => {
                     let mut steps = self.connectors_of(args);
                     if let Some(connector) = self.connector(value) {
                         steps.push((args.len(), connector));
                     }
-                    let row = set_row_expr(span, func, args, value);
+                    let row = set_row_expr(head, args, value);
                     let row_term = self.eval(proofs, &row);
                     self.claim(HeadPosition::Set, |this| {
                         let own =
@@ -501,13 +529,22 @@ impl<'a> Firing<'a> {
                         this.push(HeadProof::Canonical, Some(canonical));
                     });
                 }
-                GenericAction::Change(_, change, _, _) => {
+                FlatAction::Change { change, .. } => {
                     if matches!(change, Change::Subsume) {
                         self.claim(HeadPosition::Subsume, |_| ());
                     }
                 }
-                GenericAction::Panic(..) => {}
+                FlatAction::Panic => {}
             }
+        }
+    }
+
+    /// Bind `var` to `term`, with its connector when it holds a term the
+    /// head built.
+    fn bind(&mut self, var: &str, term: TermId, connector: Option<ProofId>) {
+        self.walk.bindings.insert(var.to_owned(), term);
+        if let Some(connector) = connector {
+            self.walk.connectors.insert(var.to_owned(), connector);
         }
     }
 
@@ -528,16 +565,16 @@ impl<'a> Firing<'a> {
             .collect()
     }
 
-    /// Walk `call`, a call of a flat head, and answer with its connector when
-    /// it holds a term the head built.
+    /// Walk `call`, a call of a constructor or a primitive, and answer with
+    /// its connector when it holds a term the head built.
     fn call(&mut self, proofs: &mut ProofBuilder, call: &ResolvedExpr) -> Option<ProofId> {
-        let ResolvedExpr::Call(_, _, args) = call else {
-            unreachable!("a flat head binds only calls at a position")
+        let ResolvedExpr::Call(_, head, args) = call else {
+            unreachable!("a position holds a call")
         };
         let steps = self.connectors_of(args);
         let term = self.eval(proofs, call);
-        // A primitive or a global lookup builds nothing itself.
-        let builds = constructor_operand(call).is_some();
+        // A primitive builds nothing itself.
+        let builds = is_constructor(head);
         let position = if builds {
             HeadPosition::Built
         } else {
@@ -562,39 +599,30 @@ impl<'a> Firing<'a> {
         })
     }
 
-    /// Walk a construct-into guest, whose constructor is built into `target`'s
-    /// e-class: the dropped `union`'s edge stands in for the interning row, and
-    /// the guest's view row states that e-class equals the guest's term.
-    fn guest(
+    /// Walk a `union` that builds `call` into `target`'s e-class: its own
+    /// conclusion stands in for an interning row, and the view row it writes
+    /// states that e-class equals the term.
+    fn into(
         &mut self,
         proofs: &mut ProofBuilder,
-        expr: &ResolvedExpr,
-        target: &str,
-    ) -> Option<ProofId> {
-        let (_, args) =
-            constructor_operand(expr).expect("a construct-into guest is a constructor application");
+        call: &ResolvedExpr,
+        args: &[ResolvedExpr],
+        target: &ResolvedExpr,
+    ) {
         let steps = self.connectors_of(args);
-        let term = self.eval(proofs, expr);
-        self.claim(HeadPosition::Guest, |this| {
+        let term = self.eval(proofs, call);
+        let target_term = self.eval(proofs, target);
+        let target_connector = self.connector(target);
+        self.claim(HeadPosition::Into, |this| {
             let own = this.own(proofs, HeadProof::Own, Proposition::new(term, term));
             let to_canonical = proofs.canonicalize(own, steps);
-            let target_term = *this.walk.bindings.get(target).unwrap_or_else(|| {
-                panic!(
-                    "rule {}'s construct-into target {target} is unbound",
-                    this.rule_name
-                )
-            });
             let edge = this.own(
                 proofs,
-                HeadProof::DroppedEdge,
+                HeadProof::IntoEdge,
                 Proposition::new(target_term, term),
             );
-            let target_connector = this.walk.connectors.get(target).copied();
-            let view = proofs.guest_view(edge, to_canonical, target_connector);
-            this.push(HeadProof::GuestView, Some(view));
-            let connector = proofs.connect(to_canonical, view);
-            this.push(HeadProof::Connector, Some(connector));
-            Some(connector)
+            let view = proofs.view_into(edge, to_canonical, target_connector);
+            this.push(HeadProof::IntoView, Some(view));
         })
     }
 
@@ -692,17 +720,19 @@ impl<'a> Firing<'a> {
             return id;
         }
         if let Some(action) = self.global_action {
-            let current = &self.plan.head.actions[self.walk.next_action - 1];
-            let union = match proof {
-                HeadProof::DroppedEdge => {
-                    let GenericAction::Let(_, var, _) = current else {
+            let (run, _) = self.open.expect("a conclusion belongs to a position");
+            // Which operand a union's conclusion states first.
+            let union = match (run.position, proof) {
+                (HeadPosition::Union, HeadProof::Own | HeadProof::EdgeFromLhs) => Some(false),
+                (HeadPosition::Union, HeadProof::EdgeFromRhs) => Some(true),
+                (HeadPosition::Into, HeadProof::IntoEdge) => {
+                    let FlatAction::Into { target_is_lhs, .. } =
+                        FlatAction::new(&self.plan.actions[run.action])
+                    else {
                         unreachable!()
                     };
-                    Some(!self.plan.head.construct_into[&var.name].target_is_lhs)
+                    Some(!target_is_lhs)
                 }
-                HeadProof::EdgeFromLhs => Some(false),
-                HeadProof::EdgeFromRhs => Some(true),
-                HeadProof::Own if matches!(current, GenericAction::Union(..)) => Some(false),
                 _ => None,
             };
             let id = proofs.push_shared_proof(
@@ -746,21 +776,30 @@ impl<'a> Firing<'a> {
         .unwrap_or_else(|err| panic!("rule {}'s head did not replay: {err}", self.rule_name))
     }
 
+    /// The proof of the next row the head read, off the supply, asked for
+    /// with `interned`. `None` once the supply has run dry, which ends the
+    /// walk.
+    fn take_bridge(
+        &mut self,
+        proofs: &mut ProofBuilder,
+        interned: Option<ProofId>,
+    ) -> Option<ProofId> {
+        self.walk.bridges_taken += 1;
+        let bridge = (self.bridges)(proofs, interned);
+        self.dry = bridge.is_none();
+        bridge
+    }
+
     /// The next bridge off the supply: the view-row proof the head recorded for
     /// the term the walk just built, saying which e-class it interned into.
     ///
     /// `None` once the supply has run dry, which ends the walk.
     fn bridge(&mut self, proofs: &mut ProofBuilder, to_canonical: ProofId) -> Option<ProofId> {
         let taken = self.walk.bridges_taken;
-        self.walk.bridges_taken += 1;
-        let Some(bridge) = (self.bridges)(proofs, to_canonical) else {
-            self.dry = true;
-            return None;
-        };
-        // Every proof this read can return — an existing row's, a rebuilt row's, a
-        // construct-into guest view, or a retained canonical view — ends at
-        // the canonical term. A bridge that does not is one aligned to the wrong
-        // term, which would otherwise compose into a proof of the wrong equality.
+        let bridge = self.take_bridge(proofs, Some(to_canonical))?;
+        // Every proof this read can return ends at the canonical term. A
+        // bridge that does not is one aligned to the wrong term, which would
+        // otherwise compose into a proof of the wrong equality.
         assert_eq!(
             proofs.store.get(bridge).rhs(),
             proofs.store.get(to_canonical).rhs(),
@@ -825,11 +864,12 @@ impl ProofBuilder {
         }
     }
 
-    /// A construct-into guest's view-row proof: the target's e-class equals the
-    /// guest's term over its children's representatives. `edge` is the dropped
-    /// `union`'s equality stated `target = guest`, and `target` the target's own
-    /// connector when the head built it too.
-    pub(super) fn guest_view(
+    /// The view row a `union` that builds a term into `target`'s e-class
+    /// writes: that e-class equals the term over its children's
+    /// representatives. `edge` is the union's conclusion stated
+    /// `target = term`, and `target` the target's own connector when the head
+    /// built it too.
+    pub(super) fn view_into(
         &mut self,
         edge: ProofId,
         to_canonical: ProofId,

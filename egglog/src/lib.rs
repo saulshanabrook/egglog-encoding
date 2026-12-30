@@ -110,7 +110,7 @@ use crate::ast::*;
 use crate::congruence::{CongruencePass, CongruenceState};
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
 use crate::proofs::congruence_provenance::ProvenanceRegistry;
-use crate::proofs::flatten::flatten_program;
+use crate::proofs::pipeline::lower;
 use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
@@ -2521,8 +2521,12 @@ impl EGraph {
             }
             // Globals use the same desugaring as native execution, on the
             // source type information.
-            let flattened = flatten_program(per_row_before_proofs.clone());
-            let typechecked_no_globals = self.lower_source_globals(flattened);
+            let source_types = self.proof_state.original_typechecking.as_mut().unwrap();
+            let lowered = lower(
+                per_row_before_proofs.clone(),
+                &mut self.parser.symbol_gen,
+                &mut source_types.type_info.global_tables,
+            );
             let numbered_before = self.proof_state.global_actions_numbered;
             let state = self
                 .congruence_state
@@ -2533,13 +2537,8 @@ impl EGraph {
                 .as_ref()
                 .unwrap()
                 .type_info;
-            let lowered = CongruencePass::lower(
-                &mut self.parser,
-                types,
-                state,
-                typechecked_no_globals,
-                numbered_before,
-            );
+            let lowered =
+                CongruencePass::lower(&mut self.parser, types, state, lowered, numbered_before);
             self.proof_state.global_actions_numbered +=
                 gather_global_actions(&per_row_before_proofs).count();
             let term_encoding_added = if self.proof_state.proofs_enabled {

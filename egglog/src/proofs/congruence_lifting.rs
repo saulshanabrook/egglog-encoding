@@ -1,13 +1,12 @@
 #![doc = include_str!("congruence_lifting.md")]
 
 use super::{
-    flatten::flat_body,
+    flatten::flat::{FlatFact, reads_table},
+    globals::read_variable,
     ground::fail,
+    pipeline::Lowered,
     proof_builder::{ProofBuilder, reflexive_at_lhs, reflexive_at_rhs},
-    proof_checker::{
-        ProofCheckError, eval_expr, eval_merge_expr, gather_global_actions,
-        is_container_side_condition,
-    },
+    proof_checker::{eval_expr, is_container_side_condition},
     proof_format::{Justification, Proof, ProofId, Proposition},
     proof_head::{Firing, HeadPlan, HeadWalk},
     proof_support::{holds_sort, recomputable_premises},
@@ -17,17 +16,14 @@ use super::{
 use crate::{
     ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId, Value,
     ast::{
-        Expr, FunctionSubtype, GenericAction, Literal, ResolvedAction, ResolvedExpr, ResolvedFact,
-        ResolvedFunctionDecl, ResolvedNCommand, ResolvedRule, ResolvedVar,
-        remove_globals::mentioned_globals,
+        Expr, FunctionSubtype, Literal, ResolvedAction, ResolvedExpr, ResolvedFact, ResolvedRule,
     },
-    congruence::{Origin, query::FlatFact},
+    congruence::Origin,
     core::SpecializedPrimitive,
     typechecking::FuncType,
     util::{HEntry, HashMap, IndexMap},
 };
 use std::rc::Rc;
-use std::slice::from_ref;
 
 /// True iff `fact` is a custom-function application fact `(= (f args) v)`, for
 /// which the checker's proof normal form expects a *reflexive* premise proof.
@@ -41,106 +37,35 @@ fn is_custom_func_fact(fact: &ResolvedFact) -> bool {
     matches!(call, ResolvedCall::Func(ft) if ft.subtype == FunctionSubtype::Custom)
 }
 
-/// Evaluate top-level let definitions in declaration order.
-pub(in crate::proofs) fn global_bindings(
-    program: &[ResolvedNCommand],
-    dag: &mut TermDag,
-) -> Result<HashMap<String, TermId>, ProofCheckError> {
-    let mut bindings = HashMap::default();
-    for command in program {
-        if let ResolvedNCommand::CoreAction(GenericAction::Let(_, var, expr)) = command {
-            let term = eval_expr("global_action", expr, dag, &bindings)?;
-            bindings.insert(var.name.clone(), term);
-        }
-    }
-    Ok(bindings)
-}
-
-/// The rows a head's actions looked up, which replaying the head needs.
-#[derive(Default)]
-struct HeadEvidence {
-    /// The view row each interned term found, in the order the head builds
-    /// the terms.
-    bridges: Vec<ProofId>,
-    /// The row binding each global the head reads, by the global's name.
-    globals: Vec<(String, ProofId)>,
-}
-
-impl HeadEvidence {
-    /// A supply of the bridges after the first `taken`, for [`Firing::new`].
-    fn bridges_after<'e>(
-        &'e self,
-        taken: usize,
-    ) -> Box<dyn FnMut(&mut ProofBuilder, ProofId) -> Option<ProofId> + 'e> {
-        let mut rest = self.bridges.iter().copied().skip(taken);
-        Box::new(move |_, _| rest.next())
-    }
-
-    /// Each global's connector, from its term as written to the row binding it.
-    fn connectors(&self, proofs: &mut ProofBuilder) -> HashMap<String, ProofId> {
-        self.globals
-            .iter()
-            .map(|(name, proof)| (name.clone(), proofs.sym(*proof)))
-            .collect()
-    }
-}
-
-/// A rule's body after flattening, and which of its facts need no premise
-/// (see [`recomputable_premises`]).
-struct FlatBody {
-    facts: Vec<ResolvedFact>,
-    /// Each of `facts` in the flat form congruence lowering emits.
-    query: Vec<FlatFact>,
+/// A rule as congruence lowering took it, and which facts of its query need
+/// no premise (see [`recomputable_premises`]).
+struct Body {
+    rule: Rc<ResolvedRule>,
     recomputable: Vec<bool>,
-    /// The globals the rule mentions, in the order its lowered query reads
-    /// them (see [`mentioned_globals`]).
-    globals: Vec<ResolvedVar>,
 }
 
-/// The rules of `program` by name.
-pub(super) fn rules_by_name(program: &[ResolvedNCommand]) -> HashMap<&str, &ResolvedRule> {
-    let mut rules = HashMap::default();
-    for command in program {
-        if let ResolvedNCommand::NormRule { rule } = command {
-            rules.entry(rule.name.as_str()).or_insert(rule);
-        }
-    }
-    rules
-}
-
-/// Lift derivations of a lowered program to proofs about `source` with its
-/// queries flattened. `source` is the program before flattening, global
-/// lowering, and congruence lowering.
+/// Lift derivations of a lowered program to proofs about `source`, the
+/// program congruence lowering took.
 ///
 /// `lists` are the lowered program's recorded action lists, `origins` says
-/// what a firing of each means, `globals` gives the term `source` binds each
-/// global to, and `graph` ran the lowered program. Returns the proof of each
-/// derivation, in order.
+/// what a firing of each means, and `graph` ran the lowered program. Returns
+/// the proof of each derivation, in order. A rule step binds the variable of
+/// each fact that reads a global to the term the global is defined as.
 pub(super) fn lift(
     graph: &EGraph,
-    source: &[ResolvedNCommand],
+    source: &Lowered,
     lists: &[ActionList],
     origins: &[Option<Origin>],
-    globals: &HashMap<String, TermId>,
     derivations: &Derivations,
     proofs: &mut ProofBuilder,
 ) -> Result<Vec<ProofId>, Error> {
     let mut lifter = Lifter {
         graph,
+        source,
         lists,
         origins,
-        globals,
         derivations,
         lifted: Vec::with_capacity(derivations.nodes.len()),
-        rules: rules_by_name(source),
-        functions: source
-            .iter()
-            .filter_map(|command| match command {
-                ResolvedNCommand::Function(function) => Some((function.name.as_str(), function)),
-                _ => None,
-            })
-            .collect(),
-        actions: gather_global_actions(source).collect(),
         plans: HashMap::default(),
         bodies: HashMap::default(),
         walks: HashMap::default(),
@@ -154,19 +79,15 @@ pub(super) fn lift(
 
 struct Lifter<'a> {
     graph: &'a EGraph,
+    source: &'a Lowered<'a>,
     lists: &'a [ActionList],
     origins: &'a [Option<Origin>],
-    globals: &'a HashMap<String, TermId>,
     derivations: &'a Derivations,
     /// The proof of each derivation lifted so far.
     lifted: Vec<ProofId>,
-    rules: HashMap<&'a str, &'a ResolvedRule>,
-    functions: HashMap<&'a str, &'a ResolvedFunctionDecl>,
-    actions: Vec<&'a ResolvedAction>,
-    /// The plan of the source head each action list lowers, by the list's
-    /// number.
+    /// The plan of the head each action list lowers, by the list's number.
     plans: HashMap<usize, Rc<HeadPlan>>,
-    bodies: HashMap<&'a str, Rc<FlatBody>>,
+    bodies: HashMap<&'a str, Rc<Body>>,
     /// The furthest replay of each firing so far, by the firing's ID.
     walks: HashMap<Value, HeadWalk>,
 }
@@ -189,9 +110,9 @@ impl<'a> Lifter<'a> {
             }
             Origin::ParentCollision => self.collision(proofs, node, true),
             Origin::ViewCollision => self.collision(proofs, node, false),
-            Origin::Merge(function) => self.merge(proofs, node, list, function),
+            Origin::Merge(function) => self.merge(proofs, node, function),
             Origin::Rule(name) => self.rule(proofs, node, list, name),
-            Origin::Action(action) => self.action(proofs, node, list, *action),
+            Origin::Action(action) => self.action(proofs, node, *action),
         }
     }
 
@@ -301,56 +222,42 @@ impl<'a> Lifter<'a> {
         &mut self,
         proofs: &mut ProofBuilder,
         node: &Derivation,
-        list: &ActionList,
         function: &String,
     ) -> Result<ProofId, Error> {
-        let globals = self.globals;
-        let expression = &self
-            .functions
-            .get(function.as_str())
-            .and_then(|function| function.merge.as_ref())
-            .ok_or_else(|| fail(format!("no source merge for {function}")))?
-            .result;
-        let plan = self.plan(
-            node.list,
-            &[ResolvedAction::Expr(expression.span(), expression.clone())],
-        );
+        let merge = self.source.merge(function);
+        let merge = merge.ok_or_else(|| fail(format!("no source merge for {function}")))?;
+        let plan = self.plan(node.list, || {
+            let result = ResolvedAction::Expr(merge.result.span(), merge.result.clone());
+            merge.actions.iter().cloned().chain([result]).collect()
+        });
         // The merge expression wrote the row unless it is the function's own.
         let column = if self.table(node) == function {
             None
         } else {
             Some(column(&plan, node)?)
         };
-        let evidence = self.evidence(node, list, 2)?;
         let [old, new] = self.two_premises(node)?;
         let old = reflexive_at_rhs(proofs, old);
         let new = reflexive_at_rhs(proofs, new);
         let (head, mut inputs, old_value, new_value) = merge_premise_view(proofs, old, new);
-        let mut bindings = globals.clone();
-        bindings.insert("old".into(), old_value);
-        bindings.insert("new".into(), new_value);
+        let bindings = [("old".to_owned(), old_value), ("new".to_owned(), new_value)];
         let mut firing = Firing::new(
             function,
             &plan,
-            HeadWalk::new(bindings),
+            HeadWalk::new(bindings.into_iter().collect()),
             Vec::new(),
             IndexMap::default(),
-            evidence.bridges_after(0),
+            self.bridges(node, 2, 0),
         );
         firing.merge(function.clone(), old, new);
-        firing.connectors(evidence.connectors(proofs));
         if let Some(column) = column {
             return Ok(firing.column(proofs, column));
         }
-        let connector = firing.result(proofs);
-        let (value, _) = eval_merge_expr(
-            &mut proofs.store.term_dag,
-            expression,
-            globals,
-            old_value,
-            new_value,
-        )
-        .expect("a supported merge has a source interpretation");
+        let (value, connector) = firing.result(proofs).ok_or_else(|| {
+            fail(format!(
+                "the merge of {function} read rows it did not record"
+            ))
+        })?;
         let output = inputs.len();
         inputs.push(value);
         let term = proofs.store.term_dag.app(head, inputs);
@@ -374,40 +281,20 @@ impl<'a> Lifter<'a> {
         proofs: &mut ProofBuilder,
         node: &Derivation,
         list: &ActionList,
-        name: &str,
+        name: &'a str,
     ) -> Result<ProofId, Error> {
-        let globals = self.globals;
-        let rule = self
-            .rules
-            .get(name)
-            .copied()
-            .ok_or_else(|| fail(format!("no source rule {name}")))?;
-        let plan = self.plan(node.list, &rule.head.0);
+        let body = self.body(name)?;
+        let plan = self.plan(node.list, || body.rule.head.0.clone());
         let column = column(&plan, node)?;
-        let flat = self.flat_body(rule);
-        let matched = self.matched(proofs, rule, &flat, node, list)?;
-        let (premises, substitution) = rule_premises(proofs, rule, &flat, &matched)?;
-        let evidence = self.evidence(node, list, list.matches)?;
-
+        let (matched, connectors) = self.matched(proofs, &body, node, list)?;
+        let (premises, substitution) = rule_premises(proofs, &body, &matched)?;
         let walk = self.walk(node, || {
-            // Keep only the globals this head reads, rather than copying
-            // every program global into every firing.
-            let mut bindings = HashMap::default();
-            rule.head.visit_vars(&mut |_, var| {
-                if let Some(&term) = globals.get(&var.name) {
-                    bindings.insert(var.name.clone(), term);
-                }
-            });
-            bindings.extend(substitution.iter().map(|(var, term)| (var.clone(), *term)));
-            bindings
+            let bindings = substitution.iter();
+            bindings.map(|(var, term)| (var.clone(), *term)).collect()
         });
-        // A global's value is in every substitution, so recording it in the
-        // proof would only repeat the program.
-        let mut recorded = substitution;
-        recorded.retain(|var, _term| !globals.contains_key(var));
-        let bridges = evidence.bridges_after(walk.bridges_taken());
-        let mut firing = Firing::new(&rule.name, &plan, walk, premises, recorded, bridges);
-        firing.connectors(evidence.connectors(proofs));
+        let bridges = self.bridges(node, list.matches, walk.bridges_taken());
+        let mut firing = Firing::new(name, &plan, walk, premises, substitution, bridges);
+        firing.connectors(connectors);
         let proof = firing.column(proofs, column);
         self.walks.insert(node.firing, firing.into_walk());
         Ok(proof)
@@ -418,39 +305,16 @@ impl<'a> Lifter<'a> {
         &mut self,
         proofs: &mut ProofBuilder,
         node: &Derivation,
-        list: &ActionList,
         action: usize,
     ) -> Result<ProofId, Error> {
-        let globals = self.globals;
-        let source = self
-            .actions
-            .get(action)
-            .copied()
-            .ok_or_else(|| fail(format!("no source action {action}")))?;
-        let plan = self.plan(node.list, from_ref(source));
-        // A row of a global's table holds the value the action binds.
-        let column = if self.graph.functions[self.table(node)].decl.role.is_global() {
-            None
-        } else {
-            Some(column(&plan, node)?)
-        };
-        let evidence = self.evidence(node, list, 0)?;
-        let walk = self.walk(node, || {
-            let mut bindings = HashMap::default();
-            source.visit_vars(&mut |_, var| {
-                if let Some(&term) = globals.get(&var.name) {
-                    bindings.insert(var.name.clone(), term);
-                }
-            });
-            bindings
-        });
-        let bridges = evidence.bridges_after(walk.bridges_taken());
+        let actions = self.source.action(action);
+        let actions = actions.ok_or_else(|| fail(format!("no source action {action}")))?;
+        let plan = self.plan(node.list, || actions.0.clone());
+        let column = column(&plan, node)?;
+        let walk = self.walk(node, HashMap::default);
+        let bridges = self.bridges(node, 0, walk.bridges_taken());
         let mut firing = Firing::global(action, &plan, walk, bridges);
-        firing.connectors(evidence.connectors(proofs));
-        let proof = match column {
-            Some(column) => firing.column(proofs, column),
-            None => firing.binding(proofs),
-        };
+        let proof = firing.column(proofs, column);
         self.walks.insert(node.firing, firing.into_walk());
         Ok(proof)
     }
@@ -466,69 +330,39 @@ impl<'a> Lifter<'a> {
         carried.unwrap_or_else(|| HeadWalk::new(seed()))
     }
 
-    /// The plan of `actions`, the source head the action list `list` lowers.
-    fn plan(&mut self, list: usize, actions: &[ResolvedAction]) -> Rc<HeadPlan> {
-        if let Some(plan) = self.plans.get(&list) {
-            return plan.clone();
-        }
-        let plan = Rc::new(HeadPlan::new(actions));
-        self.plans.insert(list, plan.clone());
-        plan
-    }
-
-    fn flat_body(&mut self, rule: &'a ResolvedRule) -> Rc<FlatBody> {
-        let globals = self.globals;
-        self.bodies
-            .entry(rule.name.as_str())
-            .or_insert_with(|| {
-                let facts = flat_body(rule);
-                // These names occur in no proof.
-                let mut generated = 0usize;
-                let mut fresh = || {
-                    generated += 1;
-                    format!("@query-{generated}")
-                };
-                let query = facts.iter().map(|fact| FlatFact::new(fact, &mut fresh));
-                let query = query.collect();
-                let recomputable = recomputable_premises(&facts, &|var| globals.contains_key(var));
-                let globals = mentioned_globals(&facts, &rule.head);
-                Rc::new(FlatBody {
-                    facts,
-                    query,
-                    recomputable,
-                    globals,
-                })
-            })
+    /// The plan of the head the action list `list` lowers, which `actions`
+    /// gives.
+    fn plan(&mut self, list: usize, actions: impl FnOnce() -> Vec<ResolvedAction>) -> Rc<HeadPlan> {
+        let plan = self.plans.entry(list);
+        plan.or_insert_with(|| Rc::new(HeadPlan::new(actions())))
             .clone()
     }
 
-    /// The global bindings a firing read, and its other premises from
-    /// position `count` on.
-    fn evidence(
+    fn body(&mut self, name: &'a str) -> Result<Rc<Body>, Error> {
+        if let Some(body) = self.bodies.get(name) {
+            return Ok(body.clone());
+        }
+        let rule = self.source.rule(name);
+        let rule = rule.ok_or_else(|| fail(format!("no source rule {name}")))?;
+        let recomputable = recomputable_premises(&rule.body);
+        let body = Rc::new(Body { rule, recomputable });
+        self.bodies.insert(name, body.clone());
+        Ok(body)
+    }
+
+    /// A supply of the proofs of the rows a firing's actions looked up, for
+    /// [`Firing::new`]. The firing's query matched `matches` rows, and an
+    /// earlier walk took the first `taken` lookups.
+    fn bridges(
         &self,
         node: &Derivation,
-        list: &ActionList,
-        count: usize,
-    ) -> Result<HeadEvidence, Error> {
-        let mut evidence = HeadEvidence::default();
-        for (index, premise) in node.premises.iter().enumerate() {
-            let Some(premise) = premise else {
-                continue;
-            };
-            let proof = self.lifted[premise.0];
-            let read = list.reads.get(index).filter(|_| index < node.reads);
-            if let Some(read) = read
-                && self.graph.functions[&read.table].decl.role.is_global()
-            {
-                let Some(Expr::Lit(_, Literal::String(name))) = read.row.first() else {
-                    return Err(fail("a global is read by a computed name"));
-                };
-                evidence.globals.push((name.clone(), proof));
-            } else if index >= count {
-                evidence.bridges.push(proof);
-            }
-        }
-        Ok(evidence)
+        matches: usize,
+        taken: usize,
+    ) -> Box<dyn FnMut(&mut ProofBuilder, Option<ProofId>) -> Option<ProofId>> {
+        let lookups = node.premises[matches..node.reads].iter().flatten();
+        let rest: Vec<ProofId> = lookups.skip(taken).map(|id| self.lifted[id.0]).collect();
+        let mut rest = rest.into_iter();
+        Box::new(move |_, _| rest.next())
     }
 
     /// The plain value a firing matched in `column`, as a term that needs no
@@ -564,73 +398,65 @@ impl<'a> Lifter<'a> {
         Some(proofs.fiat(term, term))
     }
 
-    /// The proof of each fact of `flat`, `rule`'s flat body, that lifting
-    /// does not recompute, from the rows a firing matched.
+    /// The proof of each fact of `body`'s query that lifting does not
+    /// recompute, from the rows a firing matched, and the connector of each
+    /// variable bound to a global's e-class: from the term the global is
+    /// defined as to that e-class.
     ///
-    /// The lowered rule matches the row binding each of `flat`'s globals, then
-    /// the row of each function call of `flat.query`, in order.
+    /// The lowered rule matches the row of each fact that reads a table, in
+    /// order.
     fn matched(
         &mut self,
         proofs: &mut ProofBuilder,
-        rule: &ResolvedRule,
-        flat: &FlatBody,
+        body: &Body,
         node: &Derivation,
         list: &ActionList,
-    ) -> Result<Vec<ProofId>, Error> {
+    ) -> Result<(Vec<ProofId>, HashMap<String, ProofId>), Error> {
+        let rule = &*body.rule;
         let mut matching = Matching::default();
+        // The proof of the row each fact matched, if it reads a table.
+        let mut rows = Vec::with_capacity(rule.body.len());
         let mut consumed = 0;
-        // The next row the firing matched, and its proof.
-        let mut next_row = |lifted: &[ProofId]| {
+        for fact in &rule.body {
+            let FlatFact::Read {
+                head: ResolvedCall::Func(function),
+                args,
+                output,
+            } = FlatFact::new(fact, reads_table)
+            else {
+                rows.push(None);
+                continue;
+            };
             let row = &list.reads[consumed];
             let proof = node.premises[consumed]
-                .map(|premise| lifted[premise.0])
+                .map(|premise| self.lifted[premise.0])
                 .ok_or_else(|| fail("a matched row has no derivation"))?;
             consumed += 1;
-            Ok::<_, Error>((row, proof))
-        };
-        for global in &flat.globals {
-            let (row, proof) = next_row(&self.lifted)?;
-            if !self.graph.functions[&row.table].decl.role.is_global() {
-                return Err(fail(format!(
-                    "rule {} does not read {} where expected",
-                    rule.name, global.name
-                )));
-            }
-            let value =
-                self.value_witness(proofs, node, list, row.row.last().unwrap(), &global.sort);
-            if value.is_none() {
-                matching.globals.insert(global.name.as_str(), proof);
-            }
-            // The row proves the global's class equals its definition, the
-            // term the rule's facts mean by it.
-            let anchor = value.unwrap_or(proof);
-            matching.anchors.insert(global.name.as_str(), anchor);
-        }
-        for fact in &flat.query {
-            for (bound, call) in &fact.calls {
-                let ResolvedExpr::Call(_, ResolvedCall::Func(function), operands) = call else {
+            // A table of globals is named afresh each time a program is
+            // lowered.
+            assert!(function.role.is_global() || row.table == function.name);
+            rows.push(Some(proof));
+            let columns = args.iter().map(Some).chain([output]);
+            let sorts = function.input.iter().chain(&function.outputs);
+            for (index, (column, sort)) in columns.zip(sorts).enumerate() {
+                let Some(ResolvedExpr::Var(_, column)) = column else {
                     continue;
                 };
-                let (row, proof) = next_row(&self.lifted)?;
-                assert_eq!(row.table, function.name);
-                matching.rows.insert(bound.name.as_str(), proof);
-                // The row's columns hold the call's operands, then what the
-                // fact equates the call with unless that matched a row too.
-                let output = fact
-                    .equated(bound)
-                    .filter(|output| !matches_row(fact, output));
-                let columns = operands.iter().map(Some).chain([output]);
-                let sorts = function.input.iter().chain(&function.outputs);
-                for (index, (column, sort)) in columns.zip(sorts).enumerate() {
-                    if let Some(ResolvedExpr::Var(_, column)) = column
-                        && let HEntry::Vacant(anchor) = matching.anchors.entry(column.name.as_str())
-                    {
-                        let witness = self.value_witness(proofs, node, list, &row.row[index], sort);
-                        anchor.insert(
-                            witness.unwrap_or_else(|| column_proof(proofs, function, proof, index)),
-                        );
+                let name = column.name.as_str();
+                let HEntry::Vacant(anchor) = matching.anchors.entry(name) else {
+                    continue;
+                };
+                let witness = self.value_witness(proofs, node, list, &row.row[index], sort);
+                anchor.insert(match witness {
+                    Some(witness) => witness,
+                    // The row proves the global's e-class equals the term the
+                    // global is defined as, which the variable stands for.
+                    None if function.role.is_global() => {
+                        matching.globals.insert(name, proof);
+                        proof
                     }
-                }
+                    None => column_proof(proofs, function, proof, index),
+                });
             }
         }
         debug_assert_eq!(consumed, list.matches);
@@ -639,50 +465,48 @@ impl<'a> Lifter<'a> {
         let mut spread = true;
         while spread {
             spread = false;
-            for fact in &flat.query {
+            for fact in &rule.body {
                 let ResolvedFact::Eq(_, ResolvedExpr::Var(_, left), ResolvedExpr::Var(_, right)) =
-                    &fact.fact
+                    fact
                 else {
                     continue;
                 };
                 let (left, right) = (left.name.as_str(), right.name.as_str());
-                if matching.rows.contains_key(left) || matching.rows.contains_key(right) {
-                    continue;
-                }
                 let anchored = |name| matching.anchors.contains_key(name);
                 let (from, to) = match (anchored(left), anchored(right)) {
                     (true, false) => (left, right),
                     (false, true) => (right, left),
                     _ => continue,
                 };
-                // A global's own anchor ends at its definition; anything equal
-                // to the global is the global's class, whose term its row
-                // proof starts at.
-                let mut proof = matching.anchors[from];
-                if matching.globals.contains_key(from) {
-                    proof = reflexive_at_lhs(proofs, proof);
-                }
+                let proof = matching
+                    .held(proofs, from)
+                    .expect("the variable has an anchor");
                 matching.anchors.insert(to, proof);
                 spread = true;
             }
         }
         let mut result = Vec::new();
-        let facts = flat.facts.iter().zip(&flat.query).zip(&flat.recomputable);
-        for ((source, fact), &recomputable) in facts {
+        let facts = rule.body.iter().zip(rows).zip(&body.recomputable);
+        for ((fact, row), &recomputable) in facts {
             if recomputable {
                 continue;
             }
-            if is_container_side_condition(source) {
+            if is_container_side_condition(fact) {
                 result.push(proofs.side_condition());
                 continue;
             }
-            let query = &flat.query;
-            let proof = match (source, &fact.fact) {
-                (
-                    ResolvedFact::Eq(_, ResolvedExpr::Call(_, _, args), _),
-                    ResolvedFact::Eq(_, call, value),
-                ) if is_custom_func_fact(source) => {
-                    let mut row = matching.side(proofs, rule, query, fact, call)?;
+            if let Some(bound) = read_variable(fact) {
+                // The fact binds its variable to a global's row, which holds
+                // the term the variable stands for.
+                let held = proofs.store.get(matching.anchors[bound]).rhs();
+                result.push(global_row(proofs, fact, held));
+                continue;
+            }
+            let proof = match fact {
+                ResolvedFact::Eq(_, call @ ResolvedExpr::Call(_, _, args), value)
+                    if is_custom_func_fact(fact) =>
+                {
+                    let mut row = matching.side(proofs, rule, row, call, None)?;
                     if let ResolvedExpr::Var(_, value) = value
                         && let Some(&global) = matching.globals.get(value.name.as_str())
                     {
@@ -690,120 +514,131 @@ impl<'a> Lifter<'a> {
                     }
                     row
                 }
-                (_, ResolvedFact::Eq(_, lhs, rhs)) => {
-                    let lhs = matching.side(proofs, rule, query, fact, lhs)?;
-                    let rhs = matching.side(proofs, rule, query, fact, rhs)?;
-                    let back = proofs.sym(lhs);
-                    proofs.trans(back, rhs)
+                ResolvedFact::Eq(_, lhs, rhs) => {
+                    let from = matching.side(proofs, rule, row, lhs, Some(rhs))?;
+                    let to = matching.side(proofs, rule, row, rhs, Some(lhs))?;
+                    let back = proofs.sym(from);
+                    proofs.trans(back, to)
                 }
-                (_, ResolvedFact::Fact(expr)) => matching.side(proofs, rule, query, fact, expr)?,
+                ResolvedFact::Fact(expr) => matching.side(proofs, rule, row, expr, None)?,
             };
             result.push(proof);
         }
-        Ok(result)
+        let connectors = matching.globals.iter();
+        let connectors = connectors
+            .map(|(name, row)| ((*name).to_owned(), proofs.sym(*row)))
+            .collect();
+        Ok((result, connectors))
     }
 }
 
-/// What the rows a firing matched prove about its rule's flat query.
+/// What the rows a firing matched prove about its rule's query.
 #[derive(Default)]
 struct Matching<'a> {
-    /// The row each function call matched, by the variable bound to the call.
-    rows: HashMap<&'a str, ProofId>,
-    /// A proof ending at the term of each other variable, by its name.
+    /// A proof ending at the term each variable stands for, by its name, for
+    /// the variables matched rows hold and those facts equate with them.
     anchors: HashMap<&'a str, ProofId>,
-    /// The row binding each global whose value is not a plain base value, by
-    /// the global's name. It proves the global's class equals its definition.
+    /// The same for each variable a literal or a primitive computes.
+    computed: HashMap<&'a str, ProofId>,
+    /// The row binding each variable that holds a global's e-class, by the
+    /// variable's name. It proves the e-class equals the term the global is
+    /// defined as.
     globals: HashMap<&'a str, ProofId>,
     /// The variables whose anchors are being computed.
     computing: Vec<&'a str>,
 }
 
 impl<'a> Matching<'a> {
-    /// A proof ending at the term `side` matched. `side` is a side of `fact`,
-    /// one of `rule`'s flat `query`, or an operand of one of its calls.
+    /// A proof ending at the term of the value `name` holds, if a matched row
+    /// holds `name` or a fact equates it with a variable one holds.
+    fn held(&self, proofs: &mut ProofBuilder, name: &str) -> Option<ProofId> {
+        let anchor = *self.anchors.get(name)?;
+        // A global's own anchor ends at its definition; anything equal to
+        // the global is the global's class, whose term its row proof starts
+        // at.
+        Some(if self.globals.contains_key(name) {
+            reflexive_at_lhs(proofs, anchor)
+        } else {
+            anchor
+        })
+    }
+
+    /// A proof ending at the term `side` matched. `side` is a side of a fact
+    /// of `rule`'s query, `row` proves the row the fact matched, if it reads
+    /// a table, and `equated` is the fact's other side, if it has one.
     fn side(
         &mut self,
         proofs: &mut ProofBuilder,
-        rule: &ResolvedRule,
-        query: &'a [FlatFact],
-        fact: &'a FlatFact,
+        rule: &'a ResolvedRule,
+        row: Option<ProofId>,
         side: &'a ResolvedExpr,
+        equated: Option<&'a ResolvedExpr>,
     ) -> Result<ProofId, Error> {
-        let var = match side {
+        let call = match side {
             ResolvedExpr::Lit(_, value) => {
                 let term = proofs.store.term_dag.lit(value.clone());
                 return Ok(proofs.fiat(term, term));
             }
-            ResolvedExpr::Var(_, var) => var,
-            ResolvedExpr::Call(..) => unreachable!("a flat fact applies calls to no calls"),
+            ResolvedExpr::Var(_, var) => return self.variable(proofs, rule, var.name.as_str()),
+            ResolvedExpr::Call(_, head, args) => (head, args),
         };
-        let (primitive, operands) = match fact.call(side) {
-            None => return self.variable(proofs, rule, query, var),
-            Some(ResolvedExpr::Call(_, ResolvedCall::Func(_), operands)) => {
-                let mut proof = self.rows[var.name.as_str()];
+        let (primitive, args) = match call {
+            (ResolvedCall::Func(_), args) => {
+                let mut proof = row.expect("a fact that reads a table matched a row");
                 // The row holds a global's class; the fact means its definition.
-                for (index, operand) in operands.iter().enumerate() {
-                    if let ResolvedExpr::Var(_, operand) = operand
-                        && let Some(&global) = self.globals.get(operand.name.as_str())
+                for (index, arg) in args.iter().enumerate() {
+                    if let ResolvedExpr::Var(_, arg) = arg
+                        && let Some(&global) = self.globals.get(arg.name.as_str())
                     {
                         proof = proofs.congr(proof, index, global);
                     }
                 }
                 return Ok(proof);
             }
-            Some(ResolvedExpr::Call(_, ResolvedCall::Primitive(primitive), operands)) => {
-                (primitive, operands)
-            }
-            Some(_) => return Err(fail("tuple source premise")),
+            (ResolvedCall::Primitive(primitive), args) => (primitive, args),
+            (ResolvedCall::Values(_), _) => return Err(fail("tuple source premise")),
         };
-        if let Some(&anchor) = self.anchors.get(var.name.as_str()) {
-            return Ok(anchor);
+        // A variable a row holds already stands for the value.
+        if let Some(ResolvedExpr::Var(_, equated)) = equated
+            && let Some(held) = self.held(proofs, &equated.name)
+        {
+            return Ok(held);
         }
         if primitive.output().name() == "Unit" {
             let term = proofs.store.term_dag.lit(Literal::Unit);
             return Ok(proofs.fiat(term, term));
         }
-        let arguments = operands
+        let arguments = args
             .iter()
-            .map(|operand| self.side(proofs, rule, query, fact, operand))
+            .map(|arg| self.side(proofs, rule, None, arg, None))
             .collect::<Result<Vec<_>, _>>()?;
         applied(proofs, rule, primitive, &arguments)
     }
 
-    /// A proof ending at the term of `var`, a variable of `rule`'s flat
-    /// `query` that no call is bound to.
+    /// A proof ending at the term the variable `name` of `rule`'s query
+    /// stands for.
     fn variable(
         &mut self,
         proofs: &mut ProofBuilder,
-        rule: &ResolvedRule,
-        query: &'a [FlatFact],
-        var: &'a ResolvedVar,
+        rule: &'a ResolvedRule,
+        name: &'a str,
     ) -> Result<ProofId, Error> {
-        let name = var.name.as_str();
-        if let Some(&anchor) = self.anchors.get(name) {
+        let anchor = self.anchors.get(name).or_else(|| self.computed.get(name));
+        if let Some(&anchor) = anchor {
             return Ok(anchor);
         }
         // No row holds the variable. A fact that equates it with a literal or
         // a primitive computes it.
         if !self.computing.contains(&name) {
             self.computing.push(name);
-            let computed = query.iter().find_map(|fact| {
-                let value = fact.equated(var)?;
-                let computes = match fact.call(value) {
-                    None => matches!(value, ResolvedExpr::Lit(..)),
-                    Some(call) => {
-                        matches!(call, ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _))
-                    }
-                };
-                if !computes {
-                    return None;
-                }
-                self.side(proofs, rule, query, fact, value).ok()
+            let computed = rule.body.iter().find_map(|fact| {
+                let value = computed_from(fact, name)?;
+                self.side(proofs, rule, None, value, None).ok()
             });
             self.computing.pop();
             if let Some(value) = computed {
                 let anchor = reflexive_at_lhs(proofs, value);
-                self.anchors.insert(name, anchor);
+                self.computed.insert(name, anchor);
                 return Ok(anchor);
             }
         }
@@ -811,13 +646,42 @@ impl<'a> Matching<'a> {
     }
 }
 
-/// Whether `operand` is bound to a function call of `fact`, which matched a
-/// row.
-fn matches_row(fact: &FlatFact, operand: &ResolvedExpr) -> bool {
-    matches!(
-        fact.call(operand),
-        Some(ResolvedExpr::Call(_, ResolvedCall::Func(_), _))
-    )
+/// The premise of `fact`, which reads the row of a global holding `held`:
+/// the row itself, which the program after global lowering sets.
+fn global_row(proofs: &mut ProofBuilder, fact: &ResolvedFact, held: TermId) -> ProofId {
+    let ResolvedFact::Eq(_, ResolvedExpr::Call(_, table, key), _) = fact else {
+        unreachable!("a fact reads a global by calling its table")
+    };
+    let [ResolvedExpr::Lit(_, name)] = key.as_slice() else {
+        unreachable!("a global's row is keyed by its name")
+    };
+    let name = proofs.store.term_dag.lit(name.clone());
+    let row = proofs
+        .store
+        .term_dag
+        .app(table.name().into(), vec![name, held]);
+    proofs.fiat(row, row)
+}
+
+/// The literal or primitive call `fact` equates the variable `name` with, if
+/// it does.
+fn computed_from<'a>(fact: &'a ResolvedFact, name: &str) -> Option<&'a ResolvedExpr> {
+    let ResolvedFact::Eq(_, lhs, rhs) = fact else {
+        return None;
+    };
+    let named = |side: &ResolvedExpr| matches!(side, ResolvedExpr::Var(_, var) if var.name == name);
+    let value = if named(lhs) {
+        rhs
+    } else if named(rhs) {
+        lhs
+    } else {
+        return None;
+    };
+    let computes = matches!(
+        value,
+        ResolvedExpr::Lit(..) | ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _)
+    );
+    computes.then_some(value)
 }
 
 /// A proof ending at the term in column `index` of the row `proof` proves
@@ -972,23 +836,23 @@ fn recomputed_premise(
     proofs.fiat(lhs, rhs)
 }
 
-/// A firing's premise per fact of `flat`, `rule`'s flat body, and the
-/// substitution they fix. Substitution entries come out in the order the
-/// variables first occur in that body.
+/// A firing's premise per fact of `body`'s query, and the substitution they
+/// fix. Substitution entries come out in the order the variables first occur
+/// in that query.
 ///
 /// `matched` holds the premises of the facts that are not recomputable, in
-/// body order. A recomputable fact's premise is rebuilt by evaluating the
+/// query order. A recomputable fact's premise is rebuilt by evaluating the
 /// fact against the bindings the earlier facts gave.
 fn rule_premises(
     proofs: &mut ProofBuilder,
-    rule: &ResolvedRule,
-    flat: &FlatBody,
+    body: &Body,
     matched: &[ProofId],
 ) -> Result<(Vec<ProofId>, IndexMap<String, TermId>), Error> {
+    let rule = &body.rule;
     let mut matched = matched.iter();
     let mut substitution = IndexMap::default();
-    let mut premises = Vec::with_capacity(flat.facts.len());
-    for (fact, &recomputable) in flat.facts.iter().zip(&flat.recomputable) {
+    let mut premises = Vec::with_capacity(rule.body.len());
+    for (fact, &recomputable) in rule.body.iter().zip(&body.recomputable) {
         let premise = if recomputable {
             recomputed_premise(proofs, &rule.name, fact, &substitution)
         } else {

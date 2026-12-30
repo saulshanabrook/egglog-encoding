@@ -4,6 +4,7 @@ use crate::ast::{
     Action, Command, Expr, Fact, FunctionRole, GenericActions, GenericMerge, Literal, Parser,
     RuleEvalMode, Schema, TablePrimitives,
 };
+use crate::proofs::flatten::flat::FlatFact;
 use crate::span;
 use crate::util::{FreshGen, HashMap, HashSet, SymbolGen};
 use std::mem::take;
@@ -262,48 +263,52 @@ impl Instrument<'_> {
         }
     }
 
-    /// Bind the evidence of each row `facts` match, and note the variables
-    /// holding plain data.
+    /// Bind the evidence of each row the flat `facts` match, and note the
+    /// variables holding plain data.
     fn query(&mut self, facts: &mut Vec<Fact>, context: &mut Context) {
         let mut trace_facts = Vec::new();
         for fact in facts.iter_mut() {
-            if let Fact::Eq(_, _, Expr::Call(_, name, args)) = &*fact
-                && let Some(reader) = self.state.trace_readers.get(name).cloned()
-            {
+            let state = &self.state;
+            let reads = |head: &String| {
+                state.tables.contains_key(head)
+                    || state.indexes.contains_key(head)
+                    || state.trace_readers.contains_key(head)
+            };
+            let FlatFact::Read { head, args, output } = FlatFact::new(fact, reads) else {
+                continue;
+            };
+            let (head, mut args, output) = (head.clone(), args.to_vec(), output.cloned());
+            let span = match fact {
+                Fact::Eq(span, ..) => span.clone(),
+                Fact::Fact(expr) => expr.span(),
+            };
+            if let Some(reader) = self.state.trace_readers.get(&head).cloned() {
                 let trace = variable(self.fresh());
                 trace_facts.push(Fact::Eq(span!(), trace.clone(), call(reader, args.clone())));
                 context.traces.push(trace);
             }
-            // Outputs the query did not name are bound here, and not recorded.
-            let mut unnamed = Vec::new();
-            if let Fact::Fact(call @ Expr::Call(_, name, _)) = &*fact
-                && let Some(table) = self.state.tables.get(name)
-            {
-                unnamed = (0..table.schema.outputs.len())
-                    .map(|_| self.fresh())
-                    .collect();
-                let outputs = unnamed.iter().cloned().map(variable).collect();
-                *fact = Fact::Eq(span!(), tuple(outputs), call.clone());
-            }
-            match fact {
-                Fact::Eq(_, output, Expr::Call(_, name, args))
-                    if self.state.tables.contains_key(name) =>
-                {
-                    let evidence = (variable(self.fresh()), variable(self.fresh()));
-                    let mut values = fields(output.clone());
-                    let row: Vec<_> = args.iter().chain(&values).cloned().collect();
-                    values.extend([evidence.0.clone(), evidence.1.clone()]);
-                    *output = tuple(values);
-                    self.matched(name.clone(), row, &unnamed, evidence, context);
-                }
-                Fact::Fact(Expr::Call(_, name, args)) if self.state.indexes.contains_key(name) => {
-                    let evidence = (variable(self.fresh()), variable(self.fresh()));
-                    let table = self.state.indexes[name].clone();
-                    let row = args[1..].to_vec();
-                    args.extend([evidence.0.clone(), evidence.1.clone()]);
-                    self.matched(table, row, &unnamed, evidence, context);
-                }
-                _ => {}
+            if let Some(table) = self.state.tables.get(&head) {
+                // Outputs the query did not name are bound here, and not
+                // recorded.
+                let unnamed = match output {
+                    Some(_) => 0,
+                    None => table.schema.outputs.len(),
+                };
+                let unnamed: Vec<_> = (0..unnamed).map(|_| self.fresh()).collect();
+                let named = output.map(fields);
+                let mut values =
+                    named.unwrap_or_else(|| unnamed.iter().cloned().map(variable).collect());
+                let evidence = (variable(self.fresh()), variable(self.fresh()));
+                let row: Vec<_> = args.iter().chain(&values).cloned().collect();
+                values.extend([evidence.0.clone(), evidence.1.clone()]);
+                *fact = Fact::Eq(span, tuple(values), call(head.clone(), args));
+                self.matched(head, row, &unnamed, evidence, context);
+            } else if let Some(table) = self.state.indexes.get(&head).cloned() {
+                let evidence = (variable(self.fresh()), variable(self.fresh()));
+                let row = args[1..].to_vec();
+                args.extend([evidence.0.clone(), evidence.1.clone()]);
+                *fact = Fact::Fact(call(head, args));
+                self.matched(table, row, &[], evidence, context);
             }
         }
         facts.extend(trace_facts);
@@ -925,8 +930,8 @@ mod tests {
     use crate::TermDag;
     use crate::ast::{ResolvedNCommand, sanitize_internal_names};
     use crate::congruence::{CongruencePass, CongruenceState, Origin};
-    use crate::proofs::congruence_lifting::{global_bindings, lift};
-    use crate::proofs::flatten::{self, flatten_program};
+    use crate::proofs::congruence_lifting::lift;
+    use crate::proofs::pipeline::{Lowered, lower};
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
@@ -995,21 +1000,20 @@ mod tests {
                     .iter()
                     .map(|command| origins[*command].clone())
                     .collect();
-                let mut store =
+                let store =
                     ProofStore::new(TermDag::default(), HashMap::default(), Default::default());
-                let globals = global_bindings(source, &mut store.term_dag).unwrap();
                 let mut proofs = ProofBuilder::new(store);
+                let lowered = Lowered::new(source);
                 let lifted = lift(
                     &graph,
-                    source,
+                    &lowered,
                     &lists,
                     &origins,
-                    &globals,
                     &derivations,
                     &mut proofs,
                 )
                 .unwrap();
-                flatten::lift(source, &mut proofs);
+                lowered.lift(&mut proofs);
                 for root in &imported {
                     proofs.store.check_proof(lifted[root.0], source).unwrap();
                 }
@@ -1093,7 +1097,11 @@ mod tests {
             source.extend(graph.resolve_command_before_proofs(command).unwrap());
         }
         let source = proof_form(source, &mut graph.parser.symbol_gen);
-        let flat = flatten_program(source.clone());
+        let flat = lower(
+            source.clone(),
+            &mut graph.parser.symbol_gen,
+            &mut graph.type_info.global_tables,
+        );
         let mut state = CongruenceState::new(&mut graph.parser.symbol_gen);
         let program =
             CongruencePass::lower(&mut graph.parser, &graph.type_info, &mut state, flat, 0);

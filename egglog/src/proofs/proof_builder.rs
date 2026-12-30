@@ -1,5 +1,6 @@
 //! Build equality proofs in a shared arena.
 
+use super::proof_checker::is_container_side_condition;
 use super::proof_format::{HeadConclusion, Justification, Proof, ProofId, ProofStore, Proposition};
 use crate::{
     ResolvedCall, Term, TermId,
@@ -125,6 +126,41 @@ impl ProofBuilder {
                 entry.insert(id);
                 id
             }
+        }
+    }
+
+    /// Call `lift` on every rule step, with the name of the step's rule and
+    /// its premises and substitution to replace.
+    pub(super) fn rewrite_rule_steps(
+        &mut self,
+        lift: &mut dyn FnMut(
+            &mut ProofBuilder,
+            &str,
+            &mut Vec<ProofId>,
+            &mut IndexMap<String, TermId>,
+        ),
+    ) {
+        let rule_step = |proof: &Proof| matches!(proof.justification(), Justification::Rule { .. });
+        let steps = self.store.proofs().filter(|(_, proof)| rule_step(proof));
+        let steps: Vec<ProofId> = steps.map(|(id, _)| id).collect();
+        for step in steps {
+            let Justification::Rule {
+                name,
+                premise_proofs,
+                substitution,
+            } = &mut self.store.id_to_proof[step].justification
+            else {
+                unreachable!()
+            };
+            let name = std::mem::take(name);
+            let mut premises = std::mem::take(premise_proofs);
+            let mut bindings = std::mem::take(substitution);
+            lift(self, &name, &mut premises, &mut bindings);
+            self.store.id_to_proof[step].justification = Justification::Rule {
+                name,
+                premise_proofs: premises,
+                substitution: bindings,
+            };
         }
     }
 
@@ -317,6 +353,25 @@ pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder, proof: ProofId) -> Pro
 }
 
 impl ProofStore {
+    /// The substitution that `premises`, one for each fact of `body`, fix for
+    /// the variables of `body`, in the order the variables first occur.
+    pub(super) fn unify_body(
+        &self,
+        body: &[ResolvedFact],
+        premises: &[ProofId],
+    ) -> IndexMap<String, TermId> {
+        assert_eq!(body.len(), premises.len(), "one premise for each fact");
+        let mut substitution = IndexMap::default();
+        for (fact, &premise) in body.iter().zip(premises) {
+            // A container side condition's premise is a marker: the checker
+            // binds its variables by evaluating the fact.
+            if !is_container_side_condition(fact) {
+                self.unify_fact(fact, premise, &mut substitution);
+            }
+        }
+        substitution
+    }
+
     /// Bind the fact's variables from the term its premise proof proves. A
     /// primitive call contributes no bindings of its own — the value it computes
     /// is read off the proof instead.

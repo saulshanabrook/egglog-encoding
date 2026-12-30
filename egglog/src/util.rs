@@ -29,6 +29,16 @@ impl SymbolGen {
         }
     }
 
+    /// A generator whose symbols start with `stem` and differ from every
+    /// symbol in `taken`.
+    pub(crate) fn apart_from(stem: &str, taken: &HashSet<String>) -> Self {
+        let mut prefix = stem.to_owned();
+        while taken.iter().any(|name| name.starts_with(&prefix)) {
+            prefix.push('-');
+        }
+        Self::new(prefix)
+    }
+
     /// Check if this symbol generator has been used to generate any symbols.
     pub fn has_been_used(&self) -> bool {
         !self.hint_to_count.is_empty()

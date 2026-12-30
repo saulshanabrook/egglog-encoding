@@ -1,8 +1,6 @@
 #![doc = include_str!("mod.md")]
 
-pub(crate) mod head;
 mod maintain;
-pub(crate) mod query;
 
 use crate::ArcSort;
 use crate::ast::{
@@ -11,13 +9,13 @@ use crate::ast::{
     ResolvedRule, ResolvedSchedule, RunConfig, Schedule,
 };
 use crate::core::ResolvedCall;
+use crate::proofs::construct_into::is_constructor;
+use crate::proofs::flatten::flat::{FlatAction, FlatFact, call, reads_table};
+use crate::proofs::flatten::flat_value;
 use crate::span;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
-use head::FlatHead;
-use query::FlatFact;
 use std::iter::once;
-use std::slice::from_ref;
 
 /// What a firing of a generated command's actions means for the program this
 /// pass lowered. Rules, functions, and actions are named as that program
@@ -178,7 +176,7 @@ impl<'a> CongruencePass<'a> {
             let lowered = pass.command(&command, next_action);
             out.append(&mut pass.pending);
             out.extend(lowered);
-            if matches!(command, ResolvedNCommand::CoreAction(_)) {
+            if matches!(command, ResolvedNCommand::CoreActions(_)) {
                 next_action += 1;
             }
         }
@@ -248,93 +246,120 @@ impl<'a> CongruencePass<'a> {
         name
     }
 
-    /// Lower `source` in the order of each fact's [`FlatFact`].
+    /// Lower the flat facts `source`, in order.
     fn query(&mut self, source: &[ResolvedFact]) -> Vec<String> {
         let mut facts = Vec::new();
         for fact in source {
-            let flat = FlatFact::new(fact, &mut || self.fresh());
-            let calls = flat.calls.iter();
-            facts.extend(calls.map(|(var, call)| format!("(= {var} {call})")));
-            if matches!(flat.fact, ResolvedFact::Eq(..)) {
-                facts.push(flat.fact.to_string());
+            match FlatFact::new(fact, reads_table) {
+                FlatFact::Read { head, args, output } => {
+                    let call = format!("({head} {})", operands(args));
+                    facts.push(match output {
+                        Some(output) => format!("(= {output} {call})"),
+                        None => call,
+                    });
+                }
+                // A variable or literal alone matches no row.
+                FlatFact::Computation => {
+                    if !matches!(
+                        fact,
+                        ResolvedFact::Fact(ResolvedExpr::Var(..) | ResolvedExpr::Lit(..))
+                    ) {
+                        facts.push(fact.to_string());
+                    }
+                }
             }
         }
         facts
     }
 
-    /// Lower `source` in the order of its [`FlatHead`]. Also returns the
-    /// value of its last expression action, if it has one.
-    fn head(&mut self, source: &[ResolvedAction]) -> (Vec<String>, Option<String>) {
-        let head = FlatHead::new(source, &mut || self.parser.symbol_gen.fresh("cv"));
-        let operands = |args: &[ResolvedExpr]| {
-            let args: Vec<_> = args.iter().map(ToString::to_string).collect();
-            args.join(" ")
+    /// Lower `expr`: a variable, a literal, or a call applied to variables
+    /// and literals.
+    fn expr(&self, expr: &ResolvedExpr) -> String {
+        let Some((head, args)) = call(expr) else {
+            return expr.to_string();
         };
+        let name = match head {
+            ResolvedCall::Func(function) if is_constructor(head) => {
+                self.state.interners[&function.name].as_str()
+            }
+            _ => head.name(),
+        };
+        format!("({name} {})", operands(args))
+    }
+
+    /// Lower the flat actions `source`, in order.
+    fn actions(&mut self, source: &[ResolvedAction]) -> Vec<String> {
         let mut out = Vec::new();
-        let mut value = None;
-        for action in &head.actions {
-            match action {
-                ResolvedAction::Let(_, var, ResolvedExpr::Call(_, call, args)) => {
-                    let args = operands(args);
-                    let var = &var.name;
-                    if let Some(into) = head.construct_into.get(var) {
-                        let target = &into.target;
-                        out.push(format!("(set ({} {args}) {target})", call.name()));
-                        out.push(format!("(let {var} {target})"));
-                    } else {
-                        let name = match call {
-                            ResolvedCall::Func(func)
-                                if func.subtype == FunctionSubtype::Constructor =>
-                            {
-                                self.state.interners[&func.name].as_str()
-                            }
-                            _ => call.name(),
-                        };
-                        out.push(format!("(let {var} ({name} {args}))"));
-                    }
+        for action in source {
+            match FlatAction::new(action) {
+                FlatAction::Call { var, call, .. } => {
+                    // A call standing as an action binds a variable nothing
+                    // reads.
+                    let var = var.map_or_else(|| self.fresh(), |var| var.name.clone());
+                    out.push(format!("(let {var} {})", self.expr(call)));
                 }
-                ResolvedAction::Let(_, var, value) => {
+                FlatAction::Alias { var, value } => {
                     out.push(format!("(let {} {value})", var.name));
                 }
-                ResolvedAction::Set(_, call, args, value) => {
-                    out.push(format!(
-                        "(set ({} {}) {value})",
-                        call.name(),
-                        operands(args)
-                    ));
+                FlatAction::Value(_) => {}
+                FlatAction::Set { head, args, value } => {
+                    out.push(format!("(set ({head} {}) {value})", operands(args)));
                 }
-                ResolvedAction::Union(_, lhs, rhs) => {
+                FlatAction::Union(lhs, rhs) => {
                     let parent = self.parent(lhs.output_type().name());
                     out.push(format!(
                         "(set ({parent} (ordering-max {lhs} {rhs})) (ordering-min {lhs} {rhs}))"
                     ));
                 }
-                ResolvedAction::Change(_, Change::Delete, call, args) => {
-                    out.push(format!("(delete ({} {}))", call.name(), operands(args)));
-                }
-                ResolvedAction::Change(_, Change::Subsume, call, args) => {
-                    let ResolvedCall::Func(func) = call else {
+                // Building the term with `target` as its e-class unions the
+                // two.
+                FlatAction::Into {
+                    head, args, target, ..
+                } => out.push(format!("(set ({head} {}) {target})", operands(args))),
+                FlatAction::Change {
+                    change: Change::Delete,
+                    head,
+                    args,
+                } => out.push(format!("(delete ({head} {}))", operands(args))),
+                FlatAction::Change {
+                    change: Change::Subsume,
+                    head,
+                    args,
+                } => {
+                    let ResolvedCall::Func(func) = head else {
                         unreachable!("resolved change names a function")
                     };
                     let marker = self.subsume_marker(func);
                     out.push(format!("(set ({marker} {}) ())", operands(args)));
                 }
-                ResolvedAction::Expr(_, expr) => value = Some(expr.to_string()),
-                ResolvedAction::Panic(..) => out.push(action.to_string()),
+                FlatAction::Panic => out.push(action.to_string()),
             }
         }
-        (out, value)
+        out
     }
 
-    fn actions(&mut self, source: &[ResolvedAction]) -> Vec<String> {
-        self.head(source).0
+    /// Lower the flat actions `source` and the expression `value` they
+    /// compute, to actions and the variable or literal holding the value.
+    fn value(&mut self, source: &[ResolvedAction], value: &ResolvedExpr) -> (Vec<String>, String) {
+        let mut actions = self.actions(source);
+        let lowered = self.expr(value);
+        if !matches!(value, ResolvedExpr::Call(..)) {
+            return (actions, lowered);
+        }
+        let var = self.fresh();
+        actions.push(format!("(let {var} {lowered})"));
+        (actions, var)
     }
 
-    /// Lower `expr` to the actions computing it and the variable or literal
-    /// holding its value.
-    fn value(&mut self, expr: &ResolvedExpr) -> (Vec<String>, String) {
-        let (actions, value) = self.head(&[ResolvedAction::Expr(expr.span(), expr.clone())]);
-        (actions, value.expect("an expression action has a value"))
+    /// Lower `expr`, which is not flat, to the actions computing it and the
+    /// variable or literal holding its value. An `extract` holds such
+    /// expressions, where the commands flattening reaches hold actions.
+    fn nested_value(&mut self, expr: &ResolvedExpr) -> (Vec<String>, String) {
+        let mut flat = flat_value(expr, &mut self.parser.symbol_gen).0;
+        let Some(ResolvedAction::Expr(_, value)) = flat.pop() else {
+            unreachable!("the actions computing a value end in it")
+        };
+        self.value(&flat, &value)
     }
 
     /// The maintenance schedule if running `actions` can leave rows to
@@ -452,16 +477,11 @@ impl<'a> CongruencePass<'a> {
             }
             ResolvedNCommand::Function(decl) => self.function(decl),
             ResolvedNCommand::NormRule { rule } => self.rule(rule),
-            ResolvedNCommand::CoreAction(item) => {
-                let actions = self.actions(from_ref(item));
-                let code = format!("(begin {})", actions.join(" "));
-                let mut out = self.emit(&code, Some(Origin::Action(action)));
-                out.extend(self.rebuild_after(from_ref(item)));
-                out
-            }
+            // Flattening made a block of each top-level action.
             ResolvedNCommand::CoreActions(actions) => {
                 let lowered = self.actions(&actions.0);
-                let mut out = self.emit(&format!("(begin {})", lowered.join(" ")), None);
+                let code = format!("(begin {})", lowered.join(" "));
+                let mut out = self.emit(&code, Some(Origin::Action(action)));
                 out.extend(self.rebuild_after(&actions.0));
                 out
             }
@@ -505,12 +525,12 @@ impl<'a> CongruencePass<'a> {
                         value
                     }
                     _ => {
-                        let (lowered, value) = self.value(expr);
+                        let (lowered, value) = self.nested_value(expr);
                         actions.extend(lowered);
                         value
                     }
                 };
-                let (lowered, variants) = self.value(variants);
+                let (lowered, variants) = self.nested_value(variants);
                 actions.extend(lowered);
                 let mut out = self.emit(&actions.join(" "), None);
                 out.extend(rebuild);
@@ -538,14 +558,22 @@ impl<'a> CongruencePass<'a> {
                 source.to_command().make_unresolved().into(),
                 Command::RunSchedule(self.state.maintenance()).into(),
             ],
-            ResolvedNCommand::LetBegin(..) | ResolvedNCommand::Input { .. } => {
-                unreachable!("global bindings and inputs are lowered before congruence")
+            ResolvedNCommand::CoreAction(..)
+            | ResolvedNCommand::LetBegin(..)
+            | ResolvedNCommand::Input { .. } => {
+                unreachable!("actions, global bindings, and inputs are lowered before congruence")
             }
             ResolvedNCommand::Index { .. } | ResolvedNCommand::UserDefined(..) => {
                 unreachable!("the encodings reject index declarations and user-defined commands")
             }
         }
     }
+}
+
+/// `args` as the operands of a generated call.
+fn operands(args: &[ResolvedExpr]) -> String {
+    let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+    args.join(" ")
 }
 
 /// Whether running `action` at the top level can leave rows to rebuild. A
@@ -568,7 +596,7 @@ fn leaves_rows_to_rebuild(action: &ResolvedAction) -> bool {
 mod tests {
     use super::*;
     use crate::EGraph;
-    use crate::proofs::flatten::flatten_program;
+    use crate::proofs::pipeline::lower;
     use crate::proofs::proof_normal_form::proof_form;
     use rayon::iter::{ParallelBridge, ParallelIterator};
 
@@ -652,7 +680,11 @@ mod tests {
             resolved.extend(source_graph.resolve_command_before_proofs(command).unwrap());
         }
         let normalized = proof_form(resolved, &mut source_graph.parser.symbol_gen);
-        let flat = flatten_program(normalized);
+        let flat = lower(
+            normalized,
+            &mut source_graph.parser.symbol_gen,
+            &mut source_graph.type_info.global_tables,
+        );
         let mut state = CongruenceState::new(&mut source_graph.parser.symbol_gen);
         let program = CongruencePass::lower(
             &mut source_graph.parser,

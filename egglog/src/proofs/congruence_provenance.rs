@@ -2,14 +2,14 @@
 //! program before lowering.
 
 use super::congruence_lifting::lift;
+use super::pipeline::Lowered;
 use super::proof_builder::ProofBuilder;
 use super::proof_format::ProofId;
 use super::provenance::{ActionList, ProvenanceState, instrument};
 use super::provenance_extraction::{Derivations, Evidence};
 use crate::ast::{Command, Parser};
 use crate::congruence::{LoweredCommand, Origin};
-use crate::util::HashMap;
-use crate::{EGraph, Error, TermId};
+use crate::{EGraph, Error};
 
 /// The recorded action lists of a lowered program, and what each means for
 /// the program before lowering.
@@ -51,24 +51,23 @@ impl ProvenanceRegistry {
         recorded.commands
     }
 
-    /// Prove the rows with evidence `roots`. The proofs are about the program
-    /// `graph` checks proofs against, with its queries flattened; `globals`
-    /// gives the term that program binds each global to.
+    /// Prove the rows with evidence `roots`. The proofs are about `source`,
+    /// the program `graph` checks proofs against as congruence lowering took
+    /// it.
     pub(super) fn lift(
         &self,
         graph: &EGraph,
+        source: &Lowered,
         roots: &[Evidence],
-        globals: &HashMap<String, TermId>,
         proofs: &mut ProofBuilder,
     ) -> Result<Vec<ProofId>, Error> {
         let (derivations, roots) =
             Derivations::extract(graph, &self.lists, &self.writes, &self.missing, roots)?;
         let lifted = lift(
             graph,
-            graph.proof_checking_program(),
+            source,
             &self.lists,
             &self.origins,
-            globals,
             &derivations,
             proofs,
         )?;

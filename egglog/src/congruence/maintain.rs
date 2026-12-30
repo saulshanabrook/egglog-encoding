@@ -66,7 +66,7 @@ impl CongruencePass<'_> {
             );
             (merge, Some(Origin::ViewCollision))
         } else if let Some(merge) = &decl.merge {
-            let (actions, value) = self.value(&merge.result);
+            let (actions, value) = self.value(&merge.actions.0, &merge.result);
             let merge = if actions.is_empty() {
                 format!(":merge {value}")
             } else {
