@@ -1,0 +1,32 @@
+; Rules whose queries equate a variable with another variable that a later
+; fact computes. No row holds either, so each takes its value from the fact
+; that computes the other.
+
+(relation R (i64))
+(relation S (i64))
+
+(S 4)
+
+(rule ((= x y)
+       (= y 1))
+      ((R x))
+      :name "alias")
+
+(rule ((= x y)
+       (= y z)
+       (= z 2))
+      ((R x))
+      :name "alias-chain")
+
+(rule ((S a)
+       (= x y)
+       (= y (+ a 1))
+       (= z x))
+      ((R z))
+      :name "alias-of-computation")
+
+(run 1)
+
+(prove (R 1))
+(prove (R 2))
+(prove (R 5))

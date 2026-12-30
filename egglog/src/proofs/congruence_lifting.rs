@@ -627,8 +627,8 @@ impl<'a> Matching<'a> {
         if let Some(&anchor) = anchor {
             return Ok(anchor);
         }
-        // No row holds the variable. A fact that equates it with a literal or
-        // a primitive computes it.
+        // No row holds the variable. A fact computes it by equating it with
+        // a literal, a primitive call, or a variable another fact computes.
         if !self.computing.contains(&name) {
             self.computing.push(name);
             let computed = rule.body.iter().find_map(|fact| {
@@ -663,8 +663,8 @@ fn global_row(proofs: &mut ProofBuilder, fact: &ResolvedFact, held: TermId) -> P
     proofs.fiat(row, row)
 }
 
-/// The literal or primitive call `fact` equates the variable `name` with, if
-/// it does.
+/// The literal, primitive call, or other variable `fact` equates the variable
+/// `name` with, if it does.
 fn computed_from<'a>(fact: &'a ResolvedFact, name: &str) -> Option<&'a ResolvedExpr> {
     let ResolvedFact::Eq(_, lhs, rhs) = fact else {
         return None;
@@ -679,7 +679,9 @@ fn computed_from<'a>(fact: &'a ResolvedFact, name: &str) -> Option<&'a ResolvedE
     };
     let computes = matches!(
         value,
-        ResolvedExpr::Lit(..) | ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _)
+        ResolvedExpr::Lit(..)
+            | ResolvedExpr::Var(..)
+            | ResolvedExpr::Call(_, ResolvedCall::Primitive(_), _)
     );
     computes.then_some(value)
 }
