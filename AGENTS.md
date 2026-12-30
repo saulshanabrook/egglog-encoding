@@ -65,7 +65,7 @@ a full workspace test unless you want a focused proof rerun.
 
 `egglog/tests/passes` holds small programs that are snapshotted after each pass
 of the proof pipeline, one file per program and pass under
-`egglog/src/proofs/snapshots`:
+`egglog/src/passes/snapshots`:
 
 ```bash
 cargo test --locked -p egglog --lib pass_snapshots

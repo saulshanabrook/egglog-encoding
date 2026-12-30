@@ -9,9 +9,8 @@ use crate::{
     TermId,
     ast::{Change, ResolvedAction, ResolvedExpr},
     core::ResolvedCall,
+    passes::{construct_into::is_constructor, flatten::flat::FlatAction},
     proofs::{
-        construct_into::is_constructor,
-        flatten::flat::FlatAction,
         proof_builder::{ProofBuilder, RuleFiringId, SynthKey},
         proof_checker::eval_expr,
         proof_format::{Justification, Proof, ProofId, Proposition},

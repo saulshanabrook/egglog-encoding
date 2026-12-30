@@ -4,10 +4,10 @@ mod tests {
         GenericAction, GenericNCommand, Literal, ResolvedAction, ResolvedCommand, ResolvedExpr,
         RuleEvalMode,
     };
-    use crate::congruence::Origin;
-    use crate::proofs::flatten::flat_rule;
-    use crate::proofs::globals::read_variable;
-    use crate::proofs::pipeline::Lowered;
+    use crate::passes::Lowered;
+    use crate::passes::congruence::Origin;
+    use crate::passes::flatten::flat_rule;
+    use crate::passes::globals::read_variable;
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;

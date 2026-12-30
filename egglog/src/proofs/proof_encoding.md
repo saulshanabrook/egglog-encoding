@@ -11,7 +11,7 @@ source ── globals ──> table reads ── flatten ──> flat program �
 source proof <── globals lifter <── flatten lifter <──────────────────────────────── congruence lifter <────────── derivation
 ```
 
-[`pipeline`] lists the passes before congruence lowering, each with the lifter
+[`crate::passes`] lists the passes before congruence lowering, each with the lifter
 that undoes it. Construct-into changes no conclusion, so no lifter does
 anything for it.
 
@@ -22,20 +22,20 @@ runs independently when proofs are disabled.
 
 - Global lowering stores each global in a table for its sort and makes each
   rule read the globals it mentions in its query. Non-proof execution uses
-  the same pass. [`globals::lift`] drops those reads from a proof.
-- [`flatten`] binds nested calls in queries and action lists to variables.
-  Its tree traversal is shared with the slotted encoding. [`flatten::lift`]
+  the same pass. [`crate::passes::globals::lift`] drops those reads from a proof.
+- [`crate::passes::flatten`] binds nested calls in queries and action lists to variables.
+  Its tree traversal is shared with the slotted encoding. [`crate::passes::flatten::lift`]
   restores the nested premises.
-- [`construct_into`] lets a `union` hold the constructor call it can build
+- [`mod@crate::passes::construct_into`] lets a `union` hold the constructor call it can build
   into its other operand's e-class.
-- [`crate::congruence`] replaces built-in equality maintenance with explicit
+- [`crate::passes::congruence`] replaces built-in equality maintenance with explicit
   parent tables, collisions, compression, and rebuilding. It emits no proofs.
-- [`provenance`] instruments the resulting tables and rules. It records each
+- [`crate::passes::provenance`] instruments the resulting tables and rules. It records each
   firing of a rule, command, or merge with the rows it read, and marks every
   row with the firing that wrote it.
-- [`congruence_provenance`] runs that instrumentation on the lowered program
+- [`crate::passes::provenance::registry`] runs that instrumentation on the lowered program
   and keeps what the congruence pass says a firing of each action list means.
-- [`congruence_lifting`] interprets the recorded derivations as proofs about
+- [`crate::passes::congruence::lifting`] interprets the recorded derivations as proofs about
   the program congruence lowering took. Compression becomes transitivity,
   collisions become symmetry and transitivity, and rebuilding becomes
   congruence. Source actions and rules provide the remaining axioms, with

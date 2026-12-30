@@ -1,0 +1,22 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(sort Math)
+
+(constructor Add (i64 i64) Math)
+
+(begin
+   (Add 1 2)
+)
+
+(rule ((Add a b))
+      ((let @flatten-v (Add a b))
+       (let @flatten-v_1 (Add b a))
+       (union @flatten-v @flatten-v_1))
+         :name "commutativity")
+
+(run-schedule (repeat 1 (run)))
+
+(check (= @flatten-v (Add 1 2))
+(= @flatten-v (Add 2 1)))

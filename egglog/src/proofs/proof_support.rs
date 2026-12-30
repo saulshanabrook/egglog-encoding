@@ -9,7 +9,7 @@ use crate::{
         ResolvedExpr, ResolvedExprExt, ResolvedFact, RuleEvalMode,
     },
     core::ResolvedCall,
-    proofs::flatten::flat::{FlatFact, reads_table},
+    passes::flatten::flat::{FlatFact, reads_table},
     proofs::proof_checker::is_container_side_condition,
     util::{HashMap, HashSet},
 };
@@ -263,7 +263,7 @@ pub(crate) fn recomputable_premises(body: &[ResolvedFact]) -> Vec<bool> {
 }
 
 /// Whether `sort` is a container that can hold an element of `element`.
-pub(super) fn holds_sort(sort: &ArcSort, element: &str) -> bool {
+pub(crate) fn holds_sort(sort: &ArcSort, element: &str) -> bool {
     sort.is_eq_container_sort()
         && sort
             .inner_sorts()

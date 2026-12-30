@@ -43,7 +43,7 @@ pub(crate) enum SynthKey {
 /// A [`ProofStore`] being added to, with the [`Synthesis`] of what was built
 /// in it.
 pub(crate) struct ProofBuilder {
-    pub(super) store: ProofStore,
+    pub(crate) store: ProofStore,
     synthesis: Synthesis,
 }
 
@@ -58,7 +58,7 @@ impl ProofBuilder {
     /// Carry argument equalities through an evaluated container primitive.
     /// Its term form can reorder, flatten, or drop arguments, so rewriting uses
     /// element terms rather than the primitive's argument positions.
-    pub(super) fn primitive_result(
+    pub(crate) fn primitive_result(
         &mut self,
         own: ProofId,
         arguments: Vec<(usize, ProofId)>,
@@ -118,7 +118,7 @@ impl ProofBuilder {
     }
 
     /// Add a proof, sharing one node per distinct `key`.
-    pub(super) fn push_shared_proof(&mut self, key: SynthKey, proof: Proof) -> ProofId {
+    pub(crate) fn push_shared_proof(&mut self, key: SynthKey, proof: Proof) -> ProofId {
         match self.synthesis.synthesized.entry(key) {
             HEntry::Occupied(entry) => *entry.get(),
             HEntry::Vacant(entry) => {
@@ -131,7 +131,7 @@ impl ProofBuilder {
 
     /// Call `lift` on every rule step, with the name of the step's rule and
     /// its premises and substitution to replace.
-    pub(super) fn rewrite_rule_steps(
+    pub(crate) fn rewrite_rule_steps(
         &mut self,
         lift: &mut dyn FnMut(
             &mut ProofBuilder,
@@ -166,7 +166,7 @@ impl ProofBuilder {
 
     /// The ID of the firing of the rule `name` with `premises`. Two calls
     /// return the same ID exactly when both arguments are equal.
-    pub(super) fn rule_firing(&mut self, name: &str, premises: &[ProofId]) -> RuleFiringId {
+    pub(crate) fn rule_firing(&mut self, name: &str, premises: &[ProofId]) -> RuleFiringId {
         let next = RuleFiringId(self.synthesis.rule_firings.len());
         *self
             .synthesis
@@ -177,7 +177,7 @@ impl ProofBuilder {
 
     /// Construct a positional projection, sharing it with every projection
     /// from the same proof and child index.
-    pub(super) fn push_projection(&mut self, proof: ProofId, child_index: usize) -> ProofId {
+    pub(crate) fn push_projection(&mut self, proof: ProofId, child_index: usize) -> ProofId {
         let child = self
             .store
             .term_child(self.store.id_to_proof[proof].rhs(), child_index);
@@ -191,7 +191,7 @@ impl ProofBuilder {
     }
 
     /// `lhs = rhs` as a fact that needs no premise.
-    pub(super) fn fiat(&mut self, lhs: TermId, rhs: TermId) -> ProofId {
+    pub(crate) fn fiat(&mut self, lhs: TermId, rhs: TermId) -> ProofId {
         self.push_shared_proof(
             SynthKey::Fiat(lhs, rhs),
             Proof {
@@ -203,7 +203,7 @@ impl ProofBuilder {
 
     /// `proof` followed by the canonicalization of its container right-hand
     /// side, which a structural `Congr` chain cannot express.
-    pub(super) fn normalize(&mut self, proof: ProofId) -> ProofId {
+    pub(crate) fn normalize(&mut self, proof: ProofId) -> ProofId {
         let lhs = self.store.get(proof).lhs();
         let rhs = self.store.get(proof).rhs();
         let normalized = self.store.normalize_container(rhs);
@@ -219,7 +219,7 @@ impl ProofBuilder {
     /// The premise of a container side condition. It proves nothing on its
     /// own: `check_side_condition` re-evaluates the side condition against
     /// the rule body, so its proposition is a placeholder.
-    pub(super) fn side_condition(&mut self) -> ProofId {
+    pub(crate) fn side_condition(&mut self) -> ProofId {
         let placeholder = self
             .store
             .term_dag
@@ -270,13 +270,13 @@ impl ProofBuilder {
 
 impl ProofBuilder {
     /// `t = t` for the term `proof` ends at.
-    pub(super) fn reflexive(&mut self, proof: ProofId) -> ProofId {
+    pub(crate) fn reflexive(&mut self, proof: ProofId) -> ProofId {
         let back = self.sym(proof);
         self.trans(back, proof)
     }
 
     /// Reverse an equality, sharing the result with other uses of its proof.
-    pub(super) fn sym(&mut self, proof: ProofId) -> ProofId {
+    pub(crate) fn sym(&mut self, proof: ProofId) -> ProofId {
         let prop = self.store.get(proof).proposition().clone();
         self.push_shared_proof(
             SynthKey::Sym(proof),
@@ -288,7 +288,7 @@ impl ProofBuilder {
     }
 
     /// `Trans(left, right)`. Panics unless the two meet at the same middle term.
-    pub(super) fn trans(&mut self, left: ProofId, right: ProofId) -> ProofId {
+    pub(crate) fn trans(&mut self, left: ProofId, right: ProofId) -> ProofId {
         let lhs = self.store.get(left).lhs();
         let rhs = self.store.get(right).rhs();
         assert_eq!(
@@ -308,7 +308,7 @@ impl ProofBuilder {
     /// `Congr(base, child_index, child_proof)`: `base`'s right-hand side with the
     /// child at `child_index` rewritten by `child_proof`. Panics unless
     /// `child_proof` starts at that child.
-    pub(super) fn congr(
+    pub(crate) fn congr(
         &mut self,
         base: ProofId,
         child_index: usize,
@@ -337,14 +337,14 @@ impl ProofBuilder {
 }
 
 /// `t = t` for the term `proof` starts at.
-pub(super) fn reflexive_at_lhs(proofs: &mut ProofBuilder, proof: ProofId) -> ProofId {
+pub(crate) fn reflexive_at_lhs(proofs: &mut ProofBuilder, proof: ProofId) -> ProofId {
     let back = proofs.sym(proof);
     proofs.trans(proof, back)
 }
 
 /// `t = t` for the term `proof` ends at; `proof` itself when it is already
 /// reflexive.
-pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder, proof: ProofId) -> ProofId {
+pub(crate) fn reflexive_at_rhs(proofs: &mut ProofBuilder, proof: ProofId) -> ProofId {
     let proposition = proofs.store.get(proof).proposition();
     if proposition.lhs == proposition.rhs {
         return proof;
@@ -355,7 +355,7 @@ pub(super) fn reflexive_at_rhs(proofs: &mut ProofBuilder, proof: ProofId) -> Pro
 impl ProofStore {
     /// The substitution that `premises`, one for each fact of `body`, fix for
     /// the variables of `body`, in the order the variables first occur.
-    pub(super) fn unify_body(
+    pub(crate) fn unify_body(
         &self,
         body: &[ResolvedFact],
         premises: &[ProofId],
@@ -375,7 +375,7 @@ impl ProofStore {
     /// Bind the fact's variables from the term its premise proof proves. A
     /// primitive call contributes no bindings of its own — the value it computes
     /// is read off the proof instead.
-    pub(super) fn unify_fact(
+    pub(crate) fn unify_fact(
         &self,
         fact: &ResolvedFact,
         proof_id: ProofId,
@@ -496,7 +496,7 @@ impl ProofStore {
     /// shape (a natural id and its dedup id), so the child proof's endpoints
     /// may coincide, and a prior rewrite whose lhs is that shared term already
     /// rewrote every occurrence.
-    pub(super) fn expand_congr_all(&mut self, base_id: ProofId, child_id: ProofId) -> ProofId {
+    pub(crate) fn expand_congr_all(&mut self, base_id: ProofId, child_id: ProofId) -> ProofId {
         let child_lhs = self.id_to_proof[child_id].lhs();
         let child_rhs = self.id_to_proof[child_id].rhs();
         let mut current = base_id;
@@ -596,7 +596,7 @@ impl ProofStore {
 
     /// `proof` followed by the canonicalization of its right-hand side, or
     /// `proof` unchanged when that container is already canonical.
-    pub(super) fn normalize_step(&mut self, proof: ProofId) -> ProofId {
+    pub(crate) fn normalize_step(&mut self, proof: ProofId) -> ProofId {
         let lhs = self.id_to_proof[proof].lhs();
         let rhs = self.id_to_proof[proof].rhs();
         let normalized = self.normalize_container(rhs);
@@ -612,7 +612,7 @@ impl ProofStore {
     /// A congruence step's middle-term check, the counterpart of the one
     /// [`ProofBuilder::trans`] makes: the child the step rewrites has to be the
     /// child it starts at. Panics otherwise.
-    pub(super) fn assert_congr_starts_at_child(
+    pub(crate) fn assert_congr_starts_at_child(
         &self,
         base: TermId,
         child_index: usize,
@@ -634,7 +634,7 @@ impl ProofStore {
 
     /// The projection indexes from `ancestor` to the first depth-first proper
     /// descendant equal to `target`, or `None` when no such descendant exists.
-    pub(super) fn projection_path_to_descendant(
+    pub(crate) fn projection_path_to_descendant(
         &self,
         ancestor: TermId,
         target: TermId,

@@ -5,11 +5,11 @@ pub mod ast;
 #[cfg(feature = "bin")]
 mod cli;
 mod command_macro;
-pub(crate) mod congruence;
 pub mod constraint;
 mod core;
 mod exec_state;
 pub mod extract;
+mod passes;
 pub mod prelude;
 mod process_program;
 pub mod proof_summary;
@@ -107,10 +107,11 @@ use util::*;
 
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
-use crate::congruence::{CongruencePass, CongruenceState};
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-use crate::proofs::congruence_provenance::ProvenanceRegistry;
-use crate::proofs::pipeline::lower;
+use crate::passes::congruence::{CongruencePass, CongruenceState};
+use crate::passes::lower;
+use crate::passes::provenance::ProvenanceState;
+use crate::passes::provenance::registry::ProvenanceRegistry;
 use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
@@ -118,7 +119,6 @@ use crate::proofs::proof_normal_form::proof_form;
 use crate::proofs::proof_support::{
     ProofEncodingUnsupportedReason, command_supports_proof_encoding,
 };
-use crate::proofs::provenance::ProvenanceState;
 use crate::proofs::state::EncodingState;
 use crate::proofs::table_primitives::{SelectEqProof, register_get_fresh};
 

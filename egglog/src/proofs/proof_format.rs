@@ -84,8 +84,8 @@ pub(super) enum HeadConclusion {
 /// We refer to proofs with a [`ProofId`] which is an index into the store, used with [`ProofStore::get`] to retrieve the proof.
 #[derive(Clone)]
 pub struct ProofStore {
-    pub(super) term_dag: TermDag,
-    pub(super) id_to_proof: DenseIdMap<ProofId, Proof>,
+    pub(crate) term_dag: TermDag,
+    pub(crate) id_to_proof: DenseIdMap<ProofId, Proof>,
     /// Container constructor head -> its validator (the container's term
     /// normalizer), used by [`ProofStore::normalize_container`].
     pub(super) container_normalizers: HashMap<String, PrimitiveValidator>,

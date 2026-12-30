@@ -1,12 +1,12 @@
 //! Import existing evidence and compose proofs for ground terms.
 
 use super::ground::{Node, Row, fail};
-use super::pipeline::Lowered;
 use super::proof_builder::{ProofBuilder, reflexive_at_rhs};
 use super::proof_checker::{ProofCheckError, eval_expr};
 use super::proof_format::{Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_origin::{ProofVisitor, visit_origins};
-use super::provenance_extraction::Evidence;
+use crate::passes::Lowered;
+use crate::passes::provenance::extraction::Evidence;
 use crate::*;
 use std::iter::once;
 
@@ -28,8 +28,8 @@ pub(in crate::proofs) fn global_bindings(
 /// One ground request's proofs. Until [`Proofs::finish`] or
 /// [`Proofs::record`] they are about the checking program as congruence
 /// lowering took it.
-pub(super) struct Proofs<'program> {
-    pub(super) builder: ProofBuilder,
+pub(crate) struct Proofs<'program> {
+    pub(crate) builder: ProofBuilder,
     /// The term the checking program binds each global to.
     pub(super) globals: HashMap<String, TermId>,
     program: &'program [ResolvedNCommand],
@@ -334,7 +334,7 @@ impl<'program> Proofs<'program> {
 
     /// Return the proofs, lifted to the checking program as written, visiting
     /// the source positions of the head conclusions `roots` depend on.
-    pub(super) fn finish(
+    pub(crate) fn finish(
         mut self,
         roots: &[ProofId],
         visit: Option<&mut ProofVisitor<'_>>,

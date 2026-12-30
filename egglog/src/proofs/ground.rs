@@ -10,8 +10,8 @@ use super::container_primitives::rebuild_container_value_rec;
 use super::ground_evidence::Proofs;
 use super::proof_checker::gather_global_actions;
 use super::proof_format::{ProofId, ProofStore, RecordedProofs};
-use super::provenance_extraction::Evidence;
 use crate::extract::find_canonical;
+use crate::passes::provenance::extraction::Evidence;
 use crate::*;
 
 #[derive(Clone, Copy)]
@@ -45,7 +45,7 @@ pub(super) struct Node<P = Evidence> {
     pub(super) row: Option<Row<P>>,
 }
 
-pub(super) fn fail(message: impl Into<String>) -> Error {
+pub(crate) fn fail(message: impl Into<String>) -> Error {
     Error::ExtractError(message.into())
 }
 
@@ -269,7 +269,7 @@ impl EGraph {
 
     /// Prove the existence of each root, about the checking program as
     /// congruence lowering took it.
-    pub(super) fn compose_existing_terms<'program>(
+    pub(crate) fn compose_existing_terms<'program>(
         &'program self,
         terms: &TermDag,
         roots: &[(TermId, ArcSort)],

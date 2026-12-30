@@ -25,7 +25,7 @@ use thiserror::Error;
 /// [`Justification::Eval`] marker as its proof, and the checker verifies it by
 /// re-evaluation in [`ProofStore::check_side_condition`] rather than by matching
 /// a premise proposition. Both use this gate, so they cannot drift.
-pub(super) fn is_container_side_condition(fact: &ResolvedFact) -> bool {
+pub(crate) fn is_container_side_condition(fact: &ResolvedFact) -> bool {
     fn is_container_primitive(expr: &ResolvedExpr) -> bool {
         matches!(
             expr,
