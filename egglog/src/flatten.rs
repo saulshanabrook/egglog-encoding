@@ -1,8 +1,8 @@
 //! Pattern flattening with an explicit correspondence to the source tree.
 //!
 //! Callers decide which arguments need bindings. In particular, slotted patterns
-//! keep rigid names and constant children inline, while ordinary queries keep
-//! primitive expressions in proof normal form. Atom order is source preorder;
+//! keep rigid names and constant children inline, while the proof pipeline
+//! keeps a computation over primitives whole. Atom order is source preorder;
 //! query planners may reorder atoms without changing their identities or paths.
 
 /// One application in a flattened pattern.

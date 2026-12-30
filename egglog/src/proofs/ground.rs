@@ -267,8 +267,8 @@ impl EGraph {
         Ok(proofs.record(roots))
     }
 
-    /// Prove the existence of each root, about the checking program with its
-    /// queries flattened.
+    /// Prove the existence of each root, about the checking program as
+    /// congruence lowering took it.
     pub(super) fn compose_existing_terms<'program>(
         &'program self,
         terms: &TermDag,

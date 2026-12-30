@@ -1,6 +1,6 @@
 #![doc = include_str!("construct_into.md")]
 
-use super::flatten::flat::FlatAction;
+use super::flatten::flat::{FlatAction, reads_table};
 use crate::ast::{
     FunctionSubtype, ResolvedAction, ResolvedActions, ResolvedExpr, ResolvedNCommand,
 };
@@ -10,6 +10,18 @@ use crate::util::HashMap;
 /// Whether `head` is a constructor.
 pub(crate) fn is_constructor(head: &ResolvedCall) -> bool {
     matches!(head, ResolvedCall::Func(function) if function.subtype == FunctionSubtype::Constructor)
+}
+
+/// Whether a constructor call can move from before `action` to after it
+/// without changing what the action list does: `action` binds a variable to
+/// a variable, a literal, or a call that reads or builds a row. A primitive
+/// call is excluded because it can fail, which ends the action list.
+fn passable(action: &ResolvedAction) -> bool {
+    match action {
+        ResolvedAction::Let(_, _, ResolvedExpr::Call(_, head, _)) => reads_table(head),
+        ResolvedAction::Let(..) => true,
+        _ => false,
+    }
 }
 
 /// Each action the pass gives for the flat `actions`, with the index in
@@ -55,15 +67,12 @@ fn rewrite(actions: &[ResolvedAction]) -> Vec<(ResolvedAction, usize)> {
             dropped[index] = true;
             continue;
         }
-        // A call moves to the union only past other `let`s, and only if the
-        // union alone reads its value.
+        // A call moves to the union only past actions that write nothing
+        // and cannot fail, and only if the union alone reads its value.
         let guest = |var: &str| {
             let bound = *built.get(var)?;
             let between = &actions[bound + 1..index];
-            let movable = uses[var] == 1
-                && between
-                    .iter()
-                    .all(|action| matches!(action, ResolvedAction::Let(..)));
+            let movable = uses[var] == 1 && between.iter().all(passable);
             movable.then_some(bound)
         };
         let guest = match (guest(&lhs.name), guest(&rhs.name)) {

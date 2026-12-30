@@ -20,8 +20,10 @@ Congruence lowering writes such a `union` as one row of the constructor's
 table whose e-class is `lhs`, so no other e-class is made.
 
 A call moves only when the `union` is the one action that reads its variable
-and only `let` actions lie between the two. When both operands qualify, the
-one bound later moves. The pass also drops a `union` of a variable with
+and every action between the two is a `let` of a variable, a literal, or a
+call that reads or builds a row. A call does not move past a primitive call,
+which can fail and end the action list. When both operands qualify, the one
+bound later moves. The pass also drops a `union` of a variable with
 itself.
 
 The result is ordinary egglog with the same meaning, and the actions conclude

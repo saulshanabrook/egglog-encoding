@@ -2519,8 +2519,8 @@ impl EGraph {
             for command in &per_row_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            // Globals use the same desugaring as native execution, on the
-            // source type information.
+            // The passes before congruence lowering run on the source type
+            // information, which holds the tables of the globals.
             let source_types = self.proof_state.original_typechecking.as_mut().unwrap();
             let lowered = lower(
                 per_row_before_proofs.clone(),

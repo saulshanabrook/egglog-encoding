@@ -1,0 +1,48 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (Add (Num 1) (Num 2)))
+(Rule
+  (= t (Num 3))
+  (name "fold")
+  (premises (Fiat (= t t)))
+  (substitution (e t) (a 1) (b 2)))
+)
+(
+(let t (Add (Num 3) (Num 3)))
+(let t_1 (Add (Num 1) (Num 2)))
+(let t_2 (Add t_1 t_1))
+(let t_3 (Twice t_1))
+(let t_4 (premises (Fiat (= t_1 t_1))))
+(let t_5 (substitution (e t_1) (a 1) (b 2)))
+(let prf (Rule (= t_1 (Num 3)) (name "fold") t_4 t_5))
+(let prf_1 (Sym (= (Num 3) t_1) prf))
+(Congr
+  (= (Twice (Num 3)) t)
+  (Congr
+    (= (Twice (Num 3)) (Add (Num 3) t_1))
+    (Trans
+      (= (Twice (Num 3)) t_2)
+      (Sym
+        (= (Twice (Num 3)) t_3)
+        (Congr
+          (= t_3 (Twice (Num 3)))
+          (Rule (= t_3 t_3) (name "fold") t_4 t_5)
+          prf
+          0))
+      (Congr
+        (= t_3 t_2)
+        (Congr
+          (= t_3 (Add t_1 (Num 3)))
+          (Rule (= t_3 t) (name "fold") t_4 t_5)
+          prf_1
+          0)
+        prf_1
+        1))
+    prf
+    0)
+  prf
+  1)
+)

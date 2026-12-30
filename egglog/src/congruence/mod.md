@@ -26,7 +26,7 @@ A source constructor becomes a table keyed by its arguments, with one output
 holding its representative. Interning reuses an existing output or allocates
 one for a missing key. A collision relates the two outputs through the parent
 table. A `union` that holds a constructor call writes the call's row with the
-other operand as its e-class, which allocates no intermediate value.
+other operand as its e-class.
 
 A table of global bindings is lowered as the custom function it is declared
 as, keyed by the binding's name.
