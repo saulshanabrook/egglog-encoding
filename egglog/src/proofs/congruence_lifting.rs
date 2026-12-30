@@ -432,8 +432,8 @@ impl<'a> Lifter<'a> {
                 .map(|premise| self.lifted[premise.0])
                 .ok_or_else(|| fail("a matched row has no derivation"))?;
             consumed += 1;
-            // A table of globals is named afresh each time a program is
-            // lowered.
+            // A table of globals can be named differently each time a
+            // program is lowered.
             assert!(function.role.is_global() || row.table == function.name);
             rows.push(Some(proof));
             let columns = args.iter().map(Some).chain([output]);

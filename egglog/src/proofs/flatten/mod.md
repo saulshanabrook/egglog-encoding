@@ -1,11 +1,14 @@
-Flatten queries and actions so that every call is applied to variables and
-literals, and recover the premises of the queries as written.
+Flatten queries and actions, and recover the premises of the queries as
+written.
 
 ## Forward transformation
 
 The pass runs after [global lowering](crate::ast::remove_globals) on a program
-in [proof normal form](super::proof_normal_form). It binds each nested call to
-a fresh variable, keeping the binding before what uses it. In a query,
+in [proof normal form](super::proof_normal_form). It binds nested calls to
+fresh variables, keeping each binding before what uses it.
+
+In a query, each fact is left reading at most one table, with variables and
+literals for the arguments and the output of the read. For example,
 
 ```text
 (= (Add (Num 1) x) result)
@@ -19,10 +22,15 @@ becomes
 ```
 
 Here `v0` is fresh. The original root fact stays in its original premise order.
-A fact that equates two calls binds the left one too, after the bindings
-nested in both sides, so each fact holds one call.
+A fact that equates a read with another call binds its left side too, after
+the bindings nested in both sides.
 
-In an action list every nested call gets its own `let`:
+A computation over primitives alone stays whole. A primitive call is bound
+only where a read takes its value, so every variable the pass adds to a query
+is a column of a row the query matches.
+
+In an action list, every call is applied to variables and literals, and each
+nested call gets its own `let`:
 
 ```text
 (union lhs (Add (Num 1) x))
@@ -60,7 +68,7 @@ no change for it.
 The lifter keeps no record of the forward pass. A nested call's binding is
 emitted before the fact that uses it, and that call's own nested bindings
 before it. The lifter walks the original fact in the same order and takes the
-next flat premise at each call that flattening replaced. Congruence with the
+next flat premise at each call that flattening bound. Congruence with the
 binding's proof puts the call back in place of its variable.
 
 For the example, let `p` prove `v0 = Num(1)` and let `q` prove

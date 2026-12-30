@@ -41,6 +41,16 @@ pub(crate) fn operand<Head: Display, Leaf: Display>(
     expr
 }
 
+/// Whether `expr` holds a call of a head `reads` accepts.
+fn holds_read<Head, Leaf>(expr: &GenericExpr<Head, Leaf>, reads: &impl Fn(&Head) -> bool) -> bool {
+    match expr {
+        GenericExpr::Call(_, head, args) => {
+            reads(head) || args.iter().any(|arg| holds_read(arg, reads))
+        }
+        _ => false,
+    }
+}
+
 /// A fact of a flat query.
 pub(crate) enum FlatFact<'a, Head, Leaf> {
     /// A read of a table: `(head args)`, or `(= output (head args))` with the
@@ -77,14 +87,14 @@ where
             },
         };
         let Some((head, args)) = call else {
-            fact.clone().visit_exprs(&mut |expr| {
-                let nested = matches!(&expr, GenericExpr::Call(_, head, _) if reads(head));
-                assert!(
-                    !nested,
-                    "a flat query reads a table at the top of a fact: {fact}"
-                );
-                expr
-            });
+            let sides = match fact {
+                GenericFact::Fact(expr) => vec![expr],
+                GenericFact::Eq(_, lhs, rhs) => vec![lhs, rhs],
+            };
+            assert!(
+                !sides.into_iter().any(|side| holds_read(side, &reads)),
+                "a flat query reads a table at the top of a fact: {fact}"
+            );
             return Self::Computation;
         };
         args.iter().chain(output).for_each(|expr| {

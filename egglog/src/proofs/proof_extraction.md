@@ -104,5 +104,5 @@ error; constructing an interned container value is not an existence proof.
 
 Container roots are rejected, including calls with an empty output list. Every
 accepted root therefore produces an ordinary proof. The completed roots are
-lifted through flattening, then checked before and after simplification. The
+lifted to the source program, then checked before and after simplification. The
 public proof format gains no deferred container or primitive case.

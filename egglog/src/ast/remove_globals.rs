@@ -18,9 +18,9 @@ pub(crate) struct GlobalTables {
 }
 
 impl GlobalTables {
-    /// The tables global lowering gives the globals `program` binds at its
-    /// top level. Their names are generated afresh, so they differ from those
-    /// of any other lowering of `program`.
+    /// Tables for the globals `program` binds at its top level. Their names
+    /// are generated afresh, so another lowering of `program` can name them
+    /// differently.
     pub(crate) fn of(program: &[ResolvedNCommand]) -> Self {
         let mut tables = Self::default();
         let mut remover = GlobalRemover {
@@ -244,16 +244,12 @@ impl GlobalRemover<'_> {
 
     fn remove_globals_cmd(&mut self, cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
         match cmd {
-            GenericNCommand::CoreAction(action) => match action {
-                GenericAction::Let(span, name, expr) => {
-                    let expr = self.globals.expr(expr);
-                    let (table, key) = self.bind(&span, &name);
-                    vec![GenericNCommand::CoreAction(GenericAction::Set(
-                        span, table, key, expr,
-                    ))]
+            GenericNCommand::CoreAction(action) => {
+                if let GenericAction::Let(span, name, _) = &action {
+                    self.bind(span, name);
                 }
-                _ => vec![GenericNCommand::CoreAction(self.globals.action(action))],
-            },
+                vec![GenericNCommand::CoreAction(self.globals.top_level(action))]
+            }
             // Rewrite global references but leave the block's own `let`s local.
             GenericNCommand::CoreActions(actions) => {
                 vec![GenericNCommand::CoreActions(

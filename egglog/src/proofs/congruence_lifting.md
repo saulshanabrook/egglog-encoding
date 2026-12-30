@@ -1,9 +1,9 @@
 # Lifting derivations to source proofs
 
 A provenance derivation explains a row in the program produced by congruence
-lowering. [`lift`] takes the program before flattening and lowering together
-with the derivations, and returns a proof of each derived row about the
-flattened program.
+lowering. [`lift`] takes the derivations together with the program congruence
+lowering took, which [`Lowered`](super::pipeline::Lowered) recomputes from the
+checking program, and returns a proof of each derived row about that program.
 
 The congruence pass tags each action list it generates with the operation it
 performs, and lifting interprets a row by the tag of the action list that
@@ -33,25 +33,27 @@ pass: each row's proof is built from the proofs of the rows its firing read.
 It never repairs a missing dependency by consulting a newer row in a mutable
 table. Proofs are shared; repeated references reuse the same proof.
 
-A source rule's premises determine its substitution. Its query is read in the
-flat form congruence lowering emitted it in: each function call matched one
-row, in order. A variable no row holds takes its term from a fact that equates
-it with another variable or computes it. The head is replayed in
-the flat form congruence lowering emitted it in, using recorded constructor
-reads to connect written terms to the representatives used during execution. Multiple conclusions of the same firing
-share this replay. Primitive validators recover source values, including
-container term forms whose element order differs from their runtime layout.
+A rule's premises determine its substitution. Its query is flat: each fact
+that reads a table matched one row, in order. A variable no row holds takes
+its term from a fact that equates it with another variable or computes it.
+The head is flat too, and is replayed action by action, using recorded
+constructor reads to connect written terms to the representatives used during
+execution. Multiple conclusions of the same firing share this replay.
+Primitive validators recover source values, including container term forms
+whose element order differs from their runtime layout.
 
-A lowered rule reads each global it mentions with one query fact, in the order
-the rule first mentions them. That row proves the global's class equals the
-term the global was defined as. The
-lifter states the rule's facts and head over the definition, and uses the row
-to connect it to the class the firing matched. The source checker still sees
-the original binding. Source positions survive through lifting so extensions
-such as the slotted encoding can translate the resulting proof again.
+A rule reads each global it mentions with one query fact, which binds a
+variable to the global's row. That row proves the global's class equals the
+term the global was defined as. The lifter binds the variable to that term,
+states the rule's facts and head over it, and uses the row to connect it to
+the class the firing matched. Source positions survive through lifting so
+extensions such as the slotted encoding can translate the resulting proof
+again.
 
-The result is a proof about the flattened program: each rule step has one
-premise for each flat fact. [`flatten::lift`](super::flatten::lift) then
-restores the original nested patterns. The resulting certificate mentions
-source rules and equality steps; it does not mention parent tables, provenance
-IDs, or maintenance rules.
+The result is a proof about the program congruence lowering took: each rule
+step has one premise for each fact of the lowered rule.
+[`Lowered::lift`](super::pipeline::Lowered::lift) then undoes the passes
+before congruence lowering, which restores the rule's nested patterns and its
+uses of globals. The resulting certificate mentions source rules and equality
+steps; it does not mention parent tables, provenance IDs, or maintenance
+rules.

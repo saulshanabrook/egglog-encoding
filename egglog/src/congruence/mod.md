@@ -1,8 +1,9 @@
 # Lowering congruence
 
 The congruence pass replaces implicit equality maintenance with ordinary tables,
-rules, and schedules. Its input is typed source code with flat queries and
-lowered global bindings. Its output contains no proof operations.
+rules, and schedules. Its input is a typed program whose globals are table
+rows and whose queries and action lists are
+[flat](crate::proofs::flatten). Its output contains no proof operations.
 
 Clients that translate results back need to know what a generated command
 does. Each command whose actions can establish an equality carries a tag
@@ -11,15 +12,10 @@ one term got two parents or two e-classes, a parent link was compressed, or
 some columns of a function's row were rebuilt. Tags name rules and functions
 and number actions as the input program does.
 
-A query fact is flattened before it is lowered, so that each call is bound to
-its own variable and applied to variables and literals. A client that reads
-the rows a rule matched flattens its facts the same way and meets its function
-calls in the same order.
-
-An action list is flattened before it is lowered, so that each action applies
-one call to variables and literals. A client that replays a rule's or a
-command's actions flattens them the same way and meets its writes in the same
-order.
+Each fact of a query lowers to one fact, and each action to one action. A
+lowered query therefore matches one row for each input fact that reads a
+table, in order, and lowered actions make their writes in the order of the
+input actions.
 
 For each equality sort, a parent table maps a value to a smaller representative.
 When two writes give the same key different parents, the merge keeps the
@@ -29,8 +25,8 @@ two parent links. These are ordinary function merges and rule actions.
 A source constructor becomes a table keyed by its arguments, with one output
 holding its representative. Interning reuses an existing output or allocates
 one for a missing key. A collision relates the two outputs through the parent
-table. When a constructor is unioned with an available value, constructing its
-row directly into that value can avoid allocating an intermediate value.
+table. A `union` that holds a constructor call writes the call's row with the
+other operand as its e-class, which allocates no intermediate value.
 
 A table of global bindings is lowered as the custom function it is declared
 as, keyed by the binding's name.

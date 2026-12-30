@@ -101,7 +101,7 @@ pub(crate) struct Lowered<'a> {
 
 impl<'a> Lowered<'a> {
     /// `program` is a checking program. The tables of its globals are named
-    /// afresh, so they differ from those of the program that ran.
+    /// afresh, so their names can differ from those of the program that ran.
     pub(crate) fn new(program: &'a [ResolvedNCommand]) -> Self {
         let mut rules = HashMap::default();
         let mut functions = HashMap::default();

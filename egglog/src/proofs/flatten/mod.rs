@@ -1,9 +1,9 @@
 #![doc = include_str!("mod.md")]
 
 pub(crate) mod flat;
-mod lift;
+mod lifting;
 
-pub(crate) use lift::lift;
+pub(crate) use lifting::lift;
 
 use flat::reads_table;
 
