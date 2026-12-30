@@ -334,10 +334,8 @@ impl EGraph {
             // Sorts are already declared during typechecking
             ResolvedNCommand::Sort { name, uf, .. } => {
                 // Restore the sort's UF metadata into proof_state.
-                if let Some((uf_ctor, _)) = uf {
-                    self.proof_state
-                        .uf_parent
-                        .insert(name.clone(), uf_ctor.clone());
+                if let Some(parent) = uf {
+                    self.proof_state.uf_parent.insert(name.clone(), parent);
                 }
                 log::info!("Declared sort {name}.")
             }

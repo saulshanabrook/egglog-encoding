@@ -757,7 +757,7 @@ pub fn add_sort(egraph: &mut EGraph, name: &str) -> Result<Vec<CommandOutput>, E
         name: name.to_owned(),
         presort_and_args: None,
         uf: None,
-        container_rebuild: None,
+        primitives: None,
         unionable: true,
     }])
 }

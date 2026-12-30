@@ -6,12 +6,14 @@ use crate::util::FreshGen;
 impl CongruencePass<'_> {
     pub(super) fn declare_parent(&mut self, sort: &str) -> Vec<LoweredCommand> {
         let parent = self.parent(sort);
+        let canon = self.canonicalizer(sort);
         let name = self.parser.symbol_gen.fresh("uf_path_compress");
         let table = format!(
             "(function {parent} ({sort}) {sort}
                :merge ((set ({parent} (ordering-max old new)) (ordering-min old new))
                        (ordering-min old new))
-               :unextractable :internal-hidden :internal-identity-vals 1)"
+               :unextractable :internal-hidden :internal-identity-vals 1
+               :internal-primitives ((canon {canon})))"
         );
         let ruleset = &self.state.compression;
         let compress = format!(

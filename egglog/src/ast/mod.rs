@@ -20,27 +20,6 @@ use egglog_ast::util::ListDisplay;
 pub use expr::*;
 pub use parse::*;
 
-/// A container sort's rebuild-primitive names, carried on its `(sort …)` as the
-/// `:internal-container-rebuild` annotation. Everything else needed to register
-/// the primitives is recovered from `proof_state` at register time.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ContainerRebuildSpec {
-    /// The value-rebuild primitive.
-    pub internal_rebuild_prim: String,
-    /// Read trace primitive and its vector-of-evidence output sort.
-    pub internal_read_trace: Option<Box<(String, String)>>,
-}
-
-impl Display for ContainerRebuildSpec {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "(container-rebuild-spec {}", self.internal_rebuild_prim)?;
-        if let Some((primitive, sort)) = self.internal_read_trace.as_deref() {
-            write!(f, " :reads {primitive} {sort}")?;
-        }
-        write!(f, ")")
-    }
-}
-
 /// A lowered rule plus the execution options needed to rebuild it for scheduling.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledRule {
@@ -95,14 +74,11 @@ where
         span: Span,
         name: String,
         presort_and_args: Option<(String, Vec<GenericExpr<String, String>>)>,
-        /// This sort's union-find table (scanned by extraction's
-        /// `find_canonical`) and, when a lowering pass names one, the
-        /// primitive that returns a term's leader in it.
-        uf: Option<(String, Option<String>)>,
-        /// For container sorts under the term/proof encoding: the spec for the
-        /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
-        /// as the `:internal-container-rebuild` annotation.
-        container_rebuild: Option<ContainerRebuildSpec>,
+        /// This sort's union-find table, from `:internal-uf`. Extraction's
+        /// `find_canonical` scans it.
+        uf: Option<String>,
+        /// The primitives a container sort's declaration registers.
+        primitives: Option<ContainerPrimitives>,
         /// Whether values of this sort can be unioned.
         /// Defaults to true for user-defined sorts.
         /// Set to false for relations and term tables that should not allow union.
@@ -175,14 +151,14 @@ where
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             } => GenericCommand::Sort {
                 span: span.clone(),
                 name: name.clone(),
                 presort_and_args: presort_and_args.clone(),
                 uf: uf.clone(),
-                container_rebuild: container_rebuild.clone(),
+                primitives: primitives.clone(),
                 unionable: *unionable,
             },
             GenericNCommand::Function(f) => match f.subtype {
@@ -328,14 +304,14 @@ where
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             } => GenericNCommand::Sort {
                 span,
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             },
             GenericNCommand::Function(func) => GenericNCommand::Function(func.visit_exprs(f)),
@@ -662,13 +638,10 @@ where
         span: Span,
         name: String,
         presort_and_args: Option<(String, Vec<Expr>)>,
-        /// The union-find `(constructor, optional function-index)` table names
-        /// for this sort (see [`GenericNCommand::Sort`]).
-        uf: Option<(String, Option<String>)>,
-        /// For container sorts under the term/proof encoding: the spec for the
-        /// container's rebuild primitives (see [`ContainerRebuildSpec`]), carried
-        /// as the `:internal-container-rebuild` annotation.
-        container_rebuild: Option<ContainerRebuildSpec>,
+        /// See [`GenericNCommand::Sort`].
+        uf: Option<String>,
+        /// See [`GenericNCommand::Sort`].
+        primitives: Option<ContainerPrimitives>,
         /// Whether values of this sort can be unioned.
         /// Defaults to true for user-defined sorts.
         /// Set to false for relations and term tables that should not allow union.
@@ -1128,23 +1101,20 @@ where
                 ..
             } => {
                 write!(f, "(sort {name}")?;
-                if let Some((uf_ctor, canonicalizer)) = uf {
-                    write!(f, " :internal-uf {uf_ctor}")?;
-                    if let Some(canonicalizer) = canonicalizer {
-                        write!(f, " {canonicalizer}")?;
-                    }
+                if let Some(parent) = uf {
+                    write!(f, " :internal-uf {parent}")?;
                 }
                 write!(f, ")")
             }
             GenericCommand::Sort {
                 name,
                 presort_and_args: Some((name2, args)),
-                container_rebuild,
+                primitives,
                 ..
             } => {
                 write!(f, "(sort {name} ({name2} {})", ListDisplay(args, " "))?;
-                if let Some(spec) = container_rebuild {
-                    write!(f, " :internal-container-rebuild {spec}")?;
+                if let Some(primitives) = primitives {
+                    write!(f, " :internal-primitives {primitives}")?;
                 }
                 write!(f, ")")
             }
@@ -1480,6 +1450,9 @@ pub struct TablePrimitives {
     pub intern: Option<String>,
     /// `root`: reads the first output of the row with a key.
     pub root: Option<String>,
+    /// `canon`: reads the first output of the row with a key, or returns a
+    /// fallback when there is no such row.
+    pub canon: Option<String>,
     /// `evidence`: read the second and the third output of the row with a
     /// key, or return a fallback when there is no such row.
     pub evidence: Option<(String, String)>,
@@ -1498,6 +1471,7 @@ impl TablePrimitives {
         Self {
             intern: self.intern.map(&mut *f),
             root: self.root.map(&mut *f),
+            canon: self.canon.map(&mut *f),
             evidence: self.evidence.map(|(proof, index)| (f(proof), f(index))),
             record: self.record.map(&mut *f),
         }
@@ -1513,6 +1487,9 @@ impl Display for TablePrimitives {
         if let Some(name) = &self.root {
             entries.push(format!("(root {name})"));
         }
+        if let Some(name) = &self.canon {
+            entries.push(format!("(canon {name})"));
+        }
         if let Some((proof, index)) = &self.evidence {
             entries.push(format!("(evidence {proof} {index})"));
         }
@@ -1520,6 +1497,29 @@ impl Display for TablePrimitives {
             entries.push(format!("(record {name})"));
         }
         write!(f, "({})", entries.join(" "))
+    }
+}
+
+/// The names of the primitives a container sort's declaration registers,
+/// written `:internal-primitives ((rebuild <name>) (reads <name> <sort>)?)`.
+/// The passes that lower a program generate the names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ContainerPrimitives {
+    /// `rebuild`: returns the container with each element replaced by its
+    /// leader.
+    pub rebuild: String,
+    /// `reads`: returns the evidence of each row `rebuild` reads for a
+    /// container, as a value of the named sort.
+    pub reads: Option<(String, String)>,
+}
+
+impl Display for ContainerPrimitives {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "((rebuild {})", self.rebuild)?;
+        if let Some((name, sort)) = &self.reads {
+            write!(f, " (reads {name} {sort})")?;
+        }
+        write!(f, ")")
     }
 }
 
@@ -2037,7 +2037,7 @@ where
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             } => GenericCommand::Sort {
                 span,
@@ -2056,13 +2056,10 @@ where
                         .collect();
                     (name, args)
                 }),
-                uf: uf.map(|(ctor, canonicalizer)| (fun(ctor), canonicalizer.map(&mut *fun))),
-                container_rebuild: container_rebuild.map(|spec| ContainerRebuildSpec {
-                    internal_rebuild_prim: fun(spec.internal_rebuild_prim),
-                    internal_read_trace: spec.internal_read_trace.map(|trace| {
-                        let (primitive, sort) = *trace;
-                        Box::new((fun(primitive), fun(sort)))
-                    }),
+                uf: uf.map(&mut *fun),
+                primitives: primitives.map(|primitives| ContainerPrimitives {
+                    rebuild: fun(primitives.rebuild),
+                    reads: primitives.reads.map(|(name, sort)| (fun(name), fun(sort))),
                 }),
                 unionable,
             },
@@ -2370,14 +2367,14 @@ where
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             } => GenericCommand::Sort {
                 span,
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             },
             GenericCommand::Datatype {

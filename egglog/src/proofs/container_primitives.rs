@@ -1,89 +1,33 @@
 //! Runtime traversal of container values and their recorded equality reads.
 
 use crate::exec_state::{Internal, RegistrySealed};
-use crate::sort::VecContainer;
+use crate::sort::{PairContainer, VecContainer};
 use crate::*;
 
-/// Register an eq-sort's single-term canonicalization primitive, so a rebuild
-/// rule can canonicalize a term in its action:
-/// `uf_canon : (S S) -> S` — `(term fallback)`, the term's `@UF_<S>` leader, or
-/// `fallback` when it has no row. Callers pass the term itself, making it
-/// leader-or-self.
-///
-/// It reads `@UF_<S>`, so it is sound only in the action of a rule whose body
-/// joins the driving `@UF` delta.
-pub(crate) fn register_uf_canon(eg: &mut EGraph, sort_name: &str, uf_name: &str, name: &str) {
-    let Some(sort) = eg.get_sort_by_name(sort_name).cloned() else {
-        return;
-    };
-    let table = uf_name.to_string();
-    eg.add_internal_primitive(
-        UfCanonCol {
-            name: name.to_owned(),
-            key_sort: sort.clone(),
-            out_sort: sort,
-        },
-        WriteState::valid_contexts(),
-        move |egraph, _| egraph.register_view_column_read(table.clone(), 1, 0),
-    );
-}
-
-/// One column of an eq-sort's `@UF_<S>` row, read by term with a fallback (see
-/// [`register_uf_canon`]).
-#[derive(Clone)]
-struct UfCanonCol {
-    name: String,
-    key_sort: ArcSort,
-    out_sort: ArcSort,
-}
-
-impl Primitive for UfCanonCol {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
-        // (term fallback) -> column
-        SimpleTypeConstraint::new(
-            &self.name,
-            vec![
-                self.key_sort.clone(),
-                self.out_sort.clone(),
-                self.out_sort.clone(),
-            ],
-            span.clone(),
-        )
-        .into_box()
-    }
-}
-
-/// Register a container sort's rebuild primitives from its
-/// [`ContainerRebuildSpec`]. Called when a container Sort command carrying an
-/// `:internal-container-rebuild` annotation is typechecked, so the primitives
-/// exist before the rebuild rules — both during encoding and on re-parse.
-pub(crate) fn register_container_rebuild_from_spec(
+/// Register the primitives a container sort's declaration names.
+pub(crate) fn register_container_primitives(
     eg: &mut EGraph,
     sort_name: &str,
-    spec: &ContainerRebuildSpec,
+    primitives: &ContainerPrimitives,
 ) {
     let Some(container_sort) = eg.get_sort_by_name(sort_name).cloned() else {
         return;
     };
     // Each element eq-sort's single UF table, recovered from proof_state (filled
-    // by the element sorts' `:internal-uf` on re-parse) rather than the spec.
+    // by the element sorts' `:internal-uf` on re-parse).
     let mut uf_names = HashMap::default();
     collect_element_uf_names(eg, &container_sort, &mut uf_names);
 
     eg.add_read_primitive(
         ContainerRebuild {
-            name: spec.internal_rebuild_prim.clone(),
+            name: primitives.rebuild.clone(),
             container_sort: container_sort.clone(),
             uf_names: uf_names.clone(),
         },
         None,
     );
 
-    if let Some((name, output)) = spec.internal_read_trace.as_deref() {
+    if let Some((name, output)) = &primitives.reads {
         let output = eg
             .get_sort_by_name(output)
             .expect("the provenance pass declares its trace sort")
@@ -190,7 +134,7 @@ where
 
 /// A term-encoding primitive that canonicalizes a container value's elements to
 /// their union-find leaders (recursing through nested containers). Registered
-/// per container sort by `container_rebuild_prim` and
+/// per container sort and
 /// invoked from the container-column arm of the rebuild rules. It reads the
 /// single `UF_<E>` tables, so it is only valid in a `:naive` rule (read-context body).
 #[derive(Clone)]
@@ -222,9 +166,9 @@ impl ReadPrim for ContainerRebuild {
     }
 }
 
-/// Dependencies read by a container traversal: each row's firing ID followed by
-/// its write index. Interpreting those rows as equalities belongs to the
-/// congruence lifter.
+/// The evidence of each row a container's rebuild reads: a vector of pairs of
+/// the row's firing ID and its write index. Interpreting those rows as
+/// equalities belongs to the congruence lifter.
 #[derive(Clone)]
 struct ContainerReadTrace {
     name: String,
@@ -255,7 +199,7 @@ impl ReadPrim for ContainerReadTrace {
             sort: &ArcSort,
             value: Value,
             seen: &mut HashSet<Value>,
-            reads: &mut Vec<Value>,
+            reads: &mut Vec<(Value, Value)>,
         ) {
             for (element_sort, element) in sort.inner_values(state.container_values(), value) {
                 if element_sort.is_eq_sort() {
@@ -264,22 +208,30 @@ impl ReadPrim for ContainerReadTrace {
                             lookup_uf_row(state, tables, &element_sort, element, true)
                         && leader != element
                     {
-                        reads.extend([firing, index]);
+                        reads.push((firing, index));
                     }
                 } else if element_sort.is_eq_container_sort() {
                     collect(state, tables, &element_sort, element, seen, reads);
                 }
             }
         }
-        let mut data = Vec::new();
+        let mut reads = Vec::new();
         collect(
             &state,
             &self.tables,
             &self.input,
             args[0],
             &mut HashSet::default(),
-            &mut data,
+            &mut reads,
         );
+        let pair = |(first, second)| PairContainer {
+            do_rebuild_first: false,
+            do_rebuild_second: false,
+            first,
+            second,
+        };
+        let data = reads.into_iter().map(pair);
+        let data = data.map(|read| state.register_container(read)).collect();
         Some(state.register_container(VecContainer {
             do_rebuild: false,
             data,

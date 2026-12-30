@@ -4,7 +4,8 @@ expression: program
 ---
 (sort @Proof)
 (constructor @Missing () @Proof :internal-hidden)
-(sort @ReadTrace (Vec @Proof))
+(sort @Evidence (Pair @Proof i64))
+(sort @ReadTrace (Vec @Evidence))
 (ruleset @parent)
 (ruleset @rebuilding)
 (ruleset @rebuilding_cleanup)

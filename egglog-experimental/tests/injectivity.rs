@@ -114,7 +114,7 @@ fn markings_require_one_existing_ordinary_constructor_and_supported_sorts() {
                 name: "Token".into(),
                 presort_and_args: None,
                 uf: None,
-                container_rebuild: None,
+                primitives: None,
                 unionable: false,
             }])
             .unwrap();

@@ -205,6 +205,7 @@ fn parse_table_primitives(sexp: &Sexp<'_>) -> Result<TablePrimitives, ParseError
         match (kind, names.len()) {
             ("intern", 1) => primitives.intern = Some(name(0)?),
             ("root", 1) => primitives.root = Some(name(0)?),
+            ("canon", 1) => primitives.canon = Some(name(0)?),
             ("evidence", 2) => primitives.evidence = Some((name(0)?, name(1)?)),
             ("record", 1) => primitives.record = Some(name(0)?),
             _ => return error!(span, "unknown table primitive {kind}"),
@@ -213,33 +214,23 @@ fn parse_table_primitives(sexp: &Sexp<'_>) -> Result<TablePrimitives, ParseError
     Ok(primitives)
 }
 
-/// Parse the `:internal-container-rebuild` annotation value (see
-/// [`ContainerRebuildSpec`]). The dual of its `Display`.
-fn parse_container_rebuild_spec(sexp: &Sexp<'_>) -> Result<ContainerRebuildSpec, ParseError> {
-    let (head, items, span) = sexp.expect_call("container-rebuild spec")?;
-    if head != "container-rebuild-spec" {
-        return error!(span, "expected (container-rebuild-spec ...)");
-    }
-    let (prim, trace) = match items {
-        [prim] => (prim, None),
-        [prim, flag, trace, sort] if flag.expect_atom("read trace flag")? == ":reads" => (
-            prim,
-            Some((
-                trace.expect_atom("trace primitive")?,
-                sort.expect_atom("trace sort")?,
-            )),
-        ),
-        _ => {
-            return error!(
-                span,
-                "container-rebuild-spec needs a primitive name and an optional read trace"
-            );
+/// Parse a container sort's `:internal-primitives` annotation value. The dual
+/// of [`ContainerPrimitives`]'s `Display`.
+fn parse_container_primitives(sexp: &Sexp<'_>) -> Result<ContainerPrimitives, ParseError> {
+    let (mut rebuild, mut reads) = (None, None);
+    for entry in sexp.expect_list("container primitives")? {
+        let (kind, names, span) = entry.expect_call("container primitive")?;
+        let name = |at: usize| names[at].expect_atom("primitive name");
+        match (kind, names.len()) {
+            ("rebuild", 1) => rebuild = Some(name(0)?),
+            ("reads", 2) => reads = Some((name(0)?, name(1)?)),
+            _ => return error!(span, "unknown container primitive {kind}"),
         }
+    }
+    let Some(rebuild) = rebuild else {
+        return error!(sexp.span(), "a container sort's primitives include rebuild");
     };
-    Ok(ContainerRebuildSpec {
-        internal_rebuild_prim: prim.expect_atom("container rebuild primitive name")?,
-        internal_read_trace: trace.map(Box::new),
-    })
+    Ok(ContainerPrimitives { rebuild, reads })
 }
 
 pub trait Macro<T>: Send + Sync {
@@ -498,23 +489,21 @@ impl Parser {
                         name: self.parse_name(name, "sort name")?,
                         presort_and_args: None,
                         uf: None,
-                        container_rebuild: None,
+                        primitives: None,
                         unionable: true,
                     }],
                     [name, call @ Sexp::List(..), rest @ ..] => {
                         let (func, args, _) = call.expect_call("container sort declaration")?;
-                        // Container sorts may carry an :internal-container-rebuild
-                        // spec (emitted by the term/proof encoder).
-                        let mut container_rebuild = None;
+                        let mut primitives = None;
                         for (key, val) in self.parse_options(rest)? {
                             match (key, val) {
-                                (":internal-container-rebuild", [spec]) => {
-                                    container_rebuild = Some(parse_container_rebuild_spec(spec)?);
+                                (":internal-primitives", [names]) => {
+                                    primitives = Some(parse_container_primitives(names)?);
                                 }
                                 _ => {
                                     return error!(
                                         span,
-                                        "usage:\n(sort <name> (<container sort> <argument sort>*) [:internal-container-rebuild <spec>])"
+                                        "usage:\n(sort <name> (<container sort> <argument sort>*) [:internal-primitives (<primitive>*)])"
                                     );
                                 }
                             }
@@ -527,28 +516,22 @@ impl Parser {
                                 map_fallible(args, self, Self::parse_expr)?,
                             )),
                             uf: None,
-                            container_rebuild,
+                            primitives,
                             unionable: true,
                         }]
                     }
                     [name, rest @ ..] => {
                         // Parse :internal-uf.
-                        let mut uf: Option<(String, Option<String>)> = None;
+                        let mut uf = None;
                         for (key, val) in self.parse_options(rest)? {
                             match (key, val) {
                                 (":internal-uf", [uf_ctor]) => {
-                                    uf = Some((uf_ctor.expect_atom("uf constructor name")?, None));
-                                }
-                                (":internal-uf", [uf_ctor, canonicalizer]) => {
-                                    uf = Some((
-                                        uf_ctor.expect_atom("uf constructor name")?,
-                                        Some(canonicalizer.expect_atom("uf canonicalizer name")?),
-                                    ));
+                                    uf = Some(uf_ctor.expect_atom("uf constructor name")?);
                                 }
                                 _ => {
                                     return error!(
                                         span,
-                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor> [<uf-canonicalizer>])\n(sort <name> (<container sort> <argument sort>*))"
+                                        "usages:\n(sort <name>)\n(sort <name> :internal-uf <uf-constructor>)\n(sort <name> (<container sort> <argument sort>*))"
                                     );
                                 }
                             }
@@ -558,7 +541,7 @@ impl Parser {
                             name: self.parse_name(name, "sort name")?,
                             presort_and_args: None,
                             uf,
-                            container_rebuild: None,
+                            primitives: None,
                             unionable: true,
                         }]
                     }

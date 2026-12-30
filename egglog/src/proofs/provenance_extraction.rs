@@ -2,7 +2,7 @@
 
 use super::ground::fail;
 use super::provenance::ActionList;
-use crate::sort::VecContainer;
+use crate::sort::{PairContainer, VecContainer};
 use crate::util::{HashMap, HashSet};
 use crate::{EGraph, Error, Value};
 use egglog_bridge::TableAction;
@@ -219,14 +219,18 @@ impl<'a> Reader<'a> {
         let evidence = |columns: &[Value]| -> Vec<Evidence> {
             columns.chunks(2).map(|pair| (pair[0], pair[1])).collect()
         };
+        let containers = graph.backend.container_values();
         let mut traced = Vec::new();
         for &trace in &row[traces..id_column] {
-            let values = graph
-                .backend
-                .container_values()
+            let reads = containers
                 .get_val::<VecContainer>(trace)
                 .ok_or_else(|| fail("missing recorded read trace"))?;
-            traced.extend(evidence(&values.data));
+            for &read in &reads.data {
+                let read = containers
+                    .get_val::<PairContainer>(read)
+                    .ok_or_else(|| fail("missing recorded read"))?;
+                traced.push((read.first, read.second));
+            }
         }
         let firing = Rc::new(Firing {
             vars: row[..vars].into(),

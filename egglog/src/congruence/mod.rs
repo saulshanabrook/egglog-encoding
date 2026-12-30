@@ -6,7 +6,7 @@ pub(crate) mod query;
 
 use crate::ArcSort;
 use crate::ast::{
-    Change, Command, ContainerRebuildSpec, FunctionSubtype, GenericRunConfig, GenericSchedule,
+    Change, Command, ContainerPrimitives, FunctionSubtype, GenericRunConfig, GenericSchedule,
     Literal, Parser, ResolvedAction, ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand,
     ResolvedRule, ResolvedSchedule, RunConfig, Schedule,
 };
@@ -428,21 +428,13 @@ impl<'a> CongruencePass<'a> {
                 unionable,
                 ..
             } => {
-                let (uf, container_rebuild) = if presort_and_args.is_some() {
-                    let primitive = self.parser.symbol_gen.fresh("container_rebuild");
-                    self.state
-                        .containers
-                        .insert(name.clone(), primitive.clone());
-                    (
-                        None,
-                        Some(ContainerRebuildSpec {
-                            internal_rebuild_prim: primitive,
-                            internal_read_trace: None,
-                        }),
-                    )
+                let (uf, primitives) = if presort_and_args.is_some() {
+                    let rebuild = self.parser.symbol_gen.fresh("container_rebuild");
+                    self.state.containers.insert(name.clone(), rebuild.clone());
+                    let reads = None;
+                    (None, Some(ContainerPrimitives { rebuild, reads }))
                 } else {
-                    let uf = (self.parent(name), Some(self.canonicalizer(name)));
-                    (Some(uf), None)
+                    (Some(self.parent(name)), None)
                 };
                 let sort = Command::Sort {
                     span: span.clone(),
@@ -450,7 +442,7 @@ impl<'a> CongruencePass<'a> {
                     presort_and_args: presort_and_args.clone(),
                     uf,
                     unionable: *unionable,
-                    container_rebuild,
+                    primitives,
                 };
                 let mut commands = vec![sort.into()];
                 if presort_and_args.is_none() {

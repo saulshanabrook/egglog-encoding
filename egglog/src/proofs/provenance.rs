@@ -173,8 +173,10 @@ pub(crate) fn instrument(
         let sort = pass.state.sort.clone();
         let missing = pass.state.missing.clone();
         let trace_sort = pass.state.trace_sort.clone();
+        let evidence = pass.parser.symbol_gen.fresh("Evidence");
         commands.extend(pass.parse(&format!(
-            "(sort {sort}) (constructor {missing} () {sort} :internal-hidden) (sort {trace_sort} (Vec {sort}))"
+            "(sort {sort}) (constructor {missing} () {sort} :internal-hidden)
+             (sort {evidence} (Pair {sort} i64)) (sort {trace_sort} (Vec {evidence}))"
         )));
         pass.state.id_sorts.insert(sort);
         pass.state.id_sorts.insert(trace_sort);
@@ -776,23 +778,18 @@ impl Instrument<'_> {
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 ..
             } => {
-                if let Some((parent, canonicalizer)) = uf {
-                    if let Some(reader) = canonicalizer {
-                        self.state.readers.insert(reader.clone(), parent.clone());
-                        self.state.canonicalizers.insert(reader.clone());
-                    }
+                if uf.is_some() {
                     self.state.id_sorts.insert(name.clone());
                 }
-                if let Some(spec) = container_rebuild {
+                if let Some(primitives) = primitives {
                     let trace = self.parser.symbol_gen.fresh("read_trace");
                     self.state
                         .trace_readers
-                        .insert(spec.internal_rebuild_prim.clone(), trace.clone());
-                    spec.internal_read_trace =
-                        Some(Box::new((trace, self.state.trace_sort.clone())));
+                        .insert(primitives.rebuild.clone(), trace.clone());
+                    primitives.reads = Some((trace, self.state.trace_sort.clone()));
                 }
                 fn mentions(expr: &Expr, sorts: &HashSet<String>) -> bool {
                     match expr {
@@ -827,6 +824,10 @@ impl Instrument<'_> {
                 }
                 if let Some(root) = &primitives.root {
                     self.state.readers.insert(root.clone(), name.clone());
+                }
+                if let Some(canon) = &primitives.canon {
+                    self.state.readers.insert(canon.clone(), name.clone());
+                    self.state.canonicalizers.insert(canon.clone());
                 }
                 let evidence = (
                     self.parser.symbol_gen.fresh("firing_of"),

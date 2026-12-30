@@ -85,18 +85,20 @@ pub(crate) fn register_table_primitives(eg: &mut EGraph, decl: &ResolvedFunction
             eg.add_read_primitive(reader, None);
         }
     }
-    if let Some((proof, index)) = &primitives.evidence {
-        for (column, name) in (1..out_sorts.len()).zip([proof, index]) {
-            let reader = ViewProof {
-                name: name.clone(),
-                key_sorts: key_sorts.clone(),
-                proof_sort: out_sorts[column].clone(),
-            };
-            let table = decl.name.clone();
-            eg.add_internal_primitive(reader, WriteState::valid_contexts(), move |egraph, _| {
-                egraph.register_view_column_read(table.clone(), n_keys, column)
-            });
-        }
+    let canon = primitives.canon.iter().map(|name| (0, name));
+    let evidence = primitives.evidence.iter();
+    let evidence = evidence.flat_map(|(firing, write)| [(1, firing), (2, write)]);
+    let columns = canon.chain(evidence);
+    for (column, name) in columns.filter(|(column, _)| *column < out_sorts.len()) {
+        let reader = ColumnRead {
+            name: name.clone(),
+            key_sorts: key_sorts.clone(),
+            column_sort: out_sorts[column].clone(),
+        };
+        let table = decl.name.clone();
+        eg.add_internal_primitive(reader, WriteState::valid_contexts(), move |egraph, _| {
+            egraph.register_view_column_read(table.clone(), n_keys, column)
+        });
     }
     if let Some(name) = &primitives.record
         && let Some((id_sort, arg_sorts)) = key_sorts.split_last()
@@ -171,31 +173,32 @@ impl Primitive for Intern {
     }
 }
 
-/// Reads one evidence column of a view's row by its key.
+/// A table's `canon` and `evidence` primitives: each reads one output column
+/// of a row by its key.
 ///
-/// Signature `(keys… fallback) -> evidence`: the column of the row with these
-/// keys, or `fallback` when the view has no such row.
+/// Signature `(keys… fallback) -> column`: the column of the row with these
+/// keys, or `fallback` when the table has no such row.
 #[derive(Clone)]
-struct ViewProof {
+struct ColumnRead {
     name: String,
     key_sorts: Vec<ArcSort>,
-    proof_sort: ArcSort,
+    column_sort: ArcSort,
 }
 
-impl Primitive for ViewProof {
+impl Primitive for ColumnRead {
     fn name(&self) -> &str {
         &self.name
     }
     fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
-        // (keys… fallback_proof) -> proof
+        // (keys… fallback) -> column
         let mut sig = self.key_sorts.clone();
-        sig.push(self.proof_sort.clone());
-        sig.push(self.proof_sort.clone());
+        sig.push(self.column_sort.clone());
+        sig.push(self.column_sort.clone());
         SimpleTypeConstraint::new(&self.name, sig, span.clone()).into_box()
     }
 
     fn infer_action_output(&self, _args: &[core::AtomTerm], _types: &TypeInfo) -> Option<ArcSort> {
-        Some(self.proof_sort.clone())
+        Some(self.column_sort.clone())
     }
 }
 

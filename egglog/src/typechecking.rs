@@ -1,9 +1,7 @@
 use std::hash::Hasher;
 
 use crate::Context;
-use crate::proofs::container_primitives::{
-    register_container_rebuild_from_spec, register_uf_canon,
-};
+use crate::proofs::container_primitives::register_container_primitives;
 use crate::proofs::table_primitives::register_table_primitives;
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
@@ -854,7 +852,7 @@ impl EGraph {
                 name,
                 presort_and_args,
                 uf,
-                container_rebuild,
+                primitives,
                 unionable,
             } => {
                 // Note this is bad since typechecking should be pure and idempotent
@@ -865,31 +863,24 @@ impl EGraph {
                     self.type_info.non_unionable_sorts.insert(name.clone());
                 }
                 // Record this sort's UF table in proof_state (as run_command
-                // also does) so the container rebuild registration below can
+                // also does) so the container primitives registered below can
                 // recover it.
-                if let Some((uf_ctor, canonicalizer)) = uf {
+                if let Some(parent) = uf {
                     self.proof_state
                         .uf_parent
-                        .insert(name.clone(), uf_ctor.clone());
-                    // The rebuild rules canonicalize a term in their action
-                    // through this.
-                    if let Some(canonicalizer) = canonicalizer {
-                        register_uf_canon(self, name, uf_ctor, canonicalizer);
-                    }
+                        .insert(name.clone(), parent.clone());
                 }
-                // A container sort under the term/proof encoding carries a spec
-                // for its rebuild primitives; register them here so they are
-                // available both during encoding and when the desugared program
-                // is re-parsed.
-                if let Some(spec) = container_rebuild {
-                    register_container_rebuild_from_spec(self, name, spec);
+                // Registered here so a replayed lowered program can resolve
+                // them.
+                if let Some(primitives) = primitives {
+                    register_container_primitives(self, name, primitives);
                 }
                 ResolvedNCommand::Sort {
                     span: span.clone(),
                     name: name.clone(),
                     presort_and_args: presort_and_args.clone(),
                     uf: uf.clone(),
-                    container_rebuild: container_rebuild.clone(),
+                    primitives: primitives.clone(),
                     unionable: *unionable,
                 }
             }

@@ -70,7 +70,7 @@ pub(crate) fn desugar_command(
                         name,
                         presort_and_args: None,
                         uf: None,
-                        container_rebuild: None,
+                        primitives: None,
                         unionable: true,
                     });
                 }
@@ -90,7 +90,7 @@ pub(crate) fn desugar_command(
                     name,
                     presort_and_args: Some((sort, args)),
                     uf: None,
-                    container_rebuild: None,
+                    primitives: None,
                     unionable: true,
                 });
             }
@@ -137,14 +137,14 @@ pub(crate) fn desugar_command(
             name,
             presort_and_args,
             uf,
-            container_rebuild,
+            primitives,
             unionable,
         } => vec![NCommand::Sort {
             span,
             name,
             presort_and_args,
             uf,
-            container_rebuild,
+            primitives,
             unionable,
         }],
         Command::Index {
@@ -332,7 +332,7 @@ pub(crate) fn desugar_prove(parser: &mut Parser, span: Span, query: Vec<Fact>) -
             name: fresh_sort.clone(),
             presort_and_args: None,
             uf: None,
-            container_rebuild: None,
+            primitives: None,
             unionable: false,
         },
         NCommand::Function(FunctionDecl::constructor(
@@ -382,7 +382,7 @@ fn desugar_datatype(span: Span, name: String, variants: Vec<Variant>) -> Vec<NCo
         name: name.clone(),
         presort_and_args: None,
         uf: None,
-        container_rebuild: None,
+        primitives: None,
         unionable: true,
     }]
     .into_iter()
@@ -492,7 +492,7 @@ fn desugar_relation(
             name: fresh_sort.clone(),
             presort_and_args: None,
             uf: None,
-            container_rebuild: None,
+            primitives: None,
             unionable: false,
         },
         NCommand::Function(FunctionDecl::constructor(
