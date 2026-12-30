@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::{
     ArcSort, EGraph, TypeInfo,
     ast::{
-        FunctionRole, FunctionSubtype, GenericCommand, ResolvedAction, ResolvedCommand,
-        ResolvedExpr, ResolvedExprExt, ResolvedFact, RuleEvalMode,
+        FunctionRole, FunctionSubtype, GenericCommand, GenericExpr, ResolvedAction,
+        ResolvedCommand, ResolvedExpr, ResolvedExprExt, ResolvedFact, RuleEvalMode,
     },
     core::ResolvedCall,
     passes::flatten::flat::{FlatFact, reads_table},
@@ -128,9 +128,6 @@ pub fn program_supports_proofs(commands: &[ResolvedCommand], type_info: &TypeInf
 
 /// The name of the first primitive in `expr` without a validator, if any.
 fn expr_primitive_without_validator(expr: &ResolvedExpr) -> Option<String> {
-    use crate::ast::GenericExpr;
-    use crate::core::ResolvedCall;
-
     let mut missing = None;
     expr.walk(
         &mut |e| {
