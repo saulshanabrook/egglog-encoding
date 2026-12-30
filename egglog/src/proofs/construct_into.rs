@@ -67,8 +67,8 @@ fn rewrite(actions: &[ResolvedAction]) -> Vec<(ResolvedAction, usize)> {
             dropped[index] = true;
             continue;
         }
-        // A call moves to the union only past actions that write nothing
-        // and cannot fail, and only if the union alone reads its value.
+        // The index of the `let` whose call this union can take in place of
+        // `var`, if there is one.
         let guest = |var: &str| {
             let bound = *built.get(var)?;
             let between = &actions[bound + 1..index];

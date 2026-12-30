@@ -27,7 +27,10 @@ the bindings nested in both sides.
 
 A computation over primitives alone stays whole. A primitive call is bound
 only where a read takes its value, so every variable the pass adds to a query
-is a column of a row the query matches.
+is a column of a row the query matches. Proof lifting takes the value of each
+such variable from that row. It could not always compute one for a primitive
+nested in a test: `(guard (bool-!= a b))` over e-classes compares them as the
+e-graph holds them, which their terms do not determine.
 
 In an action list, every call is applied to variables and literals, and each
 nested call gets its own `let`:
