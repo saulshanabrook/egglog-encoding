@@ -595,9 +595,8 @@ fn leaves_rows_to_rebuild(action: &ResolvedAction) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::EGraph;
-    use crate::passes::lower;
+    use crate::passes::{Mode, lower};
     use crate::proofs::proof_normal_form::proof_form;
     use rayon::iter::{ParallelBridge, ParallelIterator};
 
@@ -681,19 +680,7 @@ mod tests {
             resolved.extend(source_graph.resolve_command_before_proofs(command).unwrap());
         }
         let normalized = proof_form(resolved, &mut source_graph.parser.symbol_gen);
-        let flat = lower(
-            normalized,
-            &mut source_graph.parser.symbol_gen,
-            &mut source_graph.type_info.global_tables,
-        );
-        let mut state = CongruenceState::new(&mut source_graph.parser.symbol_gen);
-        let program = CongruencePass::lower(
-            &mut source_graph.parser,
-            &source_graph.type_info,
-            &mut state,
-            flat,
-            0,
-        );
+        let program = lower(Mode::TermEncoding, &mut source_graph, normalized).untyped();
         let emitted = program
             .iter()
             .map(|item| item.command.to_string())

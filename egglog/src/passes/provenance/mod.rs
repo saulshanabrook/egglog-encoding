@@ -934,10 +934,10 @@ mod tests {
     use crate::EGraph;
     use crate::TermDag;
     use crate::ast::{ResolvedNCommand, sanitize_internal_names};
+    use crate::passes::congruence::Origin;
     use crate::passes::congruence::lifting::lift;
-    use crate::passes::congruence::{CongruencePass, CongruenceState, Origin};
     use crate::passes::provenance::extraction::Derivations;
-    use crate::passes::{Lowered, lower};
+    use crate::passes::{Lowered, Mode, lower};
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
@@ -1102,14 +1102,7 @@ mod tests {
             source.extend(graph.resolve_command_before_proofs(command).unwrap());
         }
         let source = proof_form(source, &mut graph.parser.symbol_gen);
-        let flat = lower(
-            source.clone(),
-            &mut graph.parser.symbol_gen,
-            &mut graph.type_info.global_tables,
-        );
-        let mut state = CongruenceState::new(&mut graph.parser.symbol_gen);
-        let program =
-            CongruencePass::lower(&mut graph.parser, &graph.type_info, &mut state, flat, 0);
+        let program = lower(Mode::TermEncoding, &mut graph, source.clone()).untyped();
         let mut target = EGraph::default();
         target.parser.symbol_gen = graph.parser.symbol_gen.clone();
         let (commands, origins) = program

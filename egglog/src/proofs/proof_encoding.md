@@ -11,9 +11,9 @@ source ── globals ──> table reads ── flatten ──> flat program �
 source proof <── globals lifter <── flatten lifter <──────────────────────────────── congruence lifter <────────── derivation
 ```
 
-[`crate::passes`] lists the passes before congruence lowering, each with the lifter
-that undoes it. Construct-into changes no conclusion, so no lifter does
-anything for it.
+[`crate::passes`] lists the passes, each with how proofs are lifted back
+through it. Construct-into changes no conclusion, so no lifter does anything
+for it.
 
 This follows the separation in the extended egglog paper: congruence lowering
 produces an ordinary program, instrumentation records its derivations, and a
@@ -22,24 +22,26 @@ runs independently when proofs are disabled.
 
 - Global lowering stores each global in a table for its sort and makes each
   rule read the globals it mentions in its query. Non-proof execution uses
-  the same pass. [`crate::passes::globals::lift`] drops those reads from a proof.
-- [`crate::passes::flatten`] binds nested calls in queries and action lists to variables.
-  Its tree traversal is shared with the slotted encoding. [`crate::passes::flatten::lift`]
-  restores the nested premises.
-- [`mod@crate::passes::construct_into`] lets a `union` hold the constructor call it can build
-  into its other operand's e-class.
-- [`crate::passes::congruence`] replaces built-in equality maintenance with explicit
-  parent tables, collisions, compression, and rebuilding. It emits no proofs.
-- [`crate::passes::provenance`] instruments the resulting tables and rules. It records each
-  firing of a rule, command, or merge with the rows it read, and marks every
-  row with the firing that wrote it.
-- [`crate::passes::provenance::registry`] runs that instrumentation on the lowered program
-  and keeps what the congruence pass says a firing of each action list means.
-- [`crate::passes::congruence::lifting`] interprets the recorded derivations as proofs about
-  the program congruence lowering took. Compression becomes transitivity,
-  collisions become symmetry and transitivity, and rebuilding becomes
-  congruence. Source actions and rules provide the remaining axioms, with
-  their terms and substitutions reconstructed.
+  the same pass. [`crate::passes::globals::lift`] drops those reads from a
+  proof.
+- [`crate::passes::flatten`] binds nested calls in queries and action lists
+  to variables. Its tree traversal is shared with the slotted encoding.
+  [`crate::passes::flatten::lift`] restores the nested premises.
+- [`mod@crate::passes::construct_into`] lets a `union` hold the constructor
+  call it can build into its other operand's e-class.
+- [`crate::passes::congruence`] replaces built-in equality maintenance with
+  explicit parent tables, collisions, compression, and rebuilding. It emits
+  no proofs.
+- [`crate::passes::provenance`] instruments the resulting tables and rules.
+  It records each firing of a rule, command, or merge with the rows it read,
+  and marks every row with the firing that wrote it. Its
+  [registry](crate::passes::provenance::registry) keeps what the congruence
+  pass says a firing of each action list means.
+- [`crate::passes::congruence::lifting`] interprets the recorded derivations
+  as proofs about the program congruence lowering took. Compression becomes
+  transitivity, collisions become symmetry and transitivity, and rebuilding
+  becomes congruence. Source actions and rules provide the remaining axioms,
+  with their terms and substitutions reconstructed.
 - [`proof_extraction`] and the ground-query APIs return proofs in the existing
   format. The independent [`proof_checker`] checks them against the source.
 

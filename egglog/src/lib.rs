@@ -108,10 +108,10 @@ use util::*;
 use crate::ast::desugar::desugar_command;
 use crate::ast::*;
 use crate::core::{GenericActionsExt, ResolvedRuleExt};
-use crate::passes::congruence::{CongruencePass, CongruenceState};
-use crate::passes::lower;
+use crate::passes::congruence::CongruenceState;
 use crate::passes::provenance::ProvenanceState;
 use crate::passes::provenance::registry::ProvenanceRegistry;
+use crate::passes::{Mode, Program, lower, lower_globals};
 use crate::proofs::proof_checker::gather_global_actions;
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
@@ -1987,9 +1987,9 @@ impl EGraph {
                 context,
             )
         })?;
-        let commands = self.lower_source_globals(vec![ResolvedNCommand::CoreAction(
-            ResolvedAction::Expr(expr.span(), resolved),
-        )]);
+        let action = ResolvedAction::Expr(expr.span(), resolved);
+        let program = Program::Typed(vec![ResolvedNCommand::CoreAction(action)]);
+        let commands = lower_globals(program, self).typed();
         let ResolvedNCommand::CoreAction(ResolvedAction::Expr(_, resolved)) =
             commands.into_iter().next().unwrap()
         else {
@@ -2429,18 +2429,15 @@ impl EGraph {
         result
     }
 
-    fn lower_source_globals(&mut self, commands: Vec<ResolvedNCommand>) -> Vec<ResolvedNCommand> {
-        let source_types = self
-            .proof_state
-            .original_typechecking
-            .as_mut()
-            .map(|source| &mut source.type_info)
-            .unwrap_or(&mut self.type_info);
-        remove_globals::remove_globals(
-            commands,
-            &mut self.parser.symbol_gen,
-            &mut source_types.global_tables,
-        )
+    /// How this e-graph runs programs.
+    fn mode(&self) -> Mode {
+        if self.proof_state.proofs_enabled {
+            Mode::Proofs
+        } else if self.proof_state.original_typechecking.is_some() {
+            Mode::TermEncoding
+        } else {
+            Mode::Native
+        }
     }
 
     fn resolve_command_before_proofs(
@@ -2470,7 +2467,7 @@ impl EGraph {
             for command in &typechecked {
                 self.names.check_shadowing(command)?;
             }
-            Ok(self.lower_source_globals(typechecked))
+            Ok(lower(self.mode(), self, typechecked).typed())
         }
     }
 
@@ -2517,48 +2514,13 @@ impl EGraph {
             for command in &per_row_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            // The passes before congruence lowering run on the source type
-            // information, which holds the tables of the globals.
-            let source_types = self.proof_state.original_typechecking.as_mut().unwrap();
-            let lowered = lower(
-                per_row_before_proofs.clone(),
-                &mut self.parser.symbol_gen,
-                &mut source_types.type_info.global_tables,
-            );
-            let numbered_before = self.proof_state.global_actions_numbered;
-            let state = self
-                .congruence_state
-                .get_or_insert_with(|| CongruenceState::new(&mut self.parser.symbol_gen));
-            let types = &self
-                .proof_state
-                .original_typechecking
-                .as_ref()
-                .unwrap()
-                .type_info;
-            let lowered =
-                CongruencePass::lower(&mut self.parser, types, state, lowered, numbered_before);
+            let term_encoding_added =
+                lower(self.mode(), self, per_row_before_proofs.clone()).untyped();
             self.proof_state.global_actions_numbered +=
                 gather_global_actions(&per_row_before_proofs).count();
-            let term_encoding_added = if self.proof_state.proofs_enabled {
-                if self.provenance_state.is_none() {
-                    self.provenance_state = Some(ProvenanceState::new(
-                        self.proof_state.proof_datatype.clone(),
-                        &mut self.parser.symbol_gen,
-                    ));
-                    self.provenance_registry = Some(ProvenanceRegistry::default());
-                }
-                self.provenance_state.as_mut().unwrap().force_naive =
-                    self.proof_state.force_proof_naive;
-                self.provenance_registry.as_mut().unwrap().instrument(
-                    lowered,
-                    &mut self.parser,
-                    self.provenance_state.as_mut().unwrap(),
-                )
-            } else {
-                lowered.into_iter().map(|item| item.command).collect()
-            };
             let mut new_typechecked = vec![];
             for new_cmd in term_encoding_added {
+                let new_cmd = new_cmd.command;
                 let desugared =
                     desugar_command(new_cmd, &mut self.parser, self.proof_state.proof_testing)?;
                 for cmd in &desugared {

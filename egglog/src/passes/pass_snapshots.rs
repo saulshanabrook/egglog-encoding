@@ -1,61 +1,30 @@
-//! Snapshots of the programs in `tests/passes` after each pass of the proof
-//! pipeline, one file per program and pass.
+//! Snapshots of the programs in `tests/passes` after each pass, one file per
+//! program and pass.
 
 use crate::EGraph;
-use crate::ast::ResolvedNCommand;
-use crate::passes::PASSES;
-use crate::passes::congruence::{CongruencePass, CongruenceState};
-use crate::passes::provenance::ProvenanceState;
-use crate::passes::provenance::registry::ProvenanceRegistry;
+use crate::passes::{PASSES, Program};
 use crate::proofs::proof_checker::gather_global_actions;
 
-fn printed(program: &[ResolvedNCommand]) -> String {
-    let commands = program.iter();
-    let commands = commands.map(|command| command.to_command().to_string());
-    commands.collect::<Vec<_>>().join("\n")
-}
-
-/// `source` after each pass of the pipeline, with the pass's name. The first
-/// is the pipeline's input. The passes run one source command at a time, as
-/// the pipeline runs them, and a blank line separates what each source
-/// command became. Generated names differ from a run's, which also typechecks
-/// what the passes emit.
+/// `source` after each pass, with the pass's name. The first is the input of
+/// the passes. The passes run one source command at a time, as an e-graph
+/// runs them, and a blank line separates what each source command became.
+/// Generated names differ from a run's, which also typechecks what the
+/// passes emit.
 fn after_each_pass(source: &str) -> Vec<(&'static str, String)> {
     let mut graph = EGraph::new_with_proofs();
-    let mut congruence = CongruenceState::new(&mut graph.parser.symbol_gen);
-    let mut provenance = ProvenanceState::new(
-        graph.proof_state.proof_datatype.clone(),
-        &mut graph.parser.symbol_gen,
-    );
-    let mut registry = ProvenanceRegistry::default();
-    let mut actions = 0;
     let mut names = vec!["proof_normal_form"];
     names.extend(PASSES.iter().map(|pass| pass.name));
-    names.extend(["congruence_lowering", "provenance_recording"]);
     let mut programs = vec![Vec::new(); names.len()];
     for command in graph.parse_program(None, source).unwrap() {
         let normal = graph.resolve_command_before_proofs(command).unwrap();
-        let mut blocks = vec![printed(&normal)];
-        let types = graph.proof_state.original_typechecking.as_mut().unwrap();
-        let mut program = normal.clone();
+        let actions = gather_global_actions(&normal).count();
+        let mut program = Program::Typed(normal);
+        let mut blocks = vec![program.to_string()];
         for pass in &PASSES {
-            let tables = &mut types.type_info.global_tables;
-            program = (pass.lower)(program, &mut graph.parser.symbol_gen, tables);
-            blocks.push(printed(&program));
+            program = (pass.lower)(program, &mut graph);
+            blocks.push(program.to_string());
         }
-        let lowered = CongruencePass::lower(
-            &mut graph.parser,
-            &types.type_info,
-            &mut congruence,
-            program,
-            actions,
-        );
-        actions += gather_global_actions(&normal).count();
-        let explicit = lowered.iter().map(|item| item.command.to_string());
-        blocks.push(explicit.collect::<Vec<_>>().join("\n"));
-        let recorded = registry.instrument(lowered, &mut graph.parser, &mut provenance);
-        let recorded = recorded.iter().map(ToString::to_string);
-        blocks.push(recorded.collect::<Vec<_>>().join("\n"));
+        graph.proof_state.global_actions_numbered += actions;
         for (program, block) in programs.iter_mut().zip(blocks) {
             program.push(block);
         }
