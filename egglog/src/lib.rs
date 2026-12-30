@@ -120,6 +120,7 @@ use crate::proofs::proof_support::{
 };
 use crate::proofs::provenance::ProvenanceState;
 use crate::proofs::state::EncodingState;
+use crate::proofs::table_primitives::{SelectEqProof, register_get_fresh};
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
 
@@ -670,7 +671,7 @@ impl EGraph {
             let greater = literal_order(termdag, *a, *b)?.is_gt();
             Some(if greater { *a } else { *b })
         });
-        // See [`crate::proofs::table_primitives::SelectEqProof`].
+        // See [`SelectEqProof`].
         let select_eq_validator: PrimitiveValidator =
             Arc::new(|_: &mut TermDag, args: &[TermId]| -> Option<TermId> {
                 let [test, cand, if_eq, els] = args else {
@@ -678,10 +679,7 @@ impl EGraph {
                 };
                 Some(if test == cand { *if_eq } else { *els })
             });
-        eg.add_pure_primitive(
-            proofs::table_primitives::SelectEqProof,
-            Some(select_eq_validator),
-        );
+        eg.add_pure_primitive(SelectEqProof, Some(select_eq_validator));
 
         eg.rulesets.insert(
             "".into(),
@@ -696,7 +694,7 @@ impl EGraph {
         // the *encoded* program is run,
         // including when the already-desugared program is replayed in a plain
         // e-graph (e.g. the desugar proof-testing path).
-        crate::proofs::table_primitives::register_get_fresh(&mut eg);
+        register_get_fresh(&mut eg);
 
         eg
     }

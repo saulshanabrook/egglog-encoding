@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::{
     ArcSort, EGraph, TypeInfo,
     ast::{
-        FunctionRole, GenericCommand, ResolvedAction, ResolvedCommand, ResolvedExpr,
-        ResolvedExprExt, ResolvedFact,
+        FunctionRole, FunctionSubtype, GenericCommand, ResolvedAction, ResolvedCommand,
+        ResolvedExpr, ResolvedExprExt, ResolvedFact, RuleEvalMode,
     },
     core::ResolvedCall,
     proofs::flatten::flat::{FlatFact, reads_table},
@@ -361,7 +361,7 @@ impl BodyAnchorScan {
                 _,
                 ResolvedExpr::Call(_, ResolvedCall::Func(func_type), args),
                 ResolvedExpr::Var(_, out),
-            ) if func_type.subtype == crate::ast::FunctionSubtype::Custom => {
+            ) if func_type.subtype == FunctionSubtype::Custom => {
                 for arg in args {
                     let scanned = self.expr(arg);
                     self.rows.insert(scanned.value);
@@ -553,13 +553,13 @@ pub(crate) fn command_supports_proof_encoding(
 ) -> Result<(), ProofEncodingUnsupportedReason> {
     // `:unsafe-seminaive` rules perform arbitrary reads against the live
     // database; the term/proof encoding can't represent that.
-    if let crate::ast::GenericCommand::Rule { rule } = command
-        && rule.eval_mode == crate::ast::RuleEvalMode::UnsafeSeminaive
+    if let GenericCommand::Rule { rule } = command
+        && rule.eval_mode == RuleEvalMode::UnsafeSeminaive
     {
         return Err(ProofEncodingUnsupportedReason::UnsafeSeminaive);
     }
-    if let crate::ast::GenericCommand::Rule { rule } = command
-        && rule.eval_mode == crate::ast::RuleEvalMode::Naive
+    if let GenericCommand::Rule { rule } = command
+        && rule.eval_mode == RuleEvalMode::Naive
         && rule.body.iter().any(fact_has_eq_sort_primitive_result)
     {
         return Err(ProofEncodingUnsupportedReason::NaiveEqSortPrimitiveFact);
@@ -567,12 +567,12 @@ pub(crate) fn command_supports_proof_encoding(
     // A declared index refers to a function's columns by position. The encoding
     // rewrites that function into a view with a different shape, so the
     // declaration would silently point at the wrong columns.
-    if matches!(command, crate::ast::GenericCommand::Index { .. }) {
+    if matches!(command, GenericCommand::Index { .. }) {
         return Err(ProofEncodingUnsupportedReason::IndexDeclaration);
     }
     // Tuple-output functions store multiple value columns, which the term/proof encoding (built
     // around single-output constructor views) does not model.
-    if let crate::ast::GenericCommand::Function { schema, .. } = command
+    if let GenericCommand::Function { schema, .. } = command
         && schema.is_tuple_output()
     {
         return Err(ProofEncodingUnsupportedReason::TupleOutputFunction);
@@ -585,7 +585,7 @@ pub(crate) fn command_supports_proof_encoding(
     // program.
     if matches!(
         command,
-        crate::ast::GenericCommand::Actions(..) | crate::ast::GenericCommand::LetBegin(..)
+        GenericCommand::Actions(..) | GenericCommand::LetBegin(..)
     ) {
         return Err(ProofEncodingUnsupportedReason::UserWrittenBeginBlock);
     }
@@ -595,7 +595,7 @@ pub(crate) fn command_supports_proof_encoding(
     // the lowered program cannot consult where the conflict arises, so such a
     // function is unsupported. Base and `Unit` outputs compare directly. A
     // table of global bindings is generated, not written, and is exempt.
-    if let crate::ast::GenericCommand::Function {
+    if let GenericCommand::Function {
         merge: None,
         role: FunctionRole::Ordinary,
         schema,
@@ -610,7 +610,7 @@ pub(crate) fn command_supports_proof_encoding(
 
     // A `:merge` action block runs actions before its result; the proof encoding only instruments
     // the merged value, so mark it unsupported rather than emit silently-incomplete proofs.
-    if let crate::ast::GenericCommand::Function {
+    if let GenericCommand::Function {
         merge: Some(merge), ..
     } = command
         && !merge.actions.is_empty()
@@ -707,7 +707,7 @@ pub(crate) fn command_supports_proof_encoding(
             let function_root = matches!(
                 expr,
                 ResolvedExpr::Call(_, ResolvedCall::Func(func), args)
-                    if func.subtype == crate::FunctionSubtype::Custom && args.is_empty()
+                    if func.subtype == FunctionSubtype::Custom && args.is_empty()
             );
             if (!function_root && type_info.expr_has_function_lookup(expr).is_some())
                 || type_info.expr_has_function_lookup(variants).is_some()
