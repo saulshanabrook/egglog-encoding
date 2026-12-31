@@ -1,0 +1,12 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(sort @edgeSort)
+(constructor edge (i64 i64) @edgeSort)
+
+(edge 1 2)
+(edge 2 3)
+
+(check (edge 1 2)
+(edge 2 3))

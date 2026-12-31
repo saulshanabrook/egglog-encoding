@@ -2,11 +2,14 @@ The passes between a typechecked program and the commands an e-graph runs,
 and their lifts.
 
 [`PASSES`] lists every [`Pass`] in order. Each has a first [`Mode`] that runs
-it, a function that lowers a program, and a function that lifts what proves a
-row back through it.
+it and a function that lowers a program. Each from [`FIRST_LIFTED`] on also
+has a lift, which turns what proves a row of the program it gives into what
+proves that row of the program it takes.
 
 | Pass | First mode | Takes | Gives | Its lift |
 | --- | --- | --- | --- | --- |
+| [Proof normal form](proof_normal_form) | term encoding | queries as written | queries whose primitives the checker can evaluate | none |
+| [Input lowering](input) | term encoding | `(input …)` commands | one action per row of each file | none |
 | [Global lowering](globals) | native | globals | one table of globals per sort, read by the rules that mention them | [drops the reads](globals) from rule steps |
 | [Flattening](flatten) | term encoding | nested calls | one table read per fact, one call per action | [restores nested premises](flatten::lift) in rule steps |
 | [Construct-into](mod@construct_into) | term encoding | a `let` of a term, then a `union` with it | a `union` holding the call | nothing: no conclusion changes |
@@ -20,20 +23,21 @@ applies the passes of its mode in order.
 
 The passes up to congruence lowering take and give typed commands, and build
 them typed. Congruence lowering and recording write their commands as text,
-so what they give is untyped. [`Program`] holds either form. [`lower`]
-typechecks once, after the last pass, when that pass gives untyped commands.
-The pass snapshot test also runs what every pass gives, to check that each
-is a well-typed program on its own.
+so what they give is untyped. [`Program`] holds either form, and a pass's
+function takes and gives one of them. [`lower`] typechecks once, after the
+last pass, when that pass gives untyped commands. The pass snapshot test also
+runs what every pass gives, to check that each is a well-typed program on its
+own.
 
-Under term encoding the passes take the checking program: the program proofs
-are checked against, which is typechecked source in
-[proof normal form](crate::proofs::proof_normal_form).
+The first two passes have no lift, so proofs are about the program they
+give: the *checking program*, which the proof checker checks proofs against.
+[`lower`] gives its next commands with the commands to execute.
 
 ## Lifting
 
-[`lift`] proves rows of the e-graph by undoing the passes last to first.
-What proves the rows changes form on the way, as a program does on the way
-down, and [`Proved`] holds each form:
+[`lift`] proves rows of the e-graph by undoing the passes last to first, back
+to the checking program. What proves the rows changes form on the way, as a
+program does on the way down, and [`Proved`] holds each form:
 
 - Recording gives the rows' evidence: the firing that wrote each row.
 - Undoing recording gives a derivation of each row from other rows.
@@ -42,10 +46,12 @@ down, and [`Proved`] holds each form:
 - Undoing construct-into, flattening, and global lowering leaves the same
   proofs, with their rule steps rewritten to be about the program each took.
 
-A lift is given the rules of the program its pass took, so no pass keeps a
-record for it. [`Lowered`] runs the passes before congruence lowering again
-on the checking program, and gives a rule, top-level action, or merge as any
-of them takes it.
+The passes before congruence lowering keep nothing for their lifts.
+[`Lowered`] runs them again on the checking program, and gives a rule,
+top-level action, or merge as any of them takes it. Recording keeps a
+[registry](provenance::registry) on the e-graph, which its lift and
+congruence lowering's read: the action lists it instrumented, and the tag
+congruence lowering gave each.
 
 Flattening an action list and construct-into leave the conclusions of the
 list as they were: the terms the actions build and the equalities they state
@@ -55,8 +61,8 @@ which [`proof_origin`](crate::proofs::proof_origin) maps back.
 ## Layout
 
 Each pass has a folder here holding its transformation and its lift:
-[`globals`], [`flatten`], [`mod@construct_into`], [`congruence`], and
-[`provenance`].
+[`proof_normal_form`], [`input`], [`globals`], [`flatten`],
+[`mod@construct_into`], [`congruence`], and [`provenance`].
 
 [`table_primitives`] and [`container_primitives`] implement the operations a
 lowered program calls on its tables and containers.

@@ -59,7 +59,6 @@ use log::{Level, log_enabled};
 use numeric_id::DenseIdMap;
 use prelude::*;
 use process_program::ProgramSource;
-use proofs::input::lower_inputs;
 #[doc(hidden)]
 pub use proofs::proof_certificate::{CertificateVerdict, check_certificates};
 pub use proofs::proof_support::{
@@ -68,6 +67,7 @@ pub use proofs::proof_support::{
 
 /// Proof reconstruction and checking APIs.
 pub mod proof {
+    pub use crate::passes::proof_normal_form::proof_form_fact;
     pub use crate::proofs::proof_checker::{
         ProofCheckContext, ProofCheckError, ProofCheckErrorKind,
     };
@@ -75,7 +75,6 @@ pub mod proof {
         Justification, Proof, ProofId, ProofStore, Proposition, RecordedProofs,
         proof_term_to_string,
     };
-    pub use crate::proofs::proof_normal_form::proof_form_fact;
     pub use crate::proofs::proof_origin::{ProofOrigin, ProofVisitor};
 }
 pub mod flatten;
@@ -112,10 +111,9 @@ use crate::passes::congruence::CongruenceState;
 use crate::passes::provenance::ProvenanceState;
 use crate::passes::provenance::registry::ProvenanceRegistry;
 use crate::passes::table_primitives::{SelectEqProof, register_get_fresh};
-use crate::passes::{Mode, apply, lower};
+use crate::passes::{Lowering, Mode, lower};
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
-use crate::proofs::proof_normal_form::proof_form;
 use crate::proofs::proof_support::{
     ProofEncodingUnsupportedReason, command_supports_proof_encoding,
 };
@@ -1988,9 +1986,10 @@ impl EGraph {
         })?;
         let action = ResolvedAction::Expr(expr.span(), resolved);
         let command = ResolvedNCommand::CoreAction(action);
-        let commands = apply(Mode::Native, self, vec![command]).typed();
+        let lowering = lower(Mode::Native, self, vec![command]);
+        let commands = lowering.expect("the passes of native mode read no file");
         let ResolvedNCommand::CoreAction(ResolvedAction::Expr(_, resolved)) =
-            commands.into_iter().next().unwrap()
+            commands.executed.into_iter().next().unwrap()
         else {
             unreachable!("lowering an expression does not introduce global bindings")
         };
@@ -2428,35 +2427,33 @@ impl EGraph {
         result
     }
 
-    fn resolve_command_before_proofs(
+    /// Desugar and typecheck `command` as source, and check that this
+    /// e-graph's mode supports each command it becomes and that none shadows
+    /// a name.
+    fn typecheck_source_command(
         &mut self,
         command: Command,
     ) -> Result<Vec<ResolvedNCommand>, Error> {
         let desugared = desugar_command(command, &mut self.parser, self.proof_state.proof_testing)?;
         let typechecked = self.typecheck_source(|source| source.typecheck_program(&desugared))?;
         let proofs_enabled = self.proof_state.proofs_enabled;
-        if let Some(original_typechecking) = self.proof_state.original_typechecking.as_mut() {
+        if let Some(source) = self.proof_state.original_typechecking.as_ref() {
             for command in &typechecked {
-                if let Err(reason) = command_supports_proof_encoding(
-                    &command.to_command(),
-                    &original_typechecking.type_info,
-                    proofs_enabled,
-                ) {
-                    let command_text = format!("{}", command.to_command());
+                let command = command.to_command();
+                let supported =
+                    command_supports_proof_encoding(&command, &source.type_info, proofs_enabled);
+                if let Err(reason) = supported {
                     return Err(Error::UnsupportedProofCommand {
-                        command: command_text,
+                        command: command.to_string(),
                         reason,
                     });
                 }
             }
-
-            Ok(proof_form(typechecked, &mut self.parser.symbol_gen))
-        } else {
-            for command in &typechecked {
-                self.names.check_shadowing(command)?;
-            }
-            lower(self, typechecked)
         }
+        for command in &typechecked {
+            self.names.check_shadowing(command)?;
+        }
+        Ok(typechecked)
     }
 
     /// Desugars, typechecks, and removes globals from a single [`Command`].
@@ -2487,26 +2484,12 @@ impl EGraph {
                 desugared_before_proofs: vec![],
             });
         }
-        let resolved_before_proofs = self.resolve_command_before_proofs(command)?;
-
-        // Add term encoding when it is enabled
-        if self.proof_state.original_typechecking.is_none() {
-            Ok(ResolvedNCommands {
-                desugared: resolved_before_proofs,
-                desugared_before_proofs: vec![],
-            })
-        } else {
-            // Each loaded row is a top-level action, for execution and for
-            // the proof checker alike.
-            let per_row_before_proofs = lower_inputs(self, resolved_before_proofs)?;
-            for command in &per_row_before_proofs {
-                self.names.check_shadowing(command)?;
-            }
-            Ok(ResolvedNCommands {
-                desugared: lower(self, per_row_before_proofs.clone())?,
-                desugared_before_proofs: per_row_before_proofs,
-            })
-        }
+        let typechecked = self.typecheck_source_command(command)?;
+        let Lowering { checked, executed } = lower(Mode::of(self), self, typechecked)?;
+        Ok(ResolvedNCommands {
+            desugared: executed,
+            desugared_before_proofs: checked,
+        })
     }
 
     /// Run a program, represented as an AST.

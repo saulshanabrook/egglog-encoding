@@ -1,0 +1,34 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(sort @edgeSort :internal-uf @UF_@edgeSort)
+(function @UF_@edgeSort (@edgeSort) @edgeSort :merge ((set (@UF_@edgeSort (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :unextractable :internal-hidden :internal-identity-vals 1 :internal-primitives ((canon @canon_@edgeSort)))
+(rule ((= @local_2 (@UF_@edgeSort @local))
+       (= @local_1 (@UF_@edgeSort @local_2))
+       (!= @local_2 @local_1))
+      ((set (@UF_@edgeSort @local) @local_1))
+        :ruleset @parent :name "@uf_path_compress")
+(function edge (i64 i64) @edgeSort :merge ((set (@UF_@edgeSort (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_edge)))
+(index @edgeOcc_@edgeSort edge (any 2))
+(rule ((= @local_7 (@UF_@edgeSort @local_8))
+       (!= @local_8 @local_7)
+       (@edgeOcc_@edgeSort @local_8 @local_5 @local_6 @local_4))
+      ((let @local_3 (@canon_@edgeSort @local_4 @local_4))
+       (delete (edge @local_5 @local_6))
+       (set (edge @local_5 @local_6) @local_3))
+        :ruleset @rebuilding :name "@rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
+
+(begin
+   (let @cv (@intern_edge 1 2))
+)
+(begin
+   (let @cv_1 (@intern_edge 2 3))
+)
+
+(check (edge 1 2)
+(edge 2 3))

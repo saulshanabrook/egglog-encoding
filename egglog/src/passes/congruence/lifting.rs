@@ -32,7 +32,7 @@ use std::rc::Rc;
 /// True iff `fact` is a custom-function application fact `(= (f args) v)`, for
 /// which the checker's proof normal form expects a *reflexive* premise proof.
 /// Constructor and plain equality facts are excluded. Proof normal form always
-/// writes the call on the left (see [`crate::proofs::proof_normal_form`]).
+/// writes the call on the left (see [`crate::passes::proof_normal_form`]).
 fn is_custom_func_fact(fact: &ResolvedFact) -> bool {
     let call = match fact {
         ResolvedFact::Eq(_, ResolvedExpr::Call(_, c, _), ResolvedExpr::Var(..)) => c,

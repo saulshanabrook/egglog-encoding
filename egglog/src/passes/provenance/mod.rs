@@ -895,10 +895,9 @@ mod tests {
     use crate::passes::congruence::Origin;
     use crate::passes::provenance::extraction::Derivations;
     use crate::passes::provenance::registry::ProvenanceRegistry;
-    use crate::passes::{Lowered, Mode, apply, lift};
+    use crate::passes::{Lowered, Mode, Program, apply, lift};
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_format::ProofStore;
-    use crate::proofs::proof_normal_form::proof_form;
 
     fn run(
         mut graph: EGraph,
@@ -1051,11 +1050,16 @@ mod tests {
             )
             .unwrap();
         let mut source = Vec::new();
+        let mut program = Vec::new();
         for command in commands {
-            source.extend(graph.resolve_command_before_proofs(command).unwrap());
+            let typechecked = graph.typecheck_source_command(command).unwrap();
+            let (checked, lowered) = apply(Mode::TermEncoding, &mut graph, typechecked).unwrap();
+            let Program::Untyped(lowered) = lowered else {
+                panic!("term encoding gives untyped commands")
+            };
+            source.extend(checked);
+            program.extend(lowered);
         }
-        let source = proof_form(source, &mut graph.parser.symbol_gen);
-        let program = apply(Mode::TermEncoding, &mut graph, source.clone()).untyped();
         let mut target = EGraph::default();
         target.parser.symbol_gen = graph.parser.symbol_gen.clone();
         let (commands, origins) = program

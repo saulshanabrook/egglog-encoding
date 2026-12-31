@@ -1,3 +1,5 @@
+//! Proof normal form: the form of query the proof checker accepts.
+
 use crate::ast::ResolvedNCommand;
 use crate::core::ResolvedCall;
 use crate::*;

@@ -45,7 +45,7 @@ runs independently when proofs are disabled.
 - [`proof_extraction`] and the ground-query APIs return proofs in the existing
   format. The independent [`proof_checker`] checks them against the source.
 
-Before these passes, [`proof_normal_form`] enforces the supported source
+Before these passes, [`proof_normal_form`](crate::passes::proof_normal_form) enforces the supported source
 fragment and normalizes queries. The checker uses that same normalized source
 program. This step remains necessary: unsupported primitive uses or mismatched
 normalization cannot be repaired by recording more provenance.

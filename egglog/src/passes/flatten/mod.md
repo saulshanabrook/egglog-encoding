@@ -4,7 +4,7 @@ written.
 ## Forward transformation
 
 The pass runs after [global lowering](crate::passes::globals) on a program
-in [proof normal form](crate::proofs::proof_normal_form). It binds nested calls to
+in [proof normal form](crate::passes::proof_normal_form). It binds nested calls to
 fresh variables, keeping each binding before what uses it.
 
 In a query, each fact is left reading at most one table, with variables and

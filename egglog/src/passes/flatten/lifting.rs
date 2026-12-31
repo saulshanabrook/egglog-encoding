@@ -121,7 +121,7 @@ mod tests {
     use crate::ast::{ResolvedNCommand, ResolvedVar};
     use crate::passes::congruence::Origin;
     use crate::passes::flatten::flat_rule;
-    use crate::passes::{Lifting, Lowered, PASSES, Pass, Proved};
+    use crate::passes::{Lifting, Lowered, Pass, Proved, lifted, undo};
     use crate::proofs::proof_format::{Justification, Proof, ProofStore, Proposition};
     use crate::util::{HashMap, HashSet};
     use crate::{EGraph, TermDag, TermId};
@@ -325,23 +325,20 @@ mod tests {
             lowered: &lowered,
             proofs: &mut proofs,
         };
-        let flattening = PASSES.iter().position(|&pass| pass == Pass::Flattening);
-        let (through, after) = PASSES.split_at(flattening.unwrap() + 1);
-        let mut proved = Proved::Recorded(rows);
-        for pass in after.iter().rev() {
-            proved = pass.lift(proved, &mut lifting).unwrap();
-        }
-        let roots = proved.proofs();
+        let flattening = lifted().iter().position(|&pass| pass == Pass::Flattening);
+        let (through, after) = lifted().split_at(flattening.unwrap() + 1);
+        let proved = undo(after, Proved::Recorded(rows), &mut lifting).unwrap();
+        let Proved::Proofs(roots) = &proved else {
+            panic!("undoing congruence lowering gives proofs")
+        };
+        let roots = roots.clone();
         for &root in &roots {
             let store = &mut lifting.proofs.store;
             store.check_proof(root, &flattened).unwrap();
             assert!(store.check_proof(root, program).is_err());
         }
-        let mut proved = Proved::Proofs(roots.clone());
-        for pass in through.iter().rev() {
-            proved = pass.lift(proved, &mut lifting).unwrap();
-        }
-        for root in proved.proofs() {
+        undo(through, proved, &mut lifting).unwrap();
+        for root in roots {
             let store = &mut lifting.proofs.store;
             store.check_proof(root, program).unwrap();
             assert!(store.check_proof(root, &flattened).is_err());

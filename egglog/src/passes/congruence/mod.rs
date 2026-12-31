@@ -596,8 +596,7 @@ fn leaves_rows_to_rebuild(action: &ResolvedAction) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::EGraph;
-    use crate::passes::{Mode, apply};
-    use crate::proofs::proof_normal_form::proof_form;
+    use crate::passes::{Mode, Program, apply};
     use rayon::iter::{ParallelBridge, ParallelIterator};
 
     #[test]
@@ -675,12 +674,15 @@ mod tests {
             .parser
             .get_program_from_string(None, source)
             .unwrap();
-        let mut resolved = Vec::new();
+        let mut program = Vec::new();
         for command in parsed {
-            resolved.extend(source_graph.resolve_command_before_proofs(command).unwrap());
+            let typechecked = source_graph.typecheck_source_command(command).unwrap();
+            let (_, lowered) = apply(Mode::TermEncoding, &mut source_graph, typechecked).unwrap();
+            let Program::Untyped(lowered) = lowered else {
+                panic!("term encoding gives untyped commands")
+            };
+            program.extend(lowered);
         }
-        let normalized = proof_form(resolved, &mut source_graph.parser.symbol_gen);
-        let program = apply(Mode::TermEncoding, &mut source_graph, normalized).untyped();
         let emitted = program
             .iter()
             .map(|item| item.command.to_string())
