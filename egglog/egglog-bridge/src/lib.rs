@@ -155,20 +155,13 @@ pub struct EGraph {
     /// `WriteState` / `FullState` can resolve table actions at
     /// invoke time. Mutated in place from [`add_table`](EGraph::add_table).
     action_registry: SharedActionRegistry,
-    /// Table each row-inserting external function writes, by name. A merge body
-    /// calling one declares the same write dependency an explicit `set` on that
-    /// table would (see [`MergeFn::fill_deps`]).
-    // Avoid introducing another randomly seeded hash table: row iteration order
-    // in proof extraction can depend on the seed sequence of existing maps.
-    external_write_deps: BTreeMap<ExternalFunctionId, String>,
     /// Lowering data for the encoding's write primitives, keyed by the runtime
-    /// id their call sites resolve to. See [`EGraph::record_insert_plan`].
+    /// id their call sites resolve to. See [`EGraph::intern_plan`].
     ///
     /// Each spec names its table rather than holding a [`TableId`], and the
     /// lowering resolves the name once, when the rule is built. The external
     /// path re-resolves it per call, so the two agree only because a table
     /// name is bound at most once (the typechecker rejects a redefinition).
-    record_specs: BTreeMap<ExternalFunctionId, RecordSpec>,
     intern_specs: BTreeMap<ExternalFunctionId, InternSpec>,
     view_col_specs: BTreeMap<ExternalFunctionId, ViewColSpec>,
     fresh_id_funcs: BTreeSet<ExternalFunctionId>,
@@ -301,8 +294,6 @@ impl EGraph {
             panic_funcs,
             report_level: Default::default(),
             action_registry,
-            external_write_deps: Default::default(),
-            record_specs: Default::default(),
             intern_specs: Default::default(),
             view_col_specs: Default::default(),
             fresh_id_funcs: Default::default(),
@@ -506,75 +497,6 @@ impl EGraph {
         id
     }
 
-    /// Register a `record` op for the table named `table_name`, returning
-    /// the [`ExternalFunctionId`] its call sites resolve to.
-    ///
-    /// Invoked as `(candidate, selected, args…)`, it stages the row
-    /// `(args…, candidate, vals…)` when `candidate` equals `selected`, and
-    /// returns `selected` either way. The recorder uses it to keep a firing's
-    /// record only when a write kept that firing's ID.
-    pub fn register_record_row(
-        &mut self,
-        table_name: String,
-        n_args: usize,
-        vals: Vec<Value>,
-    ) -> ExternalFunctionId {
-        let spec = RecordSpec {
-            table_name: table_name.clone(),
-            n_args,
-            vals: vals.clone(),
-        };
-        let registry = self.action_registry.clone();
-        let dependency = table_name.clone();
-        let id = self.register_external_func(Box::new(make_external_func(
-            move |state: &mut ExecutionState, args: &[Value]| {
-                debug_assert_eq!(args.len(), n_args + 2);
-                let [candidate, selected] = [args[0], args[1]];
-                if candidate == selected {
-                    let registry = registry.read();
-                    let action = registry.lookup_table(&table_name)?;
-                    action.insert(
-                        state,
-                        args[2..]
-                            .iter()
-                            .copied()
-                            .chain([candidate])
-                            .chain(vals.iter().copied()),
-                    );
-                }
-                Some(selected)
-            },
-        )));
-        self.external_write_deps.insert(id, dependency);
-        self.record_specs.insert(id, spec);
-        id
-    }
-
-    /// The lowering of a `record` op called with `n_args` arguments, or
-    /// `None` if `func` is not one, its table is not installed yet, or the
-    /// call does not fill the row. A `None` here is not an error: the call
-    /// site stays on the per-row external path, which validates the same
-    /// shape itself.
-    pub(crate) fn record_insert_plan(
-        &self,
-        func: ExternalFunctionId,
-        n_args: usize,
-    ) -> Option<RecordInsertPlan> {
-        let spec = self.record_specs.get(&func)?;
-        let registry = self.action_registry.read();
-        let action = registry.lookup_table(&spec.table_name)?;
-        if n_args != spec.n_args + 2
-            || spec.n_args + 1 + spec.vals.len() != action.table_math.func_cols
-        {
-            return None;
-        }
-        Some(RecordInsertPlan {
-            table: action.table,
-            tail: spec.vals.clone(),
-            math: action.table_math,
-        })
-    }
-
     /// The instruction lowering of an `intern-<View>!` primitive called
     /// with `n_args` arguments, or `None` if `func` is not one, its table is not
     /// installed yet, or the call does not supply exactly one value per value
@@ -628,18 +550,8 @@ impl EGraph {
         })
     }
 
-    /// The table an external function inserts into, for the merge dependency
-    /// graph. `None` for a function that writes no table, or one whose table is
-    /// not declared yet.
-    fn external_write_table(&self, func: ExternalFunctionId) -> Option<TableId> {
-        let name = self.external_write_deps.get(&func)?;
-        Some(self.action_registry.read().lookup_table(name)?.table)
-    }
-
     pub fn free_external_func(&mut self, func: ExternalFunctionId) {
         self.fresh_id_funcs.remove(&func);
-        self.external_write_deps.remove(&func);
-        self.record_specs.remove(&func);
         self.intern_specs.remove(&func);
         self.view_col_specs.remove(&func);
         self.db.free_external_function(func);
@@ -1836,12 +1748,6 @@ impl MergeFn {
                 args.iter()
                     .for_each(|arg| arg.fill_deps(egraph, read_deps, write_deps));
                 write_deps.insert(egraph.uf_table);
-                // A primitive that inserts rows writes its table just as a
-                // `set` on it would, and the merge must be ordered and
-                // buffered against that table the same way.
-                if let Some(table) = egraph.external_write_table(*id) {
-                    write_deps.insert(table);
-                }
                 // Canonicalizing a constructor in a merge reads its view before
                 // inserting on a miss. Keep that view available and merge its
                 // pending rows before this callback, just like a Function lookup.
@@ -3035,26 +2941,6 @@ pub(crate) struct ViewColPlan {
     pub(crate) table: TableId,
     pub(crate) n_keys: usize,
     pub(crate) dst_col: ColumnId,
-}
-
-/// What a `record` op registered by [`EGraph::register_record_row`] does,
-/// kept so the rule builder can lower a call site to the existing
-/// `InsertIfEq` instruction.
-#[derive(Clone)]
-struct RecordSpec {
-    table_name: String,
-    /// The number of arguments after `candidate` and `selected`.
-    n_args: usize,
-    /// Constant value columns written after the candidate.
-    vals: Vec<Value>,
-}
-
-/// A lowered `record` call: what the rule builder needs to stage the row.
-pub(crate) struct RecordInsertPlan {
-    pub(crate) table: TableId,
-    /// Constant value columns written after the candidate.
-    pub(crate) tail: Vec<Value>,
-    pub(crate) math: SchemaMath,
 }
 
 /// A struct containing possible non-key portions of a table row. To be used with

@@ -1,4 +1,4 @@
-//! Runtime primitives for views and append-only provenance records.
+//! Runtime primitives a lowered program calls on its tables.
 
 use crate::constraint::{Constraint, ImpossibleConstraint, assign, eq, impossible};
 use crate::exec_state::{Internal, RegistrySealed};
@@ -99,51 +99,6 @@ pub(crate) fn register_table_primitives(eg: &mut EGraph, decl: &ResolvedFunction
         eg.add_internal_primitive(reader, WriteState::valid_contexts(), move |egraph, _| {
             egraph.register_view_column_read(table.clone(), n_keys, column)
         });
-    }
-    if let Some(name) = &primitives.record
-        && let Some((id_sort, arg_sorts)) = key_sorts.split_last()
-        && id_sort.is_eq_sort()
-        && matches!(out_sorts.as_slice(), [out] if out.name() == "Unit")
-    {
-        let n_args = arg_sorts.len();
-        let record = RecordRow {
-            name: name.clone(),
-            arg_sorts: [id_sort.clone(), id_sort.clone()]
-                .into_iter()
-                .chain(arg_sorts.iter().cloned())
-                .collect(),
-            id_sort: id_sort.clone(),
-        };
-        let table = decl.name.clone();
-        eg.add_internal_primitive(record, WriteState::valid_contexts(), move |egraph, _| {
-            let unit = egraph.base_values().get(());
-            egraph.register_record_row(table.clone(), n_args, vec![unit])
-        });
-    }
-}
-
-/// A table's `record` primitive: `(candidate selected args…) -> selected`.
-/// Asserts the row `(relation args… candidate)` when `candidate` is the ID an
-/// interner selected.
-#[derive(Clone)]
-struct RecordRow {
-    name: String,
-    arg_sorts: Vec<ArcSort>,
-    id_sort: ArcSort,
-}
-
-impl Primitive for RecordRow {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn get_type_constraints(&self, span: &Span) -> Box<dyn TypeConstraint> {
-        let mut sig = self.arg_sorts.clone();
-        sig.push(self.id_sort.clone());
-        SimpleTypeConstraint::new(&self.name, sig, span.clone()).into_box()
-    }
-
-    fn infer_action_output(&self, _args: &[core::AtomTerm], _types: &TypeInfo) -> Option<ArcSort> {
-        Some(self.id_sort.clone())
     }
 }
 

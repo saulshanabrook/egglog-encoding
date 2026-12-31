@@ -32,8 +32,8 @@ on comparing two of them, the firing records the outcome instead:
 
 Constructor interning keeps the existing row's evidence on a hit. A merge whose
 result is one of the colliding rows keeps that row's evidence, so deriving a
-row again never changes it. A rule firing none of whose writes were kept adds
-no row.
+row again never changes it. A firing none of whose writes were kept still adds
+its row, which no evidence then names.
 
 These are derivations of table rows. Nothing in this pass assigns an equality
 meaning to a parent table, a rebuilding rule, or a constructor view. The caller

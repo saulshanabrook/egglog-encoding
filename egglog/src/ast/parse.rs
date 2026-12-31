@@ -207,7 +207,6 @@ fn parse_table_primitives(sexp: &Sexp<'_>) -> Result<TablePrimitives, ParseError
             ("root", 1) => primitives.root = Some(name(0)?),
             ("canon", 1) => primitives.canon = Some(name(0)?),
             ("evidence", 2) => primitives.evidence = Some((name(0)?, name(1)?)),
-            ("record", 1) => primitives.record = Some(name(0)?),
             _ => return error!(span, "unknown table primitive {kind}"),
         }
     }

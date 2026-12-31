@@ -1456,9 +1456,6 @@ pub struct TablePrimitives {
     /// `evidence`: read the second and the third output of the row with a
     /// key, or return a fallback when there is no such row.
     pub evidence: Option<(String, String)>,
-    /// `record`: adds a row to a [`FunctionRole::TermNode`] table when the
-    /// ID it is given is the one an interner kept.
-    pub record: Option<String>,
 }
 
 impl TablePrimitives {
@@ -1473,7 +1470,6 @@ impl TablePrimitives {
             root: self.root.map(&mut *f),
             canon: self.canon.map(&mut *f),
             evidence: self.evidence.map(|(proof, index)| (f(proof), f(index))),
-            record: self.record.map(&mut *f),
         }
     }
 }
@@ -1492,9 +1488,6 @@ impl Display for TablePrimitives {
         }
         if let Some((proof, index)) = &self.evidence {
             entries.push(format!("(evidence {proof} {index})"));
-        }
-        if let Some(name) = &self.record {
-            entries.push(format!("(record {name})"));
         }
         write!(f, "({})", entries.join(" "))
     }

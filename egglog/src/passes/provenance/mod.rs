@@ -92,8 +92,6 @@ pub(crate) struct ProvenanceState {
     id_sorts: HashSet<String>,
     /// Firing relations by column sorts.
     schemas: HashMap<Vec<String>, String>,
-    /// The primitive recording a firing in each firing relation.
-    records: HashMap<String, String>,
     declared: bool,
     /// The numbers of the next action list and the next write.
     pub next_list: usize,
@@ -115,7 +113,6 @@ impl ProvenanceState {
             canonicalizers: HashSet::default(),
             id_sorts: HashSet::default(),
             schemas: HashMap::default(),
-            records: HashMap::default(),
             declared: false,
             next_list: 0,
             next_write: 0,
@@ -148,10 +145,6 @@ struct Context {
     needs_read_context: bool,
     aliases: HashMap<String, Expr>,
     interns: HashMap<(String, Vec<Atom>), (Expr, Evidence)>,
-    /// Whether an unconditional write stored this firing's ID.
-    wrote: bool,
-    /// For each conditional write, the firing ID its row ended up with.
-    selected: Vec<Expr>,
 }
 
 struct Instrument<'a> {
@@ -353,8 +346,6 @@ impl Instrument<'_> {
             return name.clone();
         }
         let name = self.parser.symbol_gen.fresh("Fired");
-        let record = self.parser.symbol_gen.fresh("record");
-        self.state.records.insert(name.clone(), record.clone());
         self.declarations.push(Command::Function {
             span: span!(),
             name: name.clone(),
@@ -367,10 +358,7 @@ impl Instrument<'_> {
             role: FunctionRole::TermNode,
             unextractable: false,
             identity_vals: None,
-            primitives: TablePrimitives {
-                record: Some(record),
-                ..TablePrimitives::default()
-            },
+            primitives: TablePrimitives::default(),
             cost: None,
         });
         self.state.schemas.insert(input, name.clone());
@@ -451,7 +439,6 @@ impl Instrument<'_> {
                 Expr::Call(span.clone(), name, inputs),
             ));
             let observed = self.evidence_of(&table, &args, own, out);
-            context.selected.push(observed.0.clone());
             self.lookup(table, args, observed.clone(), context);
             if let Some(key) = key {
                 context
@@ -558,7 +545,6 @@ impl Instrument<'_> {
                         };
                         let mut values = fields(value);
                         values.extend([variable(context.firing.clone()), index]);
-                        context.wrote = true;
                         out.push(Action::Set(span, table, args, tuple(values)));
                     } else {
                         out.push(Action::Set(span, table, args, value));
@@ -585,7 +571,7 @@ impl Instrument<'_> {
     }
 
     /// Allocate the firing's ID before `actions` and record the firing after
-    /// them, unless none of its writes could have been kept.
+    /// them, when it writes a row.
     fn finish(
         &mut self,
         mut actions: Vec<Action>,
@@ -605,37 +591,13 @@ impl Instrument<'_> {
                 row.extend([firing.clone(), index.clone()]);
             }
             row.extend(context.traces.iter().cloned());
-            if context.wrote {
-                row.push(firing);
-                actions.push(Action::Set(
-                    span!(),
-                    relation,
-                    row,
-                    Expr::Lit(span!(), Literal::Unit),
-                ));
-            } else if !context.selected.is_empty() {
-                // This firing's ID if any conditional write kept it.
-                let mut kept = self.absent();
-                for selected in &context.selected {
-                    let next = self.fresh();
-                    actions.push(Action::Let(
-                        span!(),
-                        next.clone(),
-                        call(
-                            "select-eq",
-                            vec![selected.clone(), firing.clone(), firing.clone(), kept],
-                        ),
-                    ));
-                    kept = variable(next);
-                }
-                let mut args = vec![firing.clone(), kept];
-                args.extend(row);
-                actions.push(Action::Let(
-                    span!(),
-                    self.fresh(),
-                    call(self.state.records[&relation].clone(), args),
-                ));
-            }
+            row.push(firing);
+            actions.push(Action::Set(
+                span!(),
+                relation,
+                row,
+                Expr::Lit(span!(), Literal::Unit),
+            ));
             actions.insert(
                 0,
                 Action::Let(
@@ -770,7 +732,6 @@ impl Instrument<'_> {
                     selected.clone(),
                     otherwise(variable(context.firing.clone()), firing.clone(), self),
                 ));
-                context.selected.push(variable(selected.clone()));
                 (variable(selected), otherwise(own, index, self))
             }
         };
@@ -878,15 +839,12 @@ impl Instrument<'_> {
             }
             Command::Actions(actions) => {
                 let mut context = self.context();
-                // A command fires once, so skipping its record saves nothing.
-                context.wrote = true;
                 let instrumented = self.actions(take(&mut actions.0), &mut context);
                 actions.0 = self.finish(instrumented, context, index);
             }
             Command::Action(action) => {
                 if let Action::Let(span, name, expr) = action {
                     let mut context = self.context();
-                    context.wrote = true;
                     let mut actions = Vec::new();
                     let value = self.expression(expr.clone(), &mut context, &mut actions);
                     let mut actions = self.finish(actions, context, index);
