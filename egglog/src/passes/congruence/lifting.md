@@ -52,8 +52,7 @@ again.
 
 The result is a proof about the program congruence lowering took: each rule
 step has one premise for each fact of the lowered rule.
-[`Lowered::lift`](crate::passes::Lowered::lift) then undoes the passes
-before congruence lowering, which restores the rule's nested patterns and its
-uses of globals. The resulting certificate mentions source rules and equality
+[`lift`](crate::passes::lift) then undoes the passes before congruence
+lowering, which restores the rule's nested patterns and its uses of globals. The resulting certificate mentions source rules and equality
 steps; it does not mention parent tables, provenance IDs, or maintenance
 rules.

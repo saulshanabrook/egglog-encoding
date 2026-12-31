@@ -1,15 +1,9 @@
 //! Record a lowered program's firings, keeping what each means for the
 //! program before lowering.
 
-use super::extraction::{Derivations, Evidence};
 use super::{ActionList, ProvenanceState, instrument};
 use crate::ast::{Command, Parser};
-use crate::passes::Lowered;
-use crate::passes::congruence::lifting::lift;
 use crate::passes::congruence::{LoweredCommand, Origin};
-use crate::proofs::proof_builder::ProofBuilder;
-use crate::proofs::proof_format::ProofId;
-use crate::{EGraph, Error};
 
 /// The recorded action lists of a lowered program, and what each means for
 /// the program before lowering.
@@ -49,28 +43,5 @@ impl ProvenanceRegistry {
         self.writes.extend(recorded.writes);
         self.missing.clone_from(&state.missing);
         recorded.commands
-    }
-
-    /// Prove the rows with evidence `roots`. The proofs are about `source`,
-    /// the program `graph` checks proofs against as congruence lowering took
-    /// it.
-    pub(crate) fn lift(
-        &self,
-        graph: &EGraph,
-        source: &Lowered,
-        roots: &[Evidence],
-        proofs: &mut ProofBuilder,
-    ) -> Result<Vec<ProofId>, Error> {
-        let (derivations, roots) =
-            Derivations::extract(graph, &self.lists, &self.writes, &self.missing, roots)?;
-        let lifted = lift(
-            graph,
-            source,
-            &self.lists,
-            &self.origins,
-            &derivations,
-            proofs,
-        )?;
-        Ok(roots.iter().map(|id| lifted[id.0]).collect())
     }
 }

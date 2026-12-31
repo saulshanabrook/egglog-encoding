@@ -1,14 +1,13 @@
 //! What the passes make of a checking program, recomputed for lifting.
 
+use super::PASSES;
 use super::construct_into::construct_into;
 use super::flatten::{Source, flat_actions, flat_merge, flat_rule};
-use super::{Lift, PASSES};
 use crate::ast::remove_globals::GlobalTables;
 use crate::ast::{
     ResolvedAction, ResolvedActions, ResolvedFunctionDecl, ResolvedMerge, ResolvedNCommand,
     ResolvedRule,
 };
-use crate::proofs::proof_builder::ProofBuilder;
 use crate::util::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -171,22 +170,15 @@ impl<'a> Lowered<'a> {
         Some(merge)
     }
 
-    /// Lift proofs about the program congruence lowering takes to proofs
-    /// about the program as written, undoing the passes before congruence
-    /// lowering last to first.
-    pub(crate) fn lift(&self, proofs: &mut ProofBuilder) {
-        for (index, pass) in PASSES.iter().enumerate().rev() {
-            let Lift::Steps(lift) = pass.lift else {
-                continue;
-            };
-            let before = |name: &str| {
-                let rule = self.staged_rule(name);
-                let rule = rule.unwrap_or_else(|| {
-                    panic!("lifting {}: a proof names no rule {name}", pass.name)
-                });
-                rule.before[index].clone()
-            };
-            lift(&before, proofs);
-        }
+    /// The rule named `name` as the pass at `pass` of [`PASSES`] takes it.
+    /// Panics if the program has no such rule or the pass comes after
+    /// congruence lowering.
+    pub(crate) fn rule_before(&self, pass: usize, name: &str) -> Rc<ResolvedRule> {
+        let rule = self.staged_rule(name);
+        let rule = rule.unwrap_or_else(|| {
+            let pass = PASSES[pass].name;
+            panic!("lifting {pass}: a proof names no rule {name}")
+        });
+        rule.before[pass].clone()
     }
 }

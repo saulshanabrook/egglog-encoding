@@ -150,7 +150,7 @@ impl<'a> CongruencePass<'a> {
         types: &'a TypeInfo,
         state: &'a mut CongruenceState,
         commands: Vec<ResolvedNCommand>,
-        first_action: usize,
+        next_action: &mut usize,
     ) -> Vec<LoweredCommand> {
         let mut pass = Self {
             parser,
@@ -172,13 +172,12 @@ impl<'a> CongruencePass<'a> {
             out.extend(pass.emit(&header, None));
             pass.state.declared = true;
         }
-        let mut next_action = first_action;
         for command in commands {
-            let lowered = pass.command(&command, next_action);
+            let lowered = pass.command(&command, *next_action);
             out.append(&mut pass.pending);
             out.extend(lowered);
             if matches!(command, ResolvedNCommand::CoreActions(_)) {
-                next_action += 1;
+                *next_action += 1;
             }
         }
         out
@@ -596,7 +595,7 @@ fn leaves_rows_to_rebuild(action: &ResolvedAction) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::EGraph;
-    use crate::passes::{Mode, lower};
+    use crate::passes::{Mode, apply};
     use crate::proofs::proof_normal_form::proof_form;
     use rayon::iter::{ParallelBridge, ParallelIterator};
 
@@ -680,7 +679,7 @@ mod tests {
             resolved.extend(source_graph.resolve_command_before_proofs(command).unwrap());
         }
         let normalized = proof_form(resolved, &mut source_graph.parser.symbol_gen);
-        let program = lower(Mode::TermEncoding, &mut source_graph, normalized).untyped();
+        let program = apply(Mode::TermEncoding, &mut source_graph, normalized).untyped();
         let emitted = program
             .iter()
             .map(|item| item.command.to_string())

@@ -935,9 +935,9 @@ mod tests {
     use crate::TermDag;
     use crate::ast::{ResolvedNCommand, sanitize_internal_names};
     use crate::passes::congruence::Origin;
-    use crate::passes::congruence::lifting::lift;
     use crate::passes::provenance::extraction::Derivations;
-    use crate::passes::{Lowered, Mode, lower};
+    use crate::passes::provenance::registry::ProvenanceRegistry;
+    use crate::passes::{Lowered, Mode, apply, lift};
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_format::ProofStore;
     use crate::proofs::proof_normal_form::proof_form;
@@ -975,6 +975,15 @@ mod tests {
         graph.parser.ensure_no_reserved_symbols = false;
         graph.run_program(program.commands).unwrap();
         let (commands, lists): (Vec<_>, Vec<_>) = program.lists.into_iter().unzip();
+        if let Some((origins, _)) = &source {
+            let origins = commands.iter().map(|command| origins[*command].clone());
+            graph.provenance_registry = Some(ProvenanceRegistry {
+                lists: lists.clone(),
+                origins: origins.collect(),
+                writes: program.writes.clone(),
+                missing: state.missing.clone(),
+            });
+        }
         for name in ordinary_tables {
             assert!(!graph.functions[&name].can_subsume());
         }
@@ -1000,27 +1009,13 @@ mod tests {
                         .all(|premise| premise.0 < index)
                 );
             }
-            if let Some((origins, source)) = &source {
-                let origins: Vec<_> = commands
-                    .iter()
-                    .map(|command| origins[*command].clone())
-                    .collect();
+            if let Some((_, source)) = &source {
                 let store =
                     ProofStore::new(TermDag::default(), HashMap::default(), Default::default());
                 let mut proofs = ProofBuilder::new(store);
                 let lowered = Lowered::new(source);
-                let lifted = lift(
-                    &graph,
-                    &lowered,
-                    &lists,
-                    &origins,
-                    &derivations,
-                    &mut proofs,
-                )
-                .unwrap();
-                lowered.lift(&mut proofs);
-                for root in &imported {
-                    proofs.store.check_proof(lifted[root.0], source).unwrap();
+                for proof in lift(&graph, &lowered, &roots, &mut proofs).unwrap() {
+                    proofs.store.check_proof(proof, source).unwrap();
                 }
             }
         }
@@ -1102,7 +1097,7 @@ mod tests {
             source.extend(graph.resolve_command_before_proofs(command).unwrap());
         }
         let source = proof_form(source, &mut graph.parser.symbol_gen);
-        let program = lower(Mode::TermEncoding, &mut graph, source.clone()).untyped();
+        let program = apply(Mode::TermEncoding, &mut graph, source.clone()).untyped();
         let mut target = EGraph::default();
         target.parser.symbol_gen = graph.parser.symbol_gen.clone();
         let (commands, origins) = program

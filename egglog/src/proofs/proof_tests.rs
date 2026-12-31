@@ -4,10 +4,10 @@ mod tests {
         GenericAction, GenericNCommand, Literal, ResolvedAction, ResolvedCommand, ResolvedExpr,
         RuleEvalMode,
     };
-    use crate::passes::Lowered;
     use crate::passes::congruence::Origin;
     use crate::passes::flatten::flat_rule;
     use crate::passes::globals::read_variable;
+    use crate::passes::{Lowered, lift};
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
@@ -1140,10 +1140,7 @@ mod tests {
         let lowered = Lowered::new(program);
         let store = ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
         let mut proofs = ProofBuilder::new(store);
-        let roots = registry
-            .lift(&graph, &lowered, &roots, &mut proofs)
-            .unwrap();
-        lowered.lift(&mut proofs);
+        let roots = lift(&graph, &lowered, &roots, &mut proofs).unwrap();
         for proof in roots {
             proofs
                 .store

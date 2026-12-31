@@ -120,9 +120,11 @@ pub(crate) fn lift(before: &dyn Fn(&str) -> Rc<ResolvedRule>, proofs: &mut Proof
 mod tests {
     use super::*;
     use crate::ast::{ResolvedNCommand, ResolvedVar};
-    use crate::passes::Lowered;
+    use crate::passes::congruence::Origin;
     use crate::passes::flatten::flat_rule;
+    use crate::passes::{Lifting, Lowered, PASSES, Proved};
     use crate::proofs::proof_format::{Justification, Proof, ProofStore, Proposition};
+    use crate::util::{HashMap, HashSet};
     use crate::{EGraph, TermDag, TermId};
 
     /// A firing of `(= x (F (A)))`, whose flat body binds `(A)` first: the
@@ -265,6 +267,8 @@ mod tests {
         );
     }
 
+    /// The proofs are about the flattened program until flattening is undone,
+    /// and about the program as written after.
     #[test]
     fn lifts_a_checked_proof_of_the_flattened_program() {
         let mut graph = EGraph::new_with_proofs();
@@ -280,16 +284,28 @@ mod tests {
         ",
             )
             .unwrap();
-        let mut terms = TermDag::default();
-        let a = terms.app("A".into(), vec![]);
-        let inner = terms.app("G".into(), vec![a, a]);
-        let matched = terms.app("F".into(), vec![inner]);
-        let built = terms.app("G".into(), vec![matched, a]);
-        let sort = graph.get_sort_by_name("E").unwrap().clone();
         let program = graph.proof_checking_program();
-        let (mut proofs, roots) = graph
-            .compose_existing_terms(&terms, &[(built, sort)])
-            .unwrap();
+        // Every row a firing of the rule wrote.
+        let registry = graph.provenance_registry.as_ref().unwrap();
+        let mut rows = Vec::new();
+        for table in graph.functions.values() {
+            let outputs = &table.func_type.outputs;
+            if outputs.len() < 3
+                || outputs[outputs.len() - 2].name() != graph.proof_state.proof_datatype
+            {
+                continue;
+            }
+            let evidence = table.func_type.input.len() + outputs.len() - 2;
+            graph.backend.for_each(table.backend_id, |row| {
+                let index = row.vals[evidence + 1];
+                let index = graph.backend.base_values().unwrap::<i64>(index);
+                let (list, _) = registry.writes[index as usize / 2];
+                if matches!(&registry.origins[list], Some(Origin::Rule(_))) {
+                    rows.push((row.vals[evidence], row.vals[evidence + 1]));
+                }
+            });
+        }
+        assert!(!rows.is_empty());
         // Flattening changes no conclusion of a top-level action, so the
         // program with only its rules lowered checks the same proofs.
         let lowered = Lowered::new(program);
@@ -302,12 +318,32 @@ mod tests {
                 command => command.clone(),
             })
             .collect();
-        for &root in &roots {
-            proofs.builder.store.check_proof(root, &flattened).unwrap();
-            assert!(proofs.builder.store.check_proof(root, program).is_err());
+        let store = ProofStore::new(TermDag::default(), HashMap::default(), HashSet::default());
+        let mut proofs = ProofBuilder::new(store);
+        let mut lifting = Lifting {
+            graph: &graph,
+            lowered: &lowered,
+            proofs: &mut proofs,
+            pass: PASSES.len(),
+        };
+        let flattening = PASSES.iter().position(|pass| pass.name == "flattening");
+        let flattening = flattening.unwrap();
+        let mut proved = Proved::Recorded(rows);
+        for index in (flattening + 1..PASSES.len()).rev() {
+            proved = lifting.undo(index, proved).unwrap();
         }
-        let mut store = proofs.finish(&roots, None);
+        let roots = proved.proofs();
         for &root in &roots {
+            let store = &mut lifting.proofs.store;
+            store.check_proof(root, &flattened).unwrap();
+            assert!(store.check_proof(root, program).is_err());
+        }
+        let mut proved = Proved::Proofs(roots.clone());
+        for index in (0..=flattening).rev() {
+            proved = lifting.undo(index, proved).unwrap();
+        }
+        for root in proved.proofs() {
+            let store = &mut lifting.proofs.store;
             store.check_proof(root, program).unwrap();
             assert!(store.check_proof(root, &flattened).is_err());
         }

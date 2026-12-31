@@ -1,22 +1,29 @@
 The passes between a typechecked program and the commands an e-graph runs,
-and their lifters.
+and their lifts.
 
 [`PASSES`] lists every pass in order. Each is a [`Pass`]: a name, the first
-[`Mode`] that runs it, the transformation, and how proofs are lifted back
-through it. An e-graph runs a program by calling [`lower`], which applies the
-passes of its mode to each command in turn.
+[`Mode`] that runs it, a function that lowers a program, and a function that
+lifts what proves a row back through it.
 
-| Pass | First mode | Takes | Gives |
-| --- | --- | --- | --- |
-| [Global lowering](crate::ast::remove_globals) | native | globals | one table of globals per sort, read by the rules that mention them |
-| [Flattening](flatten) | term encoding | nested calls | one table read per fact, one call per action |
-| [Construct-into](mod@construct_into) | term encoding | a `let` of a term, then a `union` with it | a `union` holding the call |
-| [Congruence lowering](congruence) | term encoding | built-in equality | parent tables and the rules that maintain them |
-| [Recording](provenance) | proofs | plain tables and rules | tables and rules that record each firing |
+| Pass | First mode | Takes | Gives | Its lift |
+| --- | --- | --- | --- | --- |
+| [Global lowering](crate::ast::remove_globals) | native | globals | one table of globals per sort, read by the rules that mention them | [drops the reads](globals) from rule steps |
+| [Flattening](flatten) | term encoding | nested calls | one table read per fact, one call per action | [restores nested premises](flatten::lift) in rule steps |
+| [Construct-into](mod@construct_into) | term encoding | a `let` of a term, then a `union` with it | a `union` holding the call | nothing: no conclusion changes |
+| [Congruence lowering](congruence) | term encoding | built-in equality | parent tables and the rules that maintain them | [turns derivations into proofs](congruence::lifting) |
+| [Recording](provenance) | proofs | plain tables and rules | tables and rules that record each firing | [reads derivations](provenance::extraction) out of the e-graph |
 
-The passes up to congruence lowering take and give a typed program.
-Congruence lowering gives untyped commands, which recording instruments and
-the e-graph then typechecks. [`Program`] holds either form.
+## Lowering
+
+An e-graph runs the next commands of its program by calling [`lower`], which
+applies the passes of its mode in order.
+
+The passes up to congruence lowering take and give typed commands, and build
+them typed. Congruence lowering and recording write their commands as text,
+so what they give is untyped. [`Program`] holds either form. [`lower`]
+typechecks once, after the last pass, when that pass gives untyped commands.
+The pass snapshot test also runs what every pass gives, to check that each
+is a well-typed program on its own.
 
 Under term encoding the passes take the checking program: the program proofs
 are checked against, which is typechecked source in
@@ -24,19 +31,18 @@ are checked against, which is typechecked source in
 
 ## Lifting
 
-A proof is lifted through the passes last to first, as each pass's [`Lift`]
-says:
+[`lift`] proves rows of the e-graph by undoing the passes last to first.
+What proves the rows changes form on the way, as a program does on the way
+down, and [`Proved`] holds each form:
 
-- Recording and congruence lowering are undone together.
-  [`ProvenanceRegistry::lift`](provenance::registry::ProvenanceRegistry::lift)
-  reads the recorded firings out of the e-graph, and
-  [`congruence::lifting`] turns them into proofs about the program congruence
-  lowering took.
-- Construct-into changes no conclusion, so a proof needs no change for it.
-- The lifters of flattening and global lowering rewrite the rule steps of
-  those proofs. [`Lowered::lift`] runs them.
+- Recording gives the rows' evidence: the firing that wrote each row.
+- Undoing recording gives a derivation of each row from other rows.
+- Undoing congruence lowering gives a proof of each row, whose rule steps
+  are about the program that pass took.
+- Undoing construct-into, flattening, and global lowering leaves the same
+  proofs, with their rule steps rewritten to be about the program each took.
 
-A lifter is given the rules of the program its pass took, so no pass keeps a
+A lift is given the rules of the program its pass took, so no pass keeps a
 record for it. [`Lowered`] recomputes those rules from the checking program,
 along with the top-level actions and merges congruence lowering took.
 
@@ -47,7 +53,7 @@ which [`Lowered`] maps back for [`proof_origin`](crate::proofs::proof_origin).
 
 ## Layout
 
-Each pass has a module here holding its transformation and its lifter:
+Each pass has a module here holding its transformation and its lift:
 [`flatten`], [`mod@construct_into`], [`congruence`], and [`provenance`].
 Global lowering predates this module and stays in
-[`remove_globals`](crate::ast::remove_globals); [`globals`] holds its lifter.
+[`remove_globals`](crate::ast::remove_globals); [`globals`] holds its lift.

@@ -5,8 +5,8 @@ use super::proof_builder::{ProofBuilder, reflexive_at_rhs};
 use super::proof_checker::{ProofCheckError, eval_expr};
 use super::proof_format::{Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_origin::{ProofVisitor, visit_origins};
-use crate::passes::Lowered;
 use crate::passes::provenance::extraction::Evidence;
+use crate::passes::{self, Lowered};
 use crate::*;
 use std::iter::once;
 
@@ -25,9 +25,7 @@ pub(in crate::proofs) fn global_bindings(
     Ok(bindings)
 }
 
-/// One ground request's proofs. Until [`Proofs::finish`] or
-/// [`Proofs::record`] they are about the checking program as congruence
-/// lowering took it.
+/// One ground request's proofs, about the checking program as written.
 pub(crate) struct Proofs<'program> {
     pub(crate) builder: ProofBuilder,
     /// The term the checking program binds each global to.
@@ -61,10 +59,6 @@ impl<'program> Proofs<'program> {
                 value_heads.insert(head);
             }
         }
-        let registry = egraph
-            .provenance_registry
-            .as_ref()
-            .ok_or_else(|| fail("no recorded provenance"))?;
         let program = egraph.proof_check_program.as_slice();
         let mut store = ProofStore::new(TermDag::default(), normalizers, value_heads);
         let globals = global_bindings(program, &mut store.term_dag)
@@ -75,7 +69,7 @@ impl<'program> Proofs<'program> {
             program,
             lowered: Lowered::new(program),
         };
-        let lifted = registry.lift(egraph, &proofs.lowered, rows, &mut proofs.builder)?;
+        let lifted = passes::lift(egraph, &proofs.lowered, rows, &mut proofs.builder)?;
         Ok((proofs, lifted))
     }
 
@@ -332,14 +326,13 @@ impl<'program> Proofs<'program> {
         Ok(proof)
     }
 
-    /// Return the proofs, lifted to the checking program as written, visiting
-    /// the source positions of the head conclusions `roots` depend on.
+    /// Return the proofs, visiting the source positions of the head
+    /// conclusions `roots` depend on.
     pub(crate) fn finish(
-        mut self,
+        self,
         roots: &[ProofId],
         visit: Option<&mut ProofVisitor<'_>>,
     ) -> ProofStore {
-        self.lowered.lift(&mut self.builder);
         if let Some(visit) = visit {
             let conclusions = self.builder.conclusions(roots);
             let store = &self.builder.store;
@@ -348,10 +341,8 @@ impl<'program> Proofs<'program> {
         self.builder.store
     }
 
-    /// Capture the proofs `roots`, lifted to the checking program as written,
-    /// for later use.
-    pub(super) fn record(mut self, roots: Vec<ProofId>) -> RecordedProofs {
-        self.lowered.lift(&mut self.builder);
+    /// Capture the proofs `roots` for later use.
+    pub(super) fn record(self, roots: Vec<ProofId>) -> RecordedProofs {
         let conclusions = self.builder.conclusions(&roots);
         RecordedProofs {
             program_len: self.program.len(),

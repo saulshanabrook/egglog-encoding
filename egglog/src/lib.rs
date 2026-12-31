@@ -111,8 +111,7 @@ use crate::core::{GenericActionsExt, ResolvedRuleExt};
 use crate::passes::congruence::CongruenceState;
 use crate::passes::provenance::ProvenanceState;
 use crate::passes::provenance::registry::ProvenanceRegistry;
-use crate::passes::{Mode, Program, lower, lower_globals};
-use crate::proofs::proof_checker::gather_global_actions;
+use crate::passes::{Program, lower, lower_globals};
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
 use crate::proofs::proof_normal_form::proof_form;
@@ -2429,17 +2428,6 @@ impl EGraph {
         result
     }
 
-    /// How this e-graph runs programs.
-    fn mode(&self) -> Mode {
-        if self.proof_state.proofs_enabled {
-            Mode::Proofs
-        } else if self.proof_state.original_typechecking.is_some() {
-            Mode::TermEncoding
-        } else {
-            Mode::Native
-        }
-    }
-
     fn resolve_command_before_proofs(
         &mut self,
         command: Command,
@@ -2467,7 +2455,7 @@ impl EGraph {
             for command in &typechecked {
                 self.names.check_shadowing(command)?;
             }
-            Ok(lower(self.mode(), self, typechecked).typed())
+            lower(self, typechecked)
         }
     }
 
@@ -2514,35 +2502,8 @@ impl EGraph {
             for command in &per_row_before_proofs {
                 self.names.check_shadowing(command)?;
             }
-            let term_encoding_added =
-                lower(self.mode(), self, per_row_before_proofs.clone()).untyped();
-            self.proof_state.global_actions_numbered +=
-                gather_global_actions(&per_row_before_proofs).count();
-            let mut new_typechecked = vec![];
-            for new_cmd in term_encoding_added {
-                let new_cmd = new_cmd.command;
-                let desugared =
-                    desugar_command(new_cmd, &mut self.parser, self.proof_state.proof_testing)?;
-                for cmd in &desugared {
-                    log::trace!("Desugared term encoding: {}", cmd.to_command());
-                }
-
-                // Now typecheck using self, adding term type information.
-                let typecheck_timer = Instant::now();
-                let desugared_typechecked = self.typecheck_program(&desugared)?;
-                self.overall_report.typecheck += typecheck_timer.elapsed();
-                // Remove the globals the term encoding itself introduced (its minted
-                // `let`s), the same way source-level globals were removed above.
-                let desugared_typechecked = remove_globals::remove_globals(
-                    desugared_typechecked,
-                    &mut self.parser.symbol_gen,
-                    &mut self.type_info.global_tables,
-                );
-
-                new_typechecked.extend(desugared_typechecked);
-            }
             Ok(ResolvedNCommands {
-                desugared: new_typechecked,
+                desugared: lower(self, per_row_before_proofs.clone())?,
                 desugared_before_proofs: per_row_before_proofs,
             })
         }

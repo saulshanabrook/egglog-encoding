@@ -3,17 +3,15 @@
 Proof mode compiles a program in stages, and lifts a proof back through them:
 
 ```text
-source ── globals ──> table reads ── flatten ──> flat program ── construct-into ──> lowering input ── congruence ──> explicit tables
-                                                                                                                         │
-                                                                                                                     provenance
-                                                                                                                         │
-                                                                                                                         v
-source proof <── globals lifter <── flatten lifter <──────────────────────────────── congruence lifter <────────── derivation
+source ── globals ──> table reads ── flatten ──> flat program ── construct-into ──> lowering input ── congruence ──> explicit tables ── recording ──> recorded firings
+                                                                                                                                                               │
+                                                                                                                                                               v
+source proof <── globals lift <── flatten lift <────────────────────────────────────────────────── congruence lift <── derivations <────────────── extraction
 ```
 
-[`crate::passes`] lists the passes, each with how proofs are lifted back
-through it. Construct-into changes no conclusion, so no lifter does anything
-for it.
+[`crate::passes`] lists the passes, each with its lift, and
+[`crate::passes::lift`] undoes them last to first. Construct-into changes no
+conclusion, so its lift does nothing.
 
 This follows the separation in the extended egglog paper: congruence lowering
 produces an ordinary program, instrumentation records its derivations, and a
@@ -37,7 +35,9 @@ runs independently when proofs are disabled.
   and marks every row with the firing that wrote it. Its
   [registry](crate::passes::provenance::registry) keeps what the congruence
   pass says a firing of each action list means.
-- [`crate::passes::congruence::lifting`] interprets the recorded derivations
+- [`crate::passes::provenance::extraction`] reads the recorded firings back
+  out of the e-graph as derivations: which action list fired on which rows.
+- [`crate::passes::congruence::lifting`] interprets those derivations
   as proofs about the program congruence lowering took. Compression becomes
   transitivity, collisions become symmetry and transitivity, and rebuilding
   becomes congruence. Source actions and rules provide the remaining axioms,

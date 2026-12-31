@@ -3,7 +3,6 @@
 
 use crate::EGraph;
 use crate::passes::{PASSES, Program};
-use crate::proofs::proof_checker::gather_global_actions;
 
 /// `source` after each pass, with the pass's name. The first is the input of
 /// the passes. The passes run one source command at a time, as an e-graph
@@ -17,14 +16,12 @@ fn after_each_pass(source: &str) -> Vec<(&'static str, String)> {
     let mut programs = vec![Vec::new(); names.len()];
     for command in graph.parse_program(None, source).unwrap() {
         let normal = graph.resolve_command_before_proofs(command).unwrap();
-        let actions = gather_global_actions(&normal).count();
         let mut program = Program::Typed(normal);
         let mut blocks = vec![program.to_string()];
         for pass in &PASSES {
             program = (pass.lower)(program, &mut graph);
             blocks.push(program.to_string());
         }
-        graph.proof_state.global_actions_numbered += actions;
         for (program, block) in programs.iter_mut().zip(blocks) {
             program.push(block);
         }
@@ -43,6 +40,12 @@ fn programs_after_each_pass() {
         let name = name.replace('-', "_");
         // Numbered so a program's snapshots sort in pipeline order.
         for (index, (pass, program)) in after_each_pass(&source).into_iter().enumerate() {
+            // Every pass gives a program that runs as written.
+            let mut graph = EGraph::default();
+            graph.parser.ensure_no_reserved_symbols = false;
+            if let Err(error) = graph.parse_and_run_program(None, &program) {
+                panic!("{name} does not run after {pass}: {error}");
+            }
             insta::assert_snapshot!(format!("{name}__{}_{pass}", index + 1), program);
         }
     }
