@@ -1,4 +1,10 @@
-//! What the passes make of a checking program, recomputed for lifting.
+//! Run the passes before congruence lowering again on one rule, top-level
+//! action, or merge, so that a lift can ask what those passes made of it.
+//!
+//! No pass keeps what it produced. A lift is given only the program proofs
+//! are checked against, called the checking program here: the user's program,
+//! typechecked and in [proof normal form](crate::proofs::proof_normal_form),
+//! as it is before any pass.
 
 use super::PASSES;
 use super::construct_into::construct_into;
@@ -12,7 +18,7 @@ use crate::util::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// An action list as congruence lowering takes it.
+/// An action list after the passes before congruence lowering.
 struct Head {
     actions: Rc<ResolvedActions>,
     /// Where the action list as written states each of `actions`.
@@ -32,19 +38,19 @@ impl Head {
     }
 }
 
-/// One rule of a checking program through the passes before congruence
-/// lowering.
+/// One rule of the checking program at each pass before congruence lowering.
 struct Rule {
-    /// The rule before each of those passes.
+    /// The rule as each of those passes takes it, by the pass's index in
+    /// [`PASSES`]. The first is the rule as written.
     before: [Rc<ResolvedRule>; 3],
-    /// After every pass.
+    /// The rule after all of them, which congruence lowering takes.
     lowered: Rc<ResolvedRule>,
     head: Head,
 }
 
-/// What the passes before congruence lowering make of a checking program,
-/// recomputed from the program a rule, a top-level action, or a merge at a
-/// time.
+/// The rules, top-level actions, and merges of a checking program after the
+/// passes before congruence lowering. Each is lowered when first asked for,
+/// and kept.
 pub(crate) struct Lowered<'a> {
     tables: GlobalTables,
     rules: HashMap<&'a str, &'a ResolvedRule>,
