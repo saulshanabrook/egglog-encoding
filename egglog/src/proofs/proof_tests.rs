@@ -5,6 +5,7 @@ mod tests {
         RuleEvalMode,
     };
     use crate::passes::congruence::Origin;
+    use crate::passes::congruence::head::{Firing, HeadPlan, HeadWalk};
     use crate::passes::flatten::flat_rule;
     use crate::passes::globals::read_variable;
     use crate::passes::{Lowered, lift};
@@ -12,7 +13,6 @@ mod tests {
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
-    use crate::proofs::proof_head::{Firing, HeadPlan, HeadWalk};
     use crate::util::{HashMap, HashSet, IndexMap};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,

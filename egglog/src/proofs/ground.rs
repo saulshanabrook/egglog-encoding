@@ -6,11 +6,11 @@
 
 use std::iter::once;
 
-use super::container_primitives::rebuild_container_value_rec;
 use super::ground_evidence::Proofs;
 use super::proof_checker::gather_global_actions;
 use super::proof_format::{ProofId, ProofStore, RecordedProofs};
 use crate::extract::find_canonical;
+use crate::passes::container_primitives::rebuild_container_value_rec;
 use crate::passes::provenance::extraction::Evidence;
 use crate::*;
 

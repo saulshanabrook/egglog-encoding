@@ -2,12 +2,14 @@
 
 pub(crate) mod congruence;
 pub(crate) mod construct_into;
+pub(crate) mod container_primitives;
 pub(crate) mod flatten;
 pub(crate) mod globals;
 mod lowered;
 #[cfg(test)]
 mod pass_snapshots;
 pub(crate) mod provenance;
+pub(crate) mod table_primitives;
 
 pub(crate) use lowered::Lowered;
 

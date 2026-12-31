@@ -1,8 +1,8 @@
 use std::hash::Hasher;
 
 use crate::Context;
-use crate::proofs::container_primitives::register_container_primitives;
-use crate::proofs::table_primitives::register_table_primitives;
+use crate::passes::container_primitives::register_container_primitives;
+use crate::passes::table_primitives::register_table_primitives;
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
     *,

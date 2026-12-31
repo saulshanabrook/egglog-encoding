@@ -53,7 +53,13 @@ which [`Lowered`] maps back for [`proof_origin`](crate::proofs::proof_origin).
 
 ## Layout
 
-Each pass has a module here holding its transformation and its lift:
+Each pass has a folder here holding its transformation and its lift:
 [`flatten`], [`mod@construct_into`], [`congruence`], and [`provenance`].
 Global lowering predates this module and stays in
 [`remove_globals`](crate::ast::remove_globals); [`globals`] holds its lift.
+
+[`table_primitives`] and [`container_primitives`] implement the operations a
+lowered program calls on its tables and containers.
+
+[`crate::proofs`] holds the proof format, its builder, checker, and
+simplifier, and the commands that ask for a proof.

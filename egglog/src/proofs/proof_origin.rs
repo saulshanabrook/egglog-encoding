@@ -1,8 +1,8 @@
 //! Report where the source program states the head conclusions of a proof.
 
 use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, RecordedProofs};
-use super::proof_head::HeadPlan;
 use crate::passes::Lowered;
+use crate::passes::congruence::head::HeadPlan;
 use crate::{
     EGraph,
     ast::{ResolvedNCommand, ResolvedRule},

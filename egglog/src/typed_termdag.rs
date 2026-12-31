@@ -10,7 +10,7 @@ use crate::constraint::{Problem, assign};
 use crate::core::StringOrEq;
 use crate::exec_state::{Core, Internal, Read};
 use crate::extract::find_canonical;
-use crate::proofs::container_primitives::rebuild_with_leaders;
+use crate::passes::container_primitives::rebuild_with_leaders;
 use crate::sort::literal_sort;
 use crate::util::{HashMap, HashSet, IndexMap};
 use crate::{

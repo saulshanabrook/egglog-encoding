@@ -706,14 +706,14 @@ impl<'a> Firing<'a> {
         if let Some((function, old, new)) = &self.merge {
             let id = proofs.push_shared_proof(
                 SynthKey::Merge(function.clone(), *old, *new, self.walk.proofs.len()),
-                Proof {
+                Proof::new(
                     proposition,
-                    justification: Justification::MergeFn {
+                    Justification::MergeFn {
                         function: function.clone(),
                         old_proof: *old,
                         new_proof: *new,
                     },
-                },
+                ),
             );
             self.push(proof, Some(id));
             return id;
@@ -736,10 +736,7 @@ impl<'a> Firing<'a> {
             };
             let id = proofs.push_shared_proof(
                 SynthKey::Action(action, self.walk.proofs.len(), union),
-                Proof {
-                    proposition,
-                    justification: Justification::Fiat,
-                },
+                Proof::new(proposition, Justification::Fiat),
             );
             self.push(proof, Some(id));
             return id;
@@ -751,14 +748,14 @@ impl<'a> Firing<'a> {
             .get_or_insert_with(|| proofs.rule_firing(self.rule_name, &self.body_premises));
         let id = proofs.push_shared_proof(
             SynthKey::Rule(firing, column),
-            Proof {
+            Proof::new(
                 proposition,
-                justification: Justification::Rule {
+                Justification::Rule {
                     name: self.rule_name.to_string(),
                     premise_proofs: self.body_premises.clone(),
                     substitution: self.substitution.clone(),
                 },
-            },
+            ),
         );
         self.push(proof, Some(id));
         id

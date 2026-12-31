@@ -1,4 +1,4 @@
-#![doc = include_str!("construct_into.md")]
+#![doc = include_str!("mod.md")]
 
 use super::flatten::flat::{FlatAction, reads_table};
 use crate::ast::{

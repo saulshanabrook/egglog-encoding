@@ -65,7 +65,7 @@ impl RecordedProofs {
 }
 
 /// Where a source head states a conclusion: a column of the head's replay
-/// (see [`crate::proofs::proof_head`]).
+/// (see [`crate::passes::congruence::head`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum HeadConclusion {
     /// A column of a top-level action, by the action's index. `union` gives

@@ -1,6 +1,7 @@
 #![doc = include_str!("lifting.md")]
 
 use super::Origin;
+use super::head::{Firing, HeadPlan, HeadWalk};
 use crate::{
     ArcSort, EGraph, Error, ResolvedCall, Term, TermDag, TermId, Value,
     ast::{
@@ -21,7 +22,6 @@ use crate::{
         proof_builder::{ProofBuilder, reflexive_at_lhs, reflexive_at_rhs},
         proof_checker::{eval_expr, is_container_side_condition},
         proof_format::{Justification, Proof, ProofId, Proposition},
-        proof_head::{Firing, HeadPlan, HeadWalk},
         proof_support::{holds_sort, recomputable_premises},
     },
     typechecking::FuncType,

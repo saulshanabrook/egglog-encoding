@@ -1,5 +1,6 @@
 #![doc = include_str!("mod.md")]
 
+pub(crate) mod head;
 pub(crate) mod lifting;
 mod maintain;
 

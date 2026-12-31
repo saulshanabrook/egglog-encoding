@@ -111,6 +111,7 @@ use crate::core::{GenericActionsExt, ResolvedRuleExt};
 use crate::passes::congruence::CongruenceState;
 use crate::passes::provenance::ProvenanceState;
 use crate::passes::provenance::registry::ProvenanceRegistry;
+use crate::passes::table_primitives::{SelectEqProof, register_get_fresh};
 use crate::passes::{Program, lower, lower_globals};
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
@@ -119,7 +120,6 @@ use crate::proofs::proof_support::{
     ProofEncodingUnsupportedReason, command_supports_proof_encoding,
 };
 use crate::proofs::state::EncodingState;
-use crate::proofs::table_primitives::{SelectEqProof, register_get_fresh};
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
 
