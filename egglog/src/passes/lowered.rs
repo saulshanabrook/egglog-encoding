@@ -75,6 +75,11 @@ impl<'a> Lowered<'a> {
             }
         }
         Self {
+            // A lift is given the checking program alone, not the tables the
+            // program that ran stored its globals in: a lowered program can
+            // be printed and run again by an e-graph that never saw them.
+            // The names do not matter, since lifting drops every read of a
+            // global's table from a proof.
             tables: GlobalTables::of(program),
             rules,
             functions,

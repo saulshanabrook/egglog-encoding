@@ -18,9 +18,10 @@ pub(crate) struct GlobalTables {
 }
 
 impl GlobalTables {
-    /// Tables for the globals `program` binds at its top level. Their names
-    /// are generated afresh, so another lowering of `program` can name them
-    /// differently.
+    /// Tables for the globals `program` binds at its top level, for lowering
+    /// its rules, actions, and merges again without the tables an earlier
+    /// lowering assigned. The names are generated afresh, so they can differ
+    /// from that lowering's.
     pub(crate) fn of(program: &[ResolvedNCommand]) -> Self {
         let mut tables = Self::default();
         let mut remover = GlobalRemover {
