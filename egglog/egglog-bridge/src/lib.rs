@@ -19,9 +19,8 @@ use std::{
 use crate::core_relations::{
     BaseValue, BaseValueId, BaseValues, ColumnId, Constraint, ContainerValue, ContainerValues,
     CounterId, Database, DisplacedTable, ExecutionState, ExternalContext, ExternalFunction,
-    ExternalFunctionBatch, ExternalFunctionId, FlatTable, MergeVal, Offset, PlanStrategy,
-    SortedWritesTable, TableId, TableIdentity, TaggedRowBuffer, Value, WrappedTable,
-    make_external_func,
+    ExternalFunctionId, FlatTable, MergeVal, Offset, PlanStrategy, SortedWritesTable, TableId,
+    TableIdentity, TaggedRowBuffer, Value, WrappedTable, make_external_func,
 };
 use crate::numeric_id::{DenseIdMap, DenseIdMapWithReuse, NumericId, define_id};
 use egglog_concurrency::{ReadOptimizedLock, ThreadPool};
@@ -163,14 +162,13 @@ pub struct EGraph {
     // in proof extraction can depend on the seed sequence of existing maps.
     external_write_deps: BTreeMap<ExternalFunctionId, String>,
     /// Lowering data for the encoding's write primitives, keyed by the runtime
-    /// id their call sites resolve to. See [`EGraph::mint_insert_plan`].
+    /// id their call sites resolve to. See [`EGraph::record_insert_plan`].
     ///
     /// Each spec names its table rather than holding a [`TableId`], and the
     /// lowering resolves the name once, when the rule is built. The external
     /// path re-resolves it per call, so the two agree only because a table
     /// name is bound at most once (the typechecker rejects a redefinition).
-    mint_specs: BTreeMap<ExternalFunctionId, MintSpec>,
-    selected_specs: BTreeMap<ExternalFunctionId, SelectedSpec>,
+    record_specs: BTreeMap<ExternalFunctionId, RecordSpec>,
     intern_specs: BTreeMap<ExternalFunctionId, InternSpec>,
     view_col_specs: BTreeMap<ExternalFunctionId, ViewColSpec>,
     fresh_id_funcs: BTreeSet<ExternalFunctionId>,
@@ -304,8 +302,7 @@ impl EGraph {
             report_level: Default::default(),
             action_registry,
             external_write_deps: Default::default(),
-            mint_specs: Default::default(),
-            selected_specs: Default::default(),
+            record_specs: Default::default(),
             intern_specs: Default::default(),
             view_col_specs: Default::default(),
             fresh_id_funcs: Default::default(),
@@ -509,118 +506,20 @@ impl EGraph {
         id
     }
 
-    /// Register the term encoder's mint op for the term-node relation named
-    /// `table_name`, returning the [`ExternalFunctionId`] its call sites resolve
-    /// to.
+    /// Register a `record` op for the table named `table_name`, returning
+    /// the [`ExternalFunctionId`] its call sites resolve to.
     ///
-    /// Invoked as `(args…)`, it mints a fresh id — from the same counter as
-    /// `get-fresh!`, so never one already in use — stages the row
-    /// `(args…, fresh, vals…)`, and returns `fresh`.
-    pub fn register_mint_row(
+    /// Invoked as `(candidate, selected, args…)`, it stages the row
+    /// `(args…, candidate, vals…)` when `candidate` equals `selected`, and
+    /// returns `selected` either way. The recorder uses it to keep a firing's
+    /// record only when a write kept that firing's ID.
+    pub fn register_record_row(
         &mut self,
         table_name: String,
         n_args: usize,
         vals: Vec<Value>,
     ) -> ExternalFunctionId {
-        #[derive(Clone)]
-        struct MintRows {
-            registry: SharedActionRegistry,
-            table_name: String,
-            n_args: usize,
-            counter: CounterId,
-            vals: Vec<Value>,
-        }
-
-        impl ExternalFunction for MintRows {
-            fn invoke(&self, state: &mut ExecutionState, args: &[Value]) -> Option<Value> {
-                let registry = self.registry.read();
-                let action = registry.lookup_table(&self.table_name)?;
-                debug_assert_eq!(
-                    args.len(),
-                    self.n_args,
-                    "mint into `{}` takes {} arguments",
-                    self.table_name,
-                    self.n_args
-                );
-                let fresh = Value::from_usize(state.inc_counter(self.counter));
-                action.insert(
-                    state,
-                    args.iter()
-                        .copied()
-                        .chain([fresh])
-                        .chain(self.vals.iter().copied()),
-                );
-                Some(fresh)
-            }
-
-            fn invoke_batch(&self, state: &mut ExecutionState, batch: ExternalFunctionBatch<'_>) {
-                if batch.is_empty() {
-                    return;
-                }
-                let registry = self.registry.read();
-                let Some(action) = registry.lookup_table(&self.table_name) else {
-                    batch.map(|_| None);
-                    return;
-                };
-                // Mint ids before borrowing the table buffer, in the same order
-                // as scalar calls. Reuse the row scratch and notify only once.
-                let fresh: Vec<_> = (0..batch.len())
-                    .map(|_| Value::from_usize(state.inc_counter(self.counter)))
-                    .collect();
-                let mut fresh = fresh.into_iter();
-                let ts = Value::from_usize(state.read_counter(action.timestamp));
-                let mut row = SmallVec::<[Value; 8]>::new();
-                state.stage_batch(action.table, |buffer| {
-                    batch.map(|args| {
-                        debug_assert_eq!(args.len(), self.n_args);
-                        let fresh = fresh.next().unwrap();
-                        row.clear();
-                        row.extend_from_slice(args);
-                        row.push(fresh);
-                        row.extend_from_slice(&self.vals);
-                        action.table_math.write_table_row(
-                            &mut row,
-                            RowVals {
-                                timestamp: ts,
-                                subsume: action.table_math.subsume.then_some(NOT_SUBSUMED),
-                                ret_val: None,
-                            },
-                        );
-                        buffer.stage_insert(&row);
-                        Some(fresh)
-                    });
-                });
-            }
-        }
-
-        let dep = table_name.clone();
-        let spec = MintSpec {
-            table_name: table_name.clone(),
-            n_args,
-            vals: vals.clone(),
-            counter: self.id_counter,
-        };
-        let id = self.register_external_func(Box::new(MintRows {
-            registry: self.action_registry.clone(),
-            table_name,
-            n_args,
-            counter: self.id_counter,
-            vals,
-        }));
-        self.external_write_deps.insert(id, dep);
-        self.mint_specs.insert(id, spec);
-        id
-    }
-
-    /// Insert the supplied row with its candidate ID only when that ID was
-    /// selected by an interner. Return the selected ID in either case.
-    pub fn register_selected_row(
-        &mut self,
-        table_name: String,
-        n_args: usize,
-        vals: Vec<Value>,
-    ) -> ExternalFunctionId {
-        let spec = SelectedSpec {
+        let spec = RecordSpec {
             table_name: table_name.clone(),
             n_args,
             vals: vals.clone(),
@@ -647,16 +546,21 @@ impl EGraph {
             },
         )));
         self.external_write_deps.insert(id, dependency);
-        self.selected_specs.insert(id, spec);
+        self.record_specs.insert(id, spec);
         id
     }
 
-    pub(crate) fn selected_insert_plan(
+    /// The lowering of a `record` op called with `n_args` arguments, or
+    /// `None` if `func` is not one, its table is not installed yet, or the
+    /// call does not fill the row. A `None` here is not an error: the call
+    /// site stays on the per-row external path, which validates the same
+    /// shape itself.
+    pub(crate) fn record_insert_plan(
         &self,
         func: ExternalFunctionId,
         n_args: usize,
-    ) -> Option<SelectedInsertPlan> {
-        let spec = self.selected_specs.get(&func)?;
+    ) -> Option<RecordInsertPlan> {
+        let spec = self.record_specs.get(&func)?;
         let registry = self.action_registry.read();
         let action = registry.lookup_table(&spec.table_name)?;
         if n_args != spec.n_args + 2
@@ -664,38 +568,10 @@ impl EGraph {
         {
             return None;
         }
-        Some(SelectedInsertPlan {
+        Some(RecordInsertPlan {
             table: action.table,
             tail: spec.vals.clone(),
             math: action.table_math,
-        })
-    }
-
-    /// The batched-instruction lowering of a `mint-<Relation>!` primitive
-    /// called with `n_args` arguments, or `None` if `func` is not one, its
-    /// table is not installed yet, or the call does not fill the row. A `None`
-    /// here is not an error: the call site stays on the per-row external path,
-    /// which validates the same shape itself.
-    pub(crate) fn mint_insert_plan(
-        &self,
-        func: ExternalFunctionId,
-        n_args: usize,
-    ) -> Option<MintInsertPlan> {
-        let spec = self.mint_specs.get(&func)?;
-        let registry = self.action_registry.read();
-        let action = registry.lookup_table(&spec.table_name)?;
-        let math = action.table_math;
-        // The row is `args ++ [fresh] ++ vals`, so the minted id sits at
-        // `n_args` and the three together must cover every function column.
-        if n_args != spec.n_args || n_args + 1 + spec.vals.len() != math.func_cols {
-            return None;
-        }
-        Some(MintInsertPlan {
-            table: action.table,
-            tail: spec.vals.clone(),
-            counter: spec.counter,
-            math,
-            minted_col: ColumnId::from_usize(n_args),
         })
     }
 
@@ -763,8 +639,7 @@ impl EGraph {
     pub fn free_external_func(&mut self, func: ExternalFunctionId) {
         self.fresh_id_funcs.remove(&func);
         self.external_write_deps.remove(&func);
-        self.mint_specs.remove(&func);
-        self.selected_specs.remove(&func);
+        self.record_specs.remove(&func);
         self.intern_specs.remove(&func);
         self.view_col_specs.remove(&func);
         self.db.free_external_function(func);
@@ -3125,16 +3000,6 @@ struct SchemaMath {
     n_identity_vals: Option<usize>,
 }
 
-/// What a `mint-<Relation>!` primitive would do, kept so the rule builder can
-/// lower a call site to a batched [`core_relations`] instruction.
-#[derive(Clone)]
-struct MintSpec {
-    table_name: String,
-    n_args: usize,
-    vals: Vec<Value>,
-    counter: CounterId,
-}
-
 /// What an `intern-<View>!` primitive would do, kept so the rule builder
 /// can lower a call site to the existing `LookupOrInsertDefault` instruction.
 #[derive(Clone)]
@@ -3172,30 +3037,24 @@ pub(crate) struct ViewColPlan {
     pub(crate) dst_col: ColumnId,
 }
 
+/// What a `record` op registered by [`EGraph::register_record_row`] does,
+/// kept so the rule builder can lower a call site to the existing
+/// `InsertIfEq` instruction.
 #[derive(Clone)]
-struct SelectedSpec {
+struct RecordSpec {
     table_name: String,
+    /// The number of arguments after `candidate` and `selected`.
     n_args: usize,
+    /// Constant value columns written after the candidate.
     vals: Vec<Value>,
 }
 
-pub(crate) struct SelectedInsertPlan {
+/// A lowered `record` call: what the rule builder needs to stage the row.
+pub(crate) struct RecordInsertPlan {
     pub(crate) table: TableId,
+    /// Constant value columns written after the candidate.
     pub(crate) tail: Vec<Value>,
     pub(crate) math: SchemaMath,
-}
-
-/// A lowered mint: what the rule builder needs to stage the row.
-#[derive(Clone)]
-pub(crate) struct MintInsertPlan {
-    pub(crate) table: TableId,
-    /// Constant value columns written after the minted id.
-    pub(crate) tail: Vec<Value>,
-    /// Counter minting the fresh id.
-    pub(crate) counter: CounterId,
-    pub(crate) math: SchemaMath,
-    /// The column the minted id lands in.
-    pub(crate) minted_col: ColumnId,
 }
 
 /// A struct containing possible non-key portions of a table row. To be used with

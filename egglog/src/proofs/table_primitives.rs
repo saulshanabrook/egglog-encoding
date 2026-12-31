@@ -106,7 +106,7 @@ pub(crate) fn register_table_primitives(eg: &mut EGraph, decl: &ResolvedFunction
         && matches!(out_sorts.as_slice(), [out] if out.name() == "Unit")
     {
         let n_args = arg_sorts.len();
-        let record = SelectedRow {
+        let record = RecordRow {
             name: name.clone(),
             arg_sorts: [id_sort.clone(), id_sort.clone()]
                 .into_iter()
@@ -117,7 +117,7 @@ pub(crate) fn register_table_primitives(eg: &mut EGraph, decl: &ResolvedFunction
         let table = decl.name.clone();
         eg.add_internal_primitive(record, WriteState::valid_contexts(), move |egraph, _| {
             let unit = egraph.base_values().get(());
-            egraph.register_selected_row(table.clone(), n_args, vec![unit])
+            egraph.register_record_row(table.clone(), n_args, vec![unit])
         });
     }
 }
@@ -126,13 +126,13 @@ pub(crate) fn register_table_primitives(eg: &mut EGraph, decl: &ResolvedFunction
 /// Asserts the row `(relation args… candidate)` when `candidate` is the ID an
 /// interner selected.
 #[derive(Clone)]
-struct SelectedRow {
+struct RecordRow {
     name: String,
     arg_sorts: Vec<ArcSort>,
     id_sort: ArcSort,
 }
 
-impl Primitive for SelectedRow {
+impl Primitive for RecordRow {
     fn name(&self) -> &str {
         &self.name
     }
