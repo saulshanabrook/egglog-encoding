@@ -2,6 +2,7 @@ use std::hash::Hasher;
 
 use crate::Context;
 use crate::passes::container_primitives::register_container_primitives;
+use crate::passes::globals::GlobalTables;
 use crate::passes::table_primitives::register_table_primitives;
 use crate::{
     core::{AtomTerm, CoreAction, CoreActionContext, GenericActionsExt, ResolvedCall},
@@ -297,7 +298,7 @@ pub struct TypeInfo {
     primitives: HashMap<String, Vec<PrimitiveWithId>>,
     func_types: HashMap<String, Arc<FuncType>>,
     pub(crate) global_sorts: HashMap<String, ArcSort>,
-    pub(crate) global_tables: crate::ast::remove_globals::GlobalTables,
+    pub(crate) global_tables: GlobalTables,
     /// Sorts that do not allow union (e.g., from `:no-union` sorts or relations).
     pub(crate) non_unionable_sorts: HashSet<String>,
     /// Declared indexes, by the name their atoms are written with.

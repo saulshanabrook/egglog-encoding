@@ -3,11 +3,11 @@
 use super::PASSES;
 use super::construct_into::construct_into;
 use super::flatten::{Source, flat_actions, flat_merge, flat_rule};
-use crate::ast::remove_globals::GlobalTables;
 use crate::ast::{
     ResolvedAction, ResolvedActions, ResolvedFunctionDecl, ResolvedMerge, ResolvedNCommand,
     ResolvedRule,
 };
+use crate::passes::globals::GlobalTables;
 use crate::util::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -80,7 +80,7 @@ impl<'a> Lowered<'a> {
             // be printed and run again by an e-graph that never saw them.
             // The names do not matter, since lifting drops every read of a
             // global's table from a proof.
-            tables: GlobalTables::of(program),
+            tables: GlobalTables::for_program(program),
             rules,
             functions,
             actions,

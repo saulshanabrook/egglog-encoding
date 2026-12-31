@@ -14,7 +14,6 @@ pub(crate) mod table_primitives;
 pub(crate) use lowered::Lowered;
 
 use crate::ast::desugar::desugar_command;
-use crate::ast::remove_globals::remove_globals;
 use crate::ast::{ResolvedNCommand, ResolvedRule};
 use crate::proofs::ground::fail;
 use crate::proofs::proof_builder::ProofBuilder;
@@ -23,6 +22,7 @@ use crate::{EGraph, Error};
 use congruence::{CongruencePass, CongruenceState, LoweredCommand};
 use construct_into::construct_into_program;
 use flatten::flatten_program;
+use globals::remove_globals;
 use provenance::ProvenanceState;
 use provenance::extraction::{DerivationId, Derivations, Evidence};
 use provenance::registry::ProvenanceRegistry;

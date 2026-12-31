@@ -3,7 +3,7 @@ written.
 
 ## Forward transformation
 
-The pass runs after [global lowering](crate::ast::remove_globals) on a program
+The pass runs after [global lowering](crate::passes::globals) on a program
 in [proof normal form](crate::proofs::proof_normal_form). It binds nested calls to
 fresh variables, keeping each binding before what uses it.
 

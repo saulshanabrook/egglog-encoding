@@ -7,7 +7,7 @@ lifts what proves a row back through it.
 
 | Pass | First mode | Takes | Gives | Its lift |
 | --- | --- | --- | --- | --- |
-| [Global lowering](crate::ast::remove_globals) | native | globals | one table of globals per sort, read by the rules that mention them | [drops the reads](globals) from rule steps |
+| [Global lowering](globals) | native | globals | one table of globals per sort, read by the rules that mention them | [drops the reads](globals) from rule steps |
 | [Flattening](flatten) | term encoding | nested calls | one table read per fact, one call per action | [restores nested premises](flatten::lift) in rule steps |
 | [Construct-into](mod@construct_into) | term encoding | a `let` of a term, then a `union` with it | a `union` holding the call | nothing: no conclusion changes |
 | [Congruence lowering](congruence) | term encoding | built-in equality | parent tables and the rules that maintain them | [turns derivations into proofs](congruence::lifting) |
@@ -54,9 +54,8 @@ which [`Lowered`] maps back for [`proof_origin`](crate::proofs::proof_origin).
 ## Layout
 
 Each pass has a folder here holding its transformation and its lift:
-[`flatten`], [`mod@construct_into`], [`congruence`], and [`provenance`].
-Global lowering predates this module and stays in
-[`remove_globals`](crate::ast::remove_globals); [`globals`] holds its lift.
+[`globals`], [`flatten`], [`mod@construct_into`], [`congruence`], and
+[`provenance`].
 
 [`table_primitives`] and [`container_primitives`] implement the operations a
 lowered program calls on its tables and containers.
