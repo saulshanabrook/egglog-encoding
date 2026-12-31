@@ -19,7 +19,7 @@ fn after_each_pass(source: &str) -> Vec<(&'static str, String)> {
         let mut program = Program::Typed(normal);
         let mut blocks = vec![program.to_string()];
         for pass in &PASSES {
-            program = (pass.lower)(program, &mut graph);
+            program = pass.run(program, &mut graph);
             blocks.push(program.to_string());
         }
         for (program, block) in programs.iter_mut().zip(blocks) {

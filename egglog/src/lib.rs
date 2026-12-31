@@ -112,7 +112,7 @@ use crate::passes::congruence::CongruenceState;
 use crate::passes::provenance::ProvenanceState;
 use crate::passes::provenance::registry::ProvenanceRegistry;
 use crate::passes::table_primitives::{SelectEqProof, register_get_fresh};
-use crate::passes::{Program, lower, lower_globals};
+use crate::passes::{lower, lower_globals};
 use crate::proofs::proof_extraction::ProveExistsError;
 use crate::proofs::proof_format::{ProofId, ProofStore};
 use crate::proofs::proof_normal_form::proof_form;
@@ -1987,8 +1987,7 @@ impl EGraph {
             )
         })?;
         let action = ResolvedAction::Expr(expr.span(), resolved);
-        let program = Program::Typed(vec![ResolvedNCommand::CoreAction(action)]);
-        let commands = lower_globals(program, self).typed();
+        let commands = lower_globals(vec![ResolvedNCommand::CoreAction(action)], self);
         let ResolvedNCommand::CoreAction(ResolvedAction::Expr(_, resolved)) =
             commands.into_iter().next().unwrap()
         else {

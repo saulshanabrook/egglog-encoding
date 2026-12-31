@@ -1,11 +1,13 @@
 //! Report where the source program states the head conclusions of a proof.
 
 use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, RecordedProofs};
-use crate::passes::Lowered;
 use crate::passes::congruence::head::HeadPlan;
+use crate::passes::construct_into::construct_into;
+use crate::passes::flatten::{Source, flat_actions, flat_rule};
+use crate::passes::{Lowered, position};
 use crate::{
     EGraph,
-    ast::{ResolvedNCommand, ResolvedRule},
+    ast::{ResolvedAction, ResolvedActions, ResolvedNCommand, ResolvedRule},
     util::HashMap,
 };
 
@@ -55,10 +57,58 @@ impl RecordedProofs {
     }
 }
 
+/// An action list as congruence lowering takes it, and where the list as
+/// written states each of its actions.
+struct Head {
+    plan: HeadPlan,
+    sources: Vec<Source>,
+}
+
+impl Head {
+    /// `flat` is the action list after flattening, and `sources` where the
+    /// list as written states each of its actions. Construct-into moves
+    /// actions without changing what they state.
+    fn new(flat: &ResolvedActions, sources: &[Source]) -> Self {
+        let (actions, origins) = construct_into(flat);
+        let origins = origins.into_iter();
+        Self {
+            plan: HeadPlan::new(actions.0),
+            sources: origins.map(|origin| sources[origin].clone()).collect(),
+        }
+    }
+
+    /// Where the list as written states the conclusion at `column`.
+    fn source(&self, column: usize) -> &Source {
+        &self.sources[self.plan.action_at(column)]
+    }
+}
+
+/// The head congruence lowering takes for the top-level action at `index`.
+/// `flattening` is the index of flattening in the pass list.
+fn action_head(lowered: &Lowered, flattening: usize, index: usize) -> Option<Head> {
+    let written = lowered.action(0, index)?;
+    let taken = lowered.action(flattening, index)?;
+    let (flat, mut sources) = flat_actions(&ResolvedActions::new(taken.to_vec()));
+    // A global's binding became a `set` of its row, whose value is the
+    // second operand where the binding's is the first.
+    if matches!(written, [ResolvedAction::Let(..)]) {
+        for (_, path) in &mut sources {
+            path.iter_mut().take(1).for_each(|operand| *operand = 0);
+        }
+    }
+    Some(Head::new(&flat, &sources))
+}
+
+/// The head congruence lowering takes for the rule named `name`.
+/// `flattening` is the index of flattening in the pass list.
+fn rule_head(lowered: &Lowered, flattening: usize, name: &str) -> Option<Head> {
+    let (flat, sources) = flat_rule(lowered.rule(flattening, name)?);
+    Some(Head::new(&flat.head, &sources))
+}
+
 /// Report where `program` states each of `conclusions`, a result of
 /// [`ProofBuilder::conclusions`](super::proof_builder::ProofBuilder::conclusions)
-/// for proofs in `store`. `lowered` is `program` as congruence lowering took
-/// it.
+/// for proofs in `store`. `lowered` is `program` as each pass takes it.
 pub(super) fn visit_origins(
     program: &[ResolvedNCommand],
     lowered: &Lowered,
@@ -66,8 +116,9 @@ pub(super) fn visit_origins(
     conclusions: &[(ProofId, HeadConclusion)],
     visit: &mut ProofVisitor<'_>,
 ) {
-    let mut action_plans: HashMap<usize, HeadPlan> = HashMap::default();
-    let mut rule_plans: HashMap<&str, HeadPlan> = HashMap::default();
+    let flattening = position("flattening");
+    let mut actions: HashMap<usize, Head> = HashMap::default();
+    let mut rules: HashMap<&str, Head> = HashMap::default();
     for &(proof, conclusion) in conclusions {
         match conclusion {
             HeadConclusion::Action {
@@ -88,18 +139,18 @@ pub(super) fn visit_origins(
                 column,
                 union: None,
             } => {
-                let plan = action_plans.entry(action).or_insert_with(|| {
-                    let actions = lowered.action(action);
-                    HeadPlan::new(actions.expect("a conclusion names an action").0.clone())
+                let head = actions.entry(action).or_insert_with(|| {
+                    let head = action_head(lowered, flattening, action);
+                    head.expect("a conclusion names an action")
                 });
-                let path = lowered.action_path(action, plan.action_at(column));
+                let (_, path) = head.source(column);
                 visit(
                     store,
                     proof,
                     ProofOrigin::GlobalTerm {
                         program,
                         action,
-                        path: &path.expect("the plan's actions have sources"),
+                        path,
                     },
                 );
             }
@@ -107,21 +158,20 @@ pub(super) fn visit_origins(
                 let Justification::Rule { name, .. } = store.get(proof).justification() else {
                     unreachable!("a rule head's conclusion has a rule justification");
                 };
-                let rule: &ResolvedRule = lowered.source_rule(name).expect("a proof names a rule");
-                let plan = rule_plans.entry(rule.name.as_str()).or_insert_with(|| {
-                    let lowered = lowered.rule(name).expect("the rule is lowered");
-                    HeadPlan::new(lowered.head.0.clone())
+                let rule = lowered.rule(0, name).expect("a proof names a rule");
+                let head = rules.entry(rule.name.as_str()).or_insert_with(|| {
+                    let head = rule_head(lowered, flattening, name);
+                    head.expect("the rule is lowered")
                 });
-                let source = lowered.rule_source(name, plan.action_at(column));
-                let (action, path) = source.expect("the plan's actions have sources");
+                let (action, path) = head.source(column);
                 visit(
                     store,
                     proof,
                     ProofOrigin::Rule {
                         program,
                         rule,
-                        action,
-                        path: &path,
+                        action: *action,
+                        path,
                     },
                 );
             }

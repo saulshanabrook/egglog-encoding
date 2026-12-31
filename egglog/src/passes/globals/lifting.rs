@@ -12,7 +12,6 @@ use crate::ast::{ResolvedExpr, ResolvedFact, ResolvedRule};
 use crate::core::ResolvedCall;
 use crate::proofs::proof_builder::ProofBuilder;
 use crate::util::HashSet;
-use std::rc::Rc;
 
 /// The variable `fact` binds to a global's row, if it reads one.
 pub(crate) fn read_variable(fact: &ResolvedFact) -> Option<&str> {
@@ -34,7 +33,7 @@ pub(crate) fn read_variable(fact: &ResolvedFact) -> Option<&str> {
 /// the term the global is defined as. On return, each has one premise for
 /// each fact the rule had before the pass and binds only that rule's
 /// variables. Other steps and all conclusions are unchanged.
-pub(crate) fn lift(before: &dyn Fn(&str) -> Rc<ResolvedRule>, proofs: &mut ProofBuilder) {
+pub(crate) fn lift<'r>(before: &dyn Fn(&str) -> &'r ResolvedRule, proofs: &mut ProofBuilder) {
     proofs.rewrite_rule_steps(&mut |_, name, premises, substitution| {
         let rule = before(name);
         // The facts reading globals come first.

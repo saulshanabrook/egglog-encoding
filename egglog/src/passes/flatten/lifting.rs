@@ -4,7 +4,6 @@ use super::{binds, binds_side, is_flat, reads};
 use crate::ast::{ResolvedExpr, ResolvedFact, ResolvedRule};
 use crate::proofs::proof_builder::ProofBuilder;
 use crate::proofs::proof_format::ProofId;
-use std::rc::Rc;
 
 /// Lift the bindings flattening introduced beneath `expr`. For each argument
 /// it replaced by a variable whose term differs from the argument's, returns
@@ -95,7 +94,7 @@ fn lift_fact(
 /// before flattening and binds only that rule's variables. Other steps and
 /// all conclusions are unchanged. Panics if a rule step does not have this
 /// form.
-pub(crate) fn lift(before: &dyn Fn(&str) -> Rc<ResolvedRule>, proofs: &mut ProofBuilder) {
+pub(crate) fn lift<'r>(before: &dyn Fn(&str) -> &'r ResolvedRule, proofs: &mut ProofBuilder) {
     proofs.rewrite_rule_steps(&mut |proofs, name, premises, substitution| {
         let rule = before(name);
         if rule.body.iter().all(is_flat) {
@@ -122,7 +121,7 @@ mod tests {
     use crate::ast::{ResolvedNCommand, ResolvedVar};
     use crate::passes::congruence::Origin;
     use crate::passes::flatten::flat_rule;
-    use crate::passes::{Lifting, Lowered, PASSES, Proved};
+    use crate::passes::{Lifting, Lowered, PASSES, Proved, position};
     use crate::proofs::proof_format::{Justification, Proof, ProofStore, Proposition};
     use crate::util::{HashMap, HashSet};
     use crate::{EGraph, TermDag, TermId};
@@ -225,7 +224,7 @@ mod tests {
                     .collect(),
             },
         ));
-        lift(&|_| Rc::new(rule.clone()), &mut proofs);
+        lift(&|_| rule, &mut proofs);
         let Justification::Rule {
             premise_proofs,
             substitution,
@@ -309,11 +308,12 @@ mod tests {
         // Flattening changes no conclusion of a top-level action, so the
         // program with only its rules lowered checks the same proofs.
         let lowered = Lowered::new(program);
+        let flattening = position("flattening");
         let flattened: Vec<_> = program
             .iter()
             .map(|command| match command {
                 ResolvedNCommand::NormRule { rule } => ResolvedNCommand::NormRule {
-                    rule: (*lowered.rule(&rule.name).unwrap()).clone(),
+                    rule: lowered.rule(flattening + 1, &rule.name).unwrap().clone(),
                 },
                 command => command.clone(),
             })
@@ -326,8 +326,6 @@ mod tests {
             proofs: &mut proofs,
             pass: PASSES.len(),
         };
-        let flattening = PASSES.iter().position(|pass| pass.name == "flattening");
-        let flattening = flattening.unwrap();
         let mut proved = Proved::Recorded(rows);
         for index in (flattening + 1..PASSES.len()).rev() {
             proved = lifting.undo(index, proved).unwrap();

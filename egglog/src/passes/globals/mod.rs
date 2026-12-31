@@ -23,13 +23,13 @@ pub(crate) struct GlobalTables {
 
 impl GlobalTables {
     /// Tables for the globals `program` binds at its top level, for lowering
-    /// its rules, actions, and merges again without the tables an earlier
-    /// lowering assigned. The names are generated afresh, so they can differ
-    /// from that lowering's.
-    pub(crate) fn for_program(program: &[ResolvedNCommand]) -> Self {
+    /// its commands again without the tables an earlier lowering assigned.
+    /// The tables are named from `fresh`, so their names can differ from that
+    /// lowering's.
+    pub(crate) fn for_program(program: &[ResolvedNCommand], fresh: &mut SymbolGen) -> Self {
         let mut tables = Self::default();
         let mut remover = GlobalRemover {
-            fresh: &mut SymbolGen::new(INTERNAL_SYMBOL_PREFIX.to_owned()),
+            fresh,
             globals: &mut tables,
             declarations: vec![],
         };
@@ -58,17 +58,12 @@ impl GlobalTables {
         }
     }
 
-    pub(crate) fn expr(&self, expr: ResolvedExpr) -> ResolvedExpr {
+    fn expr(&self, expr: ResolvedExpr) -> ResolvedExpr {
         expr.visit_exprs(&mut |expr| self.replace_global_vars(expr))
     }
 
     fn action(&self, action: ResolvedAction) -> ResolvedAction {
         action.visit_exprs(&mut |expr| self.replace_global_vars(expr))
-    }
-
-    /// Lower a merge of a program whose globals all have tables.
-    pub(crate) fn merge(&self, merge: ResolvedMerge) -> ResolvedMerge {
-        merge.visit_exprs(&mut |expr| self.replace_global_vars(expr))
     }
 
     /// The row holding the global `name`, as a table and a key.
@@ -79,7 +74,7 @@ impl GlobalTables {
     }
 
     /// Lower a top-level action of a program whose globals all have tables.
-    pub(crate) fn top_level(&self, action: ResolvedAction) -> ResolvedAction {
+    fn top_level(&self, action: ResolvedAction) -> ResolvedAction {
         match action {
             GenericAction::Let(span, name, expr) => {
                 let (table, key) = self.row(&span, &name);
@@ -91,7 +86,7 @@ impl GlobalTables {
 
     /// Lower a rule of a program whose globals all have tables. The result
     /// depends on the rule alone.
-    pub(crate) fn rule(&self, rule: ResolvedRule) -> ResolvedRule {
+    fn rule(&self, rule: ResolvedRule) -> ResolvedRule {
         let globals = mentioned_globals(&rule.body, &rule.head);
         if globals.is_empty() {
             return rule;

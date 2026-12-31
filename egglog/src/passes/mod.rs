@@ -5,29 +5,27 @@ pub(crate) mod construct_into;
 pub(crate) mod container_primitives;
 pub(crate) mod flatten;
 pub(crate) mod globals;
-mod lowered;
 #[cfg(test)]
 mod pass_snapshots;
 pub(crate) mod provenance;
 pub(crate) mod table_primitives;
 
-pub(crate) use lowered::Lowered;
-
 use crate::ast::desugar::desugar_command;
-use crate::ast::{ResolvedNCommand, ResolvedRule};
+use crate::ast::{ResolvedAction, ResolvedMerge, ResolvedNCommand, ResolvedRule};
 use crate::proofs::ground::fail;
 use crate::proofs::proof_builder::ProofBuilder;
 use crate::proofs::proof_format::ProofId;
+use crate::util::{HashMap, INTERNAL_SYMBOL_PREFIX, SymbolGen};
 use crate::{EGraph, Error};
 use congruence::{CongruencePass, CongruenceState, LoweredCommand};
 use construct_into::construct_into_program;
 use flatten::flatten_program;
-use globals::remove_globals;
+use globals::{GlobalTables, remove_globals};
 use provenance::ProvenanceState;
 use provenance::extraction::{DerivationId, Derivations, Evidence};
 use provenance::registry::ProvenanceRegistry;
+use std::cell::{OnceCell, RefCell};
 use std::fmt::{self, Display, Formatter};
-use std::rc::Rc;
 use std::time::Instant;
 
 /// How an e-graph runs a program. A mode runs the passes of the modes before
@@ -143,7 +141,7 @@ impl Proved {
 pub(crate) struct Lifting<'a> {
     /// Ran the program the passes gave.
     graph: &'a EGraph,
-    /// The program the proofs are about, and what the passes make of it.
+    /// The program the proofs are about, as each pass takes it.
     lowered: &'a Lowered<'a>,
     proofs: &'a mut ProofBuilder,
     /// The index in [`PASSES`] of the pass being undone.
@@ -165,17 +163,40 @@ impl<'a> Lifting<'a> {
     }
 }
 
+/// A pass from typed commands to typed commands, given a supply of names and
+/// the tables of the program's globals. It keeps nothing else, so a lift can
+/// run it again on the program it is given: see [`Lowered`].
+type TypedPass =
+    fn(Vec<ResolvedNCommand>, &mut SymbolGen, &mut GlobalTables) -> Vec<ResolvedNCommand>;
+
+/// How a pass lowers the next commands of a program.
+#[derive(Clone, Copy)]
+enum Lower {
+    Typed(TypedPass),
+    /// To commands the e-graph has yet to typecheck. The e-graph holds what
+    /// the pass keeps from the commands before these.
+    Untyped(fn(Program, &mut EGraph) -> Program),
+}
+
 /// A transformation of a program, and how proofs come back through it.
 pub(crate) struct Pass {
     pub(crate) name: &'static str,
     /// The first mode that runs the pass.
     pub(crate) mode: Mode,
-    /// Run the pass over the next commands of the program the e-graph runs.
-    /// The e-graph holds what the pass keeps from the commands before them.
-    pub(crate) lower: fn(Program, &mut EGraph) -> Program,
+    lower: Lower,
     /// Turn what proves rows in the program the pass gives into what proves
     /// them in the program it takes.
-    pub(crate) lift: fn(Proved, &mut Lifting) -> Result<Proved, Error>,
+    lift: fn(Proved, &mut Lifting) -> Result<Proved, Error>,
+}
+
+impl Pass {
+    /// Run the pass over the next commands of the program `graph` runs.
+    pub(crate) fn run(&self, program: Program, graph: &mut EGraph) -> Program {
+        match self.lower {
+            Lower::Typed(lower) => Program::Typed(run_typed(lower, program.typed(), graph)),
+            Lower::Untyped(lower) => lower(program, graph),
+        }
+    }
 }
 
 /// Every pass between a typechecked program and the commands the e-graph
@@ -184,32 +205,32 @@ pub(crate) const PASSES: [Pass; 5] = [
     Pass {
         name: "global_lowering",
         mode: Mode::Native,
-        lower: lower_globals,
+        lower: Lower::Typed(remove_globals),
         lift: |proved, lifting| lift_steps(globals::lift, proved, lifting),
     },
     Pass {
         name: "flattening",
         mode: Mode::TermEncoding,
-        lower: |program, _| Program::Typed(flatten_program(program.typed())),
+        lower: Lower::Typed(|program, _, _| flatten_program(program)),
         lift: |proved, lifting| lift_steps(flatten::lift, proved, lifting),
     },
     Pass {
         name: "construct_into",
         mode: Mode::TermEncoding,
-        lower: |program, _| Program::Typed(construct_into_program(program.typed())),
+        lower: Lower::Typed(|program, _, _| construct_into_program(program)),
         // The pass changes no conclusion.
         lift: |proved, _| Ok(proved),
     },
     Pass {
         name: "congruence_lowering",
         mode: Mode::TermEncoding,
-        lower: lower_congruence,
+        lower: Lower::Untyped(lower_congruence),
         lift: lift_congruence,
     },
     Pass {
         name: "provenance_recording",
         mode: Mode::Proofs,
-        lower: record,
+        lower: Lower::Untyped(record),
         lift: extract,
     },
 ];
@@ -219,7 +240,7 @@ pub(crate) const PASSES: [Pass; 5] = [
 pub(crate) fn apply(mode: Mode, graph: &mut EGraph, program: Vec<ResolvedNCommand>) -> Program {
     let passes = PASSES.iter().filter(|pass| pass.mode <= mode);
     passes.fold(Program::Typed(program), |program, pass| {
-        (pass.lower)(program, graph)
+        pass.run(program, graph)
     })
 }
 
@@ -281,16 +302,150 @@ pub(crate) fn lift(
     Ok(proved.proofs())
 }
 
-/// Global lowering. Under term encoding the tables of the globals belong to
-/// the types of the program as written.
-pub(crate) fn lower_globals(program: Program, graph: &mut EGraph) -> Program {
+/// Run a typed pass over the next commands of the program `graph` runs.
+/// Under term encoding the tables of the globals belong to the types of the
+/// program as written.
+fn run_typed(
+    pass: TypedPass,
+    commands: Vec<ResolvedNCommand>,
+    graph: &mut EGraph,
+) -> Vec<ResolvedNCommand> {
     let types = match graph.proof_state.original_typechecking.as_mut() {
         Some(source) => &mut source.type_info,
         None => &mut graph.type_info,
     };
     let names = &mut graph.parser.symbol_gen;
-    let tables = &mut types.global_tables;
-    Program::Typed(remove_globals(program.typed(), names, tables))
+    pass(commands, names, &mut types.global_tables)
+}
+
+/// Global lowering of the next commands of the program `graph` runs.
+pub(crate) fn lower_globals(
+    commands: Vec<ResolvedNCommand>,
+    graph: &mut EGraph,
+) -> Vec<ResolvedNCommand> {
+    run_typed(remove_globals, commands, graph)
+}
+
+/// The checking program as each pass up to congruence lowering takes it. The
+/// checking program is the one proofs are checked against: the user's
+/// program, typechecked and in
+/// [proof normal form](crate::proofs::proof_normal_form), before any pass.
+///
+/// No pass keeps what it gave, and a lowered program can be printed and run
+/// again by an e-graph that never lowered it, so a lift runs the passes
+/// again. A rule, top-level action, or function is lowered when first asked
+/// for.
+pub(crate) struct Lowered<'a> {
+    /// The rules, top-level actions, and functions of the checking program.
+    commands: Vec<&'a ResolvedNCommand>,
+    /// The index in `commands` of each rule, by name.
+    rules: HashMap<&'a str, usize>,
+    /// The index in `commands` of each function, by name.
+    functions: HashMap<&'a str, usize>,
+    /// The index in `commands` of each top-level action, in order.
+    actions: Vec<usize>,
+    names: RefCell<SymbolGen>,
+    tables: RefCell<GlobalTables>,
+    /// What each typed pass gives for each of `commands`, by the pass's index
+    /// in [`PASSES`].
+    given: Vec<Vec<OnceCell<Box<ResolvedNCommand>>>>,
+}
+
+impl<'a> Lowered<'a> {
+    /// `program` is a checking program.
+    pub(crate) fn new(program: &'a [ResolvedNCommand]) -> Self {
+        let mut commands = Vec::new();
+        let mut rules = HashMap::default();
+        let mut functions = HashMap::default();
+        let mut actions = Vec::new();
+        for command in program {
+            let index = commands.len();
+            match command {
+                ResolvedNCommand::NormRule { rule } => {
+                    rules.entry(rule.name.as_str()).or_insert(index);
+                }
+                ResolvedNCommand::Function(function) => {
+                    functions.insert(function.name.as_str(), index);
+                }
+                ResolvedNCommand::CoreAction(_) => actions.push(index),
+                _ => continue,
+            }
+            commands.push(command);
+        }
+        let typed = PASSES.iter();
+        let typed = typed.take_while(|pass| matches!(pass.lower, Lower::Typed(_)));
+        let given = typed.map(|_| commands.iter().map(|_| OnceCell::new()).collect());
+        // A lift is given the checking program alone, not the tables the
+        // program that ran stored its globals in. So the tables are named
+        // afresh, which no lift notices: lifting drops every read of a
+        // global's table from a proof.
+        let mut names = SymbolGen::new(INTERNAL_SYMBOL_PREFIX.to_owned());
+        let tables = GlobalTables::for_program(program, &mut names);
+        Self {
+            given: given.collect(),
+            commands,
+            rules,
+            functions,
+            actions,
+            names: RefCell::new(names),
+            tables: RefCell::new(tables),
+        }
+    }
+
+    /// The command at `index` of `commands` as the pass at `pass` of
+    /// [`PASSES`] takes it: after the passes before that one. Panics if one
+    /// of those is not a typed pass.
+    fn lower_to(&self, pass: usize, index: usize) -> &ResolvedNCommand {
+        let Some(last) = pass.checked_sub(1) else {
+            return self.commands[index];
+        };
+        let Lower::Typed(lower) = PASSES[last].lower else {
+            panic!("no lift runs {} again", PASSES[last].name)
+        };
+        self.given[last][index].get_or_init(|| {
+            let taken = self.lower_to(last, index).clone();
+            let names = &mut self.names.borrow_mut();
+            let tables = &mut self.tables.borrow_mut();
+            // Every global already has its table, so the pass declares none.
+            let mut given = lower(vec![taken], names, tables);
+            let command = given.pop().expect("a pass gives a command for each");
+            assert!(given.is_empty(), "a pass gives one command for each");
+            Box::new(command)
+        })
+    }
+
+    /// The rule named `name` as the pass at `pass` of [`PASSES`] takes it.
+    pub(crate) fn rule(&self, pass: usize, name: &str) -> Option<&ResolvedRule> {
+        match self.lower_to(pass, *self.rules.get(name)?) {
+            ResolvedNCommand::NormRule { rule } => Some(rule),
+            _ => unreachable!("a pass gives a rule for a rule"),
+        }
+    }
+
+    /// The top-level action at `index`, counting top-level actions alone, as
+    /// the pass at `pass` of [`PASSES`] takes it: the action, or from
+    /// flattening on the flat actions that compute it.
+    pub(crate) fn action(&self, pass: usize, index: usize) -> Option<&[ResolvedAction]> {
+        match self.lower_to(pass, *self.actions.get(index)?) {
+            ResolvedNCommand::CoreAction(action) => Some(std::slice::from_ref(action)),
+            ResolvedNCommand::CoreActions(actions) => Some(&actions.0),
+            _ => unreachable!("a pass gives actions for an action"),
+        }
+    }
+
+    /// The merge of `function` as the pass at `pass` of [`PASSES`] takes it.
+    pub(crate) fn merge(&self, pass: usize, function: &str) -> Option<&ResolvedMerge> {
+        match self.lower_to(pass, *self.functions.get(function)?) {
+            ResolvedNCommand::Function(function) => function.merge.as_ref(),
+            _ => unreachable!("a pass gives a function for a function"),
+        }
+    }
+}
+
+/// The index in [`PASSES`] of the pass named `name`.
+pub(crate) fn position(name: &str) -> usize {
+    let position = PASSES.iter().position(|pass| pass.name == name);
+    position.unwrap_or_else(|| panic!("no pass is named {name}"))
 }
 
 /// Congruence lowering. Top-level actions are numbered after those of the
@@ -348,6 +503,7 @@ fn lift_congruence(proved: Proved, lifting: &mut Lifting) -> Result<Proved, Erro
     let lifted = congruence::lifting::lift(
         lifting.graph,
         lifting.lowered,
+        lifting.pass,
         &registry.lists,
         &registry.origins,
         &derivations,
@@ -362,11 +518,16 @@ fn lift_congruence(proved: Proved, lifting: &mut Lifting) -> Result<Proved, Erro
 /// with `lift`, which is given the rule of a name in the program the pass
 /// took.
 fn lift_steps(
-    lift: fn(&dyn Fn(&str) -> Rc<ResolvedRule>, &mut ProofBuilder),
+    lift: for<'r> fn(&dyn Fn(&str) -> &'r ResolvedRule, &mut ProofBuilder),
     proved: Proved,
     lifting: &mut Lifting,
 ) -> Result<Proved, Error> {
     let (lowered, pass) = (lifting.lowered, lifting.pass);
-    lift(&|name| lowered.rule_before(pass, name), lifting.proofs);
+    let before = |name: &str| {
+        let rule = lowered.rule(pass, name);
+        let pass = PASSES[pass].name;
+        rule.unwrap_or_else(|| panic!("lifting {pass}: a proof names no rule {name}"))
+    };
+    lift(&before, lifting.proofs);
     Ok(proved)
 }

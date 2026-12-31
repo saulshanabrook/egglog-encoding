@@ -43,8 +43,8 @@ fn is_custom_func_fact(fact: &ResolvedFact) -> bool {
 
 /// A rule as congruence lowering took it, and which facts of its query need
 /// no premise (see [`recomputable_premises`]).
-struct Body {
-    rule: Rc<ResolvedRule>,
+struct Body<'a> {
+    rule: &'a ResolvedRule,
     recomputable: Vec<bool>,
 }
 
@@ -58,6 +58,7 @@ struct Body {
 pub(crate) fn lift(
     graph: &EGraph,
     source: &Lowered,
+    pass: usize,
     lists: &[ActionList],
     origins: &[Option<Origin>],
     derivations: &Derivations,
@@ -66,6 +67,7 @@ pub(crate) fn lift(
     let mut lifter = Lifter {
         graph,
         source,
+        pass,
         lists,
         origins,
         derivations,
@@ -84,6 +86,8 @@ pub(crate) fn lift(
 struct Lifter<'a> {
     graph: &'a EGraph,
     source: &'a Lowered<'a>,
+    /// The index of congruence lowering in the pass list.
+    pass: usize,
     lists: &'a [ActionList],
     origins: &'a [Option<Origin>],
     derivations: &'a Derivations,
@@ -91,7 +95,7 @@ struct Lifter<'a> {
     lifted: Vec<ProofId>,
     /// The plan of the head each action list lowers, by the list's number.
     plans: HashMap<usize, Rc<HeadPlan>>,
-    bodies: HashMap<&'a str, Rc<Body>>,
+    bodies: HashMap<&'a str, Rc<Body<'a>>>,
     /// The furthest replay of each firing so far, by the firing's ID.
     walks: HashMap<Value, HeadWalk>,
 }
@@ -228,7 +232,7 @@ impl<'a> Lifter<'a> {
         node: &Derivation,
         function: &String,
     ) -> Result<ProofId, Error> {
-        let merge = self.source.merge(function);
+        let merge = self.source.merge(self.pass, function);
         let merge = merge.ok_or_else(|| fail(format!("no source merge for {function}")))?;
         let plan = self.plan(node.list, || {
             let result = ResolvedAction::Expr(merge.result.span(), merge.result.clone());
@@ -311,9 +315,9 @@ impl<'a> Lifter<'a> {
         node: &Derivation,
         action: usize,
     ) -> Result<ProofId, Error> {
-        let actions = self.source.action(action);
+        let actions = self.source.action(self.pass, action);
         let actions = actions.ok_or_else(|| fail(format!("no source action {action}")))?;
-        let plan = self.plan(node.list, || actions.0.clone());
+        let plan = self.plan(node.list, || actions.to_vec());
         let column = column(&plan, node)?;
         let walk = self.walk(node, HashMap::default);
         let bridges = self.bridges(node, 0, walk.bridges_taken());
@@ -342,11 +346,11 @@ impl<'a> Lifter<'a> {
             .clone()
     }
 
-    fn body(&mut self, name: &'a str) -> Result<Rc<Body>, Error> {
+    fn body(&mut self, name: &'a str) -> Result<Rc<Body<'a>>, Error> {
         if let Some(body) = self.bodies.get(name) {
             return Ok(body.clone());
         }
-        let rule = self.source.rule(name);
+        let rule = self.source.rule(self.pass, name);
         let rule = rule.ok_or_else(|| fail(format!("no source rule {name}")))?;
         let recomputable = recomputable_premises(&rule.body);
         let body = Rc::new(Body { rule, recomputable });
@@ -416,7 +420,7 @@ impl<'a> Lifter<'a> {
         node: &Derivation,
         list: &ActionList,
     ) -> Result<(Vec<ProofId>, HashMap<String, ProofId>), Error> {
-        let rule = &*body.rule;
+        let rule = body.rule;
         let mut matching = Matching::default();
         // The proof of the row each fact matched, if it reads a table.
         let mut rows = Vec::with_capacity(rule.body.len());
@@ -854,7 +858,7 @@ fn rule_premises(
     body: &Body,
     matched: &[ProofId],
 ) -> Result<(Vec<ProofId>, IndexMap<String, TermId>), Error> {
-    let rule = &body.rule;
+    let rule = body.rule;
     let mut matched = matched.iter();
     let mut substitution = IndexMap::default();
     let mut premises = Vec::with_capacity(rule.body.len());

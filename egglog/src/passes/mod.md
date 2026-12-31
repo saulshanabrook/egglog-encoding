@@ -43,13 +43,14 @@ down, and [`Proved`] holds each form:
   proofs, with their rule steps rewritten to be about the program each took.
 
 A lift is given the rules of the program its pass took, so no pass keeps a
-record for it. [`Lowered`] recomputes those rules from the checking program,
-along with the top-level actions and merges congruence lowering took.
+record for it. [`Lowered`] runs the passes before congruence lowering again
+on the checking program, and gives a rule, top-level action, or merge as any
+of them takes it.
 
 Flattening an action list and construct-into leave the conclusions of the
 list as they were: the terms the actions build and the equalities they state
 are the same. Only the position of a conclusion in the action list changes,
-which [`Lowered`] maps back for [`proof_origin`](crate::proofs::proof_origin).
+which [`proof_origin`](crate::proofs::proof_origin) maps back.
 
 ## Layout
 
