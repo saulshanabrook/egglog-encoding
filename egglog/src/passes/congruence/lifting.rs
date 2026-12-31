@@ -9,7 +9,7 @@ use crate::{
     },
     core::SpecializedPrimitive,
     passes::{
-        Lowered,
+        Lowered, Pass,
         flatten::flat::{FlatFact, reads_table},
         globals::read_variable,
         provenance::{
@@ -58,7 +58,6 @@ struct Body<'a> {
 pub(crate) fn lift(
     graph: &EGraph,
     source: &Lowered,
-    pass: usize,
     lists: &[ActionList],
     origins: &[Option<Origin>],
     derivations: &Derivations,
@@ -67,7 +66,6 @@ pub(crate) fn lift(
     let mut lifter = Lifter {
         graph,
         source,
-        pass,
         lists,
         origins,
         derivations,
@@ -86,8 +84,6 @@ pub(crate) fn lift(
 struct Lifter<'a> {
     graph: &'a EGraph,
     source: &'a Lowered<'a>,
-    /// The index of congruence lowering in the pass list.
-    pass: usize,
     lists: &'a [ActionList],
     origins: &'a [Option<Origin>],
     derivations: &'a Derivations,
@@ -232,7 +228,7 @@ impl<'a> Lifter<'a> {
         node: &Derivation,
         function: &String,
     ) -> Result<ProofId, Error> {
-        let merge = self.source.merge(self.pass, function);
+        let merge = self.source.merge(Pass::CongruenceLowering, function);
         let merge = merge.ok_or_else(|| fail(format!("no source merge for {function}")))?;
         let plan = self.plan(node.list, || {
             let result = ResolvedAction::Expr(merge.result.span(), merge.result.clone());
@@ -315,7 +311,7 @@ impl<'a> Lifter<'a> {
         node: &Derivation,
         action: usize,
     ) -> Result<ProofId, Error> {
-        let actions = self.source.action(self.pass, action);
+        let actions = self.source.action(Pass::CongruenceLowering, action);
         let actions = actions.ok_or_else(|| fail(format!("no source action {action}")))?;
         let plan = self.plan(node.list, || actions.to_vec());
         let column = column(&plan, node)?;
@@ -350,7 +346,7 @@ impl<'a> Lifter<'a> {
         if let Some(body) = self.bodies.get(name) {
             return Ok(body.clone());
         }
-        let rule = self.source.rule(self.pass, name);
+        let rule = self.source.rule(Pass::CongruenceLowering, name);
         let rule = rule.ok_or_else(|| fail(format!("no source rule {name}")))?;
         let recomputable = recomputable_premises(&rule.body);
         let body = Rc::new(Body { rule, recomputable });

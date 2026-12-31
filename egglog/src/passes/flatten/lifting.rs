@@ -121,7 +121,7 @@ mod tests {
     use crate::ast::{ResolvedNCommand, ResolvedVar};
     use crate::passes::congruence::Origin;
     use crate::passes::flatten::flat_rule;
-    use crate::passes::{Lifting, Lowered, PASSES, Proved, position};
+    use crate::passes::{Lifting, Lowered, PASSES, Pass, Proved};
     use crate::proofs::proof_format::{Justification, Proof, ProofStore, Proposition};
     use crate::util::{HashMap, HashSet};
     use crate::{EGraph, TermDag, TermId};
@@ -308,13 +308,13 @@ mod tests {
         // Flattening changes no conclusion of a top-level action, so the
         // program with only its rules lowered checks the same proofs.
         let lowered = Lowered::new(program);
-        let flattening = position("flattening");
         let flattened: Vec<_> = program
             .iter()
             .map(|command| match command {
-                ResolvedNCommand::NormRule { rule } => ResolvedNCommand::NormRule {
-                    rule: lowered.rule(flattening + 1, &rule.name).unwrap().clone(),
-                },
+                ResolvedNCommand::NormRule { rule } => {
+                    let rule = lowered.rule(Pass::ConstructInto, &rule.name).unwrap();
+                    ResolvedNCommand::NormRule { rule: rule.clone() }
+                }
                 command => command.clone(),
             })
             .collect();
@@ -324,11 +324,12 @@ mod tests {
             graph: &graph,
             lowered: &lowered,
             proofs: &mut proofs,
-            pass: PASSES.len(),
         };
+        let flattening = PASSES.iter().position(|&pass| pass == Pass::Flattening);
+        let (through, after) = PASSES.split_at(flattening.unwrap() + 1);
         let mut proved = Proved::Recorded(rows);
-        for index in (flattening + 1..PASSES.len()).rev() {
-            proved = lifting.undo(index, proved).unwrap();
+        for pass in after.iter().rev() {
+            proved = pass.lift(proved, &mut lifting).unwrap();
         }
         let roots = proved.proofs();
         for &root in &roots {
@@ -337,8 +338,8 @@ mod tests {
             assert!(store.check_proof(root, program).is_err());
         }
         let mut proved = Proved::Proofs(roots.clone());
-        for index in (0..=flattening).rev() {
-            proved = lifting.undo(index, proved).unwrap();
+        for pass in through.iter().rev() {
+            proved = pass.lift(proved, &mut lifting).unwrap();
         }
         for root in proved.proofs() {
             let store = &mut lifting.proofs.store;

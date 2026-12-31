@@ -12,7 +12,7 @@ use crate::passes::{PASSES, Program};
 fn after_each_pass(source: &str) -> Vec<(&'static str, String)> {
     let mut graph = EGraph::new_with_proofs();
     let mut names = vec!["proof_normal_form"];
-    names.extend(PASSES.iter().map(|pass| pass.name));
+    names.extend(PASSES.iter().map(|pass| pass.name()));
     let mut programs = vec![Vec::new(); names.len()];
     for command in graph.parse_program(None, source).unwrap() {
         let normal = graph.resolve_command_before_proofs(command).unwrap();

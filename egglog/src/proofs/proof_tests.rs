@@ -8,7 +8,7 @@ mod tests {
     use crate::passes::congruence::head::{Firing, HeadPlan, HeadWalk};
     use crate::passes::flatten::flat_rule;
     use crate::passes::globals::read_variable;
-    use crate::passes::{Lowered, lift, position};
+    use crate::passes::{Lowered, Pass, lift};
     use crate::proofs::proof_builder::ProofBuilder;
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
@@ -849,8 +849,7 @@ mod tests {
             )
             .unwrap();
         let lowered = Lowered::new(&graph.proof_check_program);
-        let congruence = position("congruence_lowering");
-        let rule = lowered.rule(congruence, "build").unwrap();
+        let rule = lowered.rule(Pass::CongruenceLowering, "build").unwrap();
         let plan = HeadPlan::new(rule.head.0.clone());
         let mut dag = TermDag::default();
         let inputs = head_input_bindings(&rule.head.0, &mut dag);
@@ -1005,13 +1004,12 @@ mod tests {
         }
 
         let lowered = Lowered::new(&egraph.proof_check_program);
-        let congruence = position("congruence_lowering");
         for rule in rules {
             let actions = &rule.head.0;
             let mut term_dag = TermDag::default();
             let inputs = head_input_bindings(actions, &mut term_dag);
 
-            let taken = lowered.rule(congruence, &rule.name).unwrap();
+            let taken = lowered.rule(Pass::CongruenceLowering, &rule.name).unwrap();
             let plan = HeadPlan::new(taken.head.0.clone());
             let mut store = ProofStore::new(term_dag, HashMap::default(), HashSet::default());
             let expected = head_conclusions(&rule.name, actions, inputs.clone(), &mut store);
@@ -1446,7 +1444,6 @@ mod tests {
         let mut checker = EGraph::new_with_proofs();
         checker.parse_and_run_program(None, source).unwrap();
         let lowered = Lowered::new(&checker.proof_check_program);
-        let congruence = position("congruence_lowering");
         let mut compared = 0;
         for command in &checker.proof_check_program {
             let GenericNCommand::NormRule { rule } = command else {
@@ -1456,7 +1453,7 @@ mod tests {
             // the lowered ones exactly.
             let written = flat_rule(rule).0.body;
             assert!(!written.is_empty(), "{} must have a body", rule.name);
-            let after = lowered.rule(congruence, &rule.name).unwrap();
+            let after = lowered.rule(Pass::CongruenceLowering, &rule.name).unwrap();
             let reads = after.body.len() - written.len();
             assert_eq!(reads, usize::from(rule.name == "with_global"));
             assert!(

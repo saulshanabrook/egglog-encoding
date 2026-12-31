@@ -4,7 +4,7 @@ use super::proof_format::{HeadConclusion, Justification, ProofId, ProofStore, Re
 use crate::passes::congruence::head::HeadPlan;
 use crate::passes::construct_into::construct_into;
 use crate::passes::flatten::{Source, flat_actions, flat_rule};
-use crate::passes::{Lowered, position};
+use crate::passes::{Lowered, Pass};
 use crate::{
     EGraph,
     ast::{ResolvedAction, ResolvedActions, ResolvedNCommand, ResolvedRule},
@@ -84,10 +84,9 @@ impl Head {
 }
 
 /// The head congruence lowering takes for the top-level action at `index`.
-/// `flattening` is the index of flattening in the pass list.
-fn action_head(lowered: &Lowered, flattening: usize, index: usize) -> Option<Head> {
-    let written = lowered.action(0, index)?;
-    let taken = lowered.action(flattening, index)?;
+fn action_head(lowered: &Lowered, index: usize) -> Option<Head> {
+    let written = lowered.action(Pass::GlobalLowering, index)?;
+    let taken = lowered.action(Pass::Flattening, index)?;
     let (flat, mut sources) = flat_actions(&ResolvedActions::new(taken.to_vec()));
     // A global's binding became a `set` of its row, whose value is the
     // second operand where the binding's is the first.
@@ -100,9 +99,8 @@ fn action_head(lowered: &Lowered, flattening: usize, index: usize) -> Option<Hea
 }
 
 /// The head congruence lowering takes for the rule named `name`.
-/// `flattening` is the index of flattening in the pass list.
-fn rule_head(lowered: &Lowered, flattening: usize, name: &str) -> Option<Head> {
-    let (flat, sources) = flat_rule(lowered.rule(flattening, name)?);
+fn rule_head(lowered: &Lowered, name: &str) -> Option<Head> {
+    let (flat, sources) = flat_rule(lowered.rule(Pass::Flattening, name)?);
     Some(Head::new(&flat.head, &sources))
 }
 
@@ -116,7 +114,6 @@ pub(super) fn visit_origins(
     conclusions: &[(ProofId, HeadConclusion)],
     visit: &mut ProofVisitor<'_>,
 ) {
-    let flattening = position("flattening");
     let mut actions: HashMap<usize, Head> = HashMap::default();
     let mut rules: HashMap<&str, Head> = HashMap::default();
     for &(proof, conclusion) in conclusions {
@@ -140,7 +137,7 @@ pub(super) fn visit_origins(
                 union: None,
             } => {
                 let head = actions.entry(action).or_insert_with(|| {
-                    let head = action_head(lowered, flattening, action);
+                    let head = action_head(lowered, action);
                     head.expect("a conclusion names an action")
                 });
                 let (_, path) = head.source(column);
@@ -158,9 +155,10 @@ pub(super) fn visit_origins(
                 let Justification::Rule { name, .. } = store.get(proof).justification() else {
                     unreachable!("a rule head's conclusion has a rule justification");
                 };
-                let rule = lowered.rule(0, name).expect("a proof names a rule");
+                let rule = lowered.rule(Pass::GlobalLowering, name);
+                let rule = rule.expect("a proof names a rule");
                 let head = rules.entry(rule.name.as_str()).or_insert_with(|| {
-                    let head = rule_head(lowered, flattening, name);
+                    let head = rule_head(lowered, name);
                     head.expect("the rule is lowered")
                 });
                 let (action, path) = head.source(column);

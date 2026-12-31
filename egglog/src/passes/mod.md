@@ -1,9 +1,9 @@
 The passes between a typechecked program and the commands an e-graph runs,
 and their lifts.
 
-[`PASSES`] lists every pass in order. Each is a [`Pass`]: a name, the first
-[`Mode`] that runs it, a function that lowers a program, and a function that
-lifts what proves a row back through it.
+[`PASSES`] lists every [`Pass`] in order. Each has a first [`Mode`] that runs
+it, a function that lowers a program, and a function that lifts what proves a
+row back through it.
 
 | Pass | First mode | Takes | Gives | Its lift |
 | --- | --- | --- | --- | --- |
