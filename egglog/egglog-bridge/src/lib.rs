@@ -369,6 +369,18 @@ impl EGraph {
     /// registry or runs anything that may, it replaces what another of them
     /// left there.
     fn claim_registry(&self) {
+        // Why this is needed: cloning an e-graph copies the `Arc`, so the
+        // clone and the original write to one registry. When both declare a
+        // table under the same name, the later registration replaces the
+        // earlier one. The first e-graph then resolves the name to a table it
+        // does not hold, and its by-name reads and writes fail.
+        //
+        // The egglog crate reaches this when a caller clones an e-graph and
+        // keeps using both, because it declares some tables on demand, such
+        // as the one holding the globals of a sort.
+        //
+        // The registry stays shared because the primitives registered before
+        // a clone hold the same `Arc` and are copied with the e-graph.
         if self.registry_owner.load(Ordering::Acquire) == self.instance.0 {
             return;
         }
