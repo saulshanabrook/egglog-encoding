@@ -308,6 +308,37 @@ fn read_projection_is_part_of_table_construction() {
 }
 
 #[test]
+fn a_clone_declaring_a_table_does_not_take_its_name() {
+    let declare = |egraph: &mut EGraph| {
+        egraph.add_table(FunctionConfig {
+            schema: vec![ColumnTy::Id, ColumnTy::Id],
+            n_vals: 1,
+            n_identity_vals: None,
+            default: DefaultVal::FreshId,
+            merge: MergeFn::UnionId,
+            name: "shared-name".into(),
+            can_subsume: false,
+        })
+    };
+    let names_own_table = |egraph: &EGraph| {
+        let registry = egraph.action_registry().read();
+        let table = registry.lookup_table("shared-name").cloned();
+        egraph.with_execution_state(None, |state| {
+            table.is_some_and(|table| table.is_live(state))
+        })
+    };
+    let mut original = EGraph::default();
+    let mut clone = original.clone();
+    declare(&mut original);
+    assert!(!names_own_table(&clone));
+    declare(&mut clone);
+    assert!(names_own_table(&clone));
+    assert!(names_own_table(&original));
+    drop(clone);
+    assert!(names_own_table(&original.clone()));
+}
+
+#[test]
 #[should_panic(expected = "must have exactly one inert value column")]
 fn flat_storage_rejects_multiple_value_columns() {
     let mut config = valid_flat_config("multiple-values");

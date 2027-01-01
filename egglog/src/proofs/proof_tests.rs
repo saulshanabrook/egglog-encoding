@@ -382,6 +382,29 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_binding_globals_leaves_the_originals_readable() {
+        for mut graph in [EGraph::new_with_term_encoding(), EGraph::new_with_proofs()] {
+            graph
+                .parse_and_run_program(None, "(datatype E (A) (B) (F E))")
+                .unwrap();
+            // Each e-graph stores its first global of sort `E` in a table of
+            // its own, and the two tables have the same name.
+            let mut clone = graph.clone();
+            graph
+                .parse_and_run_program(None, "(let first (A))")
+                .unwrap();
+            clone
+                .parse_and_run_program(None, "(let second (B))")
+                .unwrap();
+            drop(clone);
+            let reads = "(union first (B)) (extract (F (A))) (check (= first (B)) (F (A)))";
+            let mut later = graph.clone();
+            later.parse_and_run_program(None, reads).unwrap();
+            graph.parse_and_run_program(None, reads).unwrap();
+        }
+    }
+
+    #[test]
     fn ordinary_extract_function_root_reads_existing_output() {
         let source = r#"
             (datatype E (A) (B))

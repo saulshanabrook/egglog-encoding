@@ -13,7 +13,10 @@ use std::{
     hash::Hash,
     iter, mem,
     ops::{Index, IndexMut},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crate::core_relations::{
@@ -78,6 +81,14 @@ impl ActionRegistry {
         }
     }
 
+    /// Replace every table handle with `tables`.
+    fn set_tables(&mut self, tables: impl Iterator<Item = (String, TableAction)>) {
+        self.table_actions.clear();
+        for (name, action) in tables {
+            self.register_table(name, action);
+        }
+    }
+
     pub(crate) fn register_table(&mut self, name: String, action: TableAction) {
         assert!(
             action.identity.is_some(),
@@ -132,6 +143,22 @@ impl Timestamp {
     }
 }
 
+/// Tells an e-graph apart from its clones: a clone gets a value of its own.
+struct Instance(usize);
+
+impl Instance {
+    fn fresh() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for Instance {
+    fn clone(&self) -> Self {
+        Self::fresh()
+    }
+}
+
 /// The state associated with an egglog program.
 #[derive(Clone)]
 pub struct EGraph {
@@ -154,7 +181,13 @@ pub struct EGraph {
     /// in the egglog crate so name-indexed action methods on
     /// `WriteState` / `FullState` can resolve table actions at
     /// invoke time. Mutated in place from [`add_table`](EGraph::add_table).
+    ///
+    /// A clone shares it, so it names the tables of whichever of them ran
+    /// last: see [`EGraph::claim_registry`].
     action_registry: SharedActionRegistry,
+    instance: Instance,
+    /// The [`Instance`] whose tables `action_registry` names.
+    registry_owner: Arc<AtomicUsize>,
     /// Lowering data for the encoding's write primitives, keyed by the runtime
     /// id their call sites resolve to. See [`EGraph::intern_plan`].
     ///
@@ -282,6 +315,7 @@ impl EGraph {
             union_action,
             default_panic_id,
         )));
+        let instance = Instance::fresh();
 
         Self {
             db,
@@ -294,6 +328,8 @@ impl EGraph {
             panic_funcs,
             report_level: Default::default(),
             action_registry,
+            registry_owner: Arc::new(AtomicUsize::new(instance.0)),
+            instance,
             intern_specs: Default::default(),
             view_col_specs: Default::default(),
             fresh_id_funcs: Default::default(),
@@ -326,6 +362,32 @@ impl EGraph {
         self.thread_pool.clone()
     }
 
+    /// Make the registry name this e-graph's tables.
+    ///
+    /// An e-graph shares the registry with its clones, and each of them
+    /// registers the tables it declares. So before this e-graph reads the
+    /// registry or runs anything that may, it replaces what another of them
+    /// left there.
+    fn claim_registry(&self) {
+        if self.registry_owner.load(Ordering::Acquire) == self.instance.0 {
+            return;
+        }
+        self.registry_owner
+            .store(self.instance.0, Ordering::Release);
+        // A table that is being declared registers itself once it is installed.
+        let installed = |info: &FunctionInfo| self.db.table_identity(info.table).is_some();
+        let tables = self.funcs.iter().filter(|(_, info)| installed(info));
+        let tables = tables.map(|(id, info)| (info.name.to_string(), TableAction::new(self, id)));
+        self.action_registry.lock().set_tables(tables);
+    }
+
+    /// Prepare to run database work: claim the registry for the external
+    /// functions the work may call, and return the pool to run it on.
+    fn enter(&self) -> Option<Arc<ThreadPool>> {
+        self.claim_registry();
+        self.thread_pool()
+    }
+
     fn next_ts(&self) -> Timestamp {
         Timestamp::from_usize(self.db.read_counter(self.timestamp_counter))
     }
@@ -354,7 +416,7 @@ impl EGraph {
     /// Intern the given container value into the EGraph.
     pub fn get_container_value<C: ContainerValue>(&mut self, val: C) -> Value {
         self.register_container_ty::<C>();
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             self.db.with_execution_state(None, |state| {
                 state.clone().container_values().register_val(val, state)
@@ -507,7 +569,7 @@ impl EGraph {
         n_args: usize,
     ) -> Option<InternPlan> {
         let spec = self.intern_specs.get(&func)?;
-        let registry = self.action_registry.read();
+        let registry = self.action_registry().read();
         let action = registry.lookup_table(&spec.view_name)?;
         let math = action.table_math;
         if math.num_keys() != spec.n_keys
@@ -534,7 +596,7 @@ impl EGraph {
         n_args: usize,
     ) -> Option<ViewColPlan> {
         let spec = self.view_col_specs.get(&func)?;
-        let registry = self.action_registry.read();
+        let registry = self.action_registry().read();
         let action = registry.lookup_table(&spec.view_name)?;
         let math = action.table_math;
         if math.num_keys() != spec.n_keys
@@ -1035,7 +1097,7 @@ impl EGraph {
         info.nonincremental_rebuild_rule = nonincremental_rebuild_rule;
         let action = TableAction::new(self, res);
         let table_name = self.funcs[res].name.to_string();
-        self.action_registry
+        self.action_registry()
             .lock()
             .register_table(table_name, action);
         res
@@ -1046,7 +1108,10 @@ impl EGraph {
     /// `Arc` does not duplicate the underlying registry. Used by the
     /// egglog crate's primitive machinery to thread the registry into
     /// state wrappers at invoke time.
+    ///
+    /// It names this e-graph's tables until a clone of it runs.
     pub fn action_registry(&self) -> &SharedActionRegistry {
+        self.claim_registry();
         &self.action_registry
     }
 
@@ -1067,7 +1132,7 @@ impl EGraph {
         rules: &[RuleId],
         context: ExternalContext<'_>,
     ) -> Result<IterationReport> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || self.run_rules_inner(rules, context))
     }
 
@@ -1086,7 +1151,7 @@ impl EGraph {
         rules: &[RuleId],
         context: ExternalContext<'_>,
     ) -> Result<IterationReport> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             let ts = self.next_ts();
             let (assembly_time, rule_set_report) = run_rules_impl(
@@ -1113,7 +1178,7 @@ impl EGraph {
     /// [`EGraph::run_rules_no_rebuild`]. Returns `true` if the database is
     /// updated.
     pub fn flush_updates_no_rebuild(&mut self) -> bool {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             let updated = self.db.merge_all();
             self.inc_ts();
@@ -1124,7 +1189,7 @@ impl EGraph {
     /// Canonicalize the database after deferred-rebuild runs. Returns the time
     /// spent rebuilding.
     pub fn rebuild_now(&mut self) -> Result<Duration> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             let timer = Instant::now();
             self.rebuild()?;
@@ -1165,7 +1230,7 @@ impl EGraph {
         context: ExternalContext<'_>,
         actions: impl FnOnce(&mut ExecutionState),
     ) -> Result<()> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             self.run_iteration(|this, _| {
                 this.db.with_execution_state(context, actions);
@@ -1565,7 +1630,7 @@ impl EGraph {
         context: ExternalContext<'_>,
         f: impl FnOnce(&mut ExecutionState<'_>) -> R,
     ) -> R {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || self.db.with_execution_state(context, f))
     }
 
@@ -1578,7 +1643,7 @@ impl EGraph {
         context: ExternalContext<'_>,
         f: impl FnOnce(&mut ExecutionState<'_>) -> R,
     ) -> (R, bool) {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             self.db.with_execution_state_tracked(context, f)
         })
@@ -1587,7 +1652,7 @@ impl EGraph {
     /// Flush the pending update buffers to the EGraph.
     /// Returns `true` if the database is updated.
     pub fn flush_updates(&mut self) -> bool {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || self.flush_updates_inner())
     }
 
