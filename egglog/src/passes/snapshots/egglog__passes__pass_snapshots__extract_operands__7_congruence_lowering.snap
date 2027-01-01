@@ -61,11 +61,6 @@ expression: program
    (set (@Globals_E "$g") @flatten-v_1)
 )
 
-(begin
-   (let @flatten-v (@Globals_E "$g"))
-   (let @cv (@intern_F @flatten-v))
-)
-
 (extract (@root_@Globals_E "$g") 0)
 
 (extract (@root_root) 0)

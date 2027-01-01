@@ -6,9 +6,6 @@
 (function root () E :merge old)
 (set (root) (A))
 (let $g (F (A)))
-; Proof testing certifies an `extract` without evaluating its operands, so
-; the term the last one builds is built here first.
-(F $g)
 (extract $g)
 (extract (root))
 (extract (F $g) (vec-length (vec-of (A) $g)))

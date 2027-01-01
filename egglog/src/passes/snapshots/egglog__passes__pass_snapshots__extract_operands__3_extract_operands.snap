@@ -14,8 +14,6 @@ expression: program
 
 (let $g (F (A)))
 
-(F $g)
-
 (extract $g 0)
 
 (extract (root) 0)

@@ -48,6 +48,12 @@ const MANUAL_PROOF_DISABLED_FILES: &[ManualProofDisable] = &[
     },
 ];
 
+// These files run under term encoding, but not under proof testing.
+const PROOF_TESTING_DISABLED_FILES: &[ManualProofDisable] = &[ManualProofDisable {
+    file: "extract-operands.egg",
+    reason: "proof-testing rewrites an `extract` into a `prove-extract`, which reads its operands without evaluating them, so it finds no term that the `extract` itself builds",
+}];
+
 // These proof-testing runs are still executed, but their proof snapshots are
 // too large for default checked-in fixtures.
 const PROOF_TESTING_SNAPSHOT_DISABLED_FILES: &[&str] = &[
@@ -383,11 +389,8 @@ impl Run {
     }
 }
 
-fn manual_proof_disable_reason(path: &Path) -> Option<&'static str> {
-    MANUAL_PROOF_DISABLED_FILES
-        .iter()
-        .find(|disabled| path.ends_with(disabled.file))
-        .map(|disabled| disabled.reason)
+fn is_disabled(files: &[ManualProofDisable], path: &Path) -> bool {
+    files.iter().any(|disabled| path.ends_with(disabled.file))
 }
 
 fn proof_testing_snapshot_disabled(path: &Path) -> bool {
@@ -425,8 +428,10 @@ fn generate_tests(glob: &str) -> Vec<Trial> {
         };
         let should_fail = run.should_fail();
         let requires_proofs = run.requires_proofs();
-        let proof_manually_disabled = manual_proof_disable_reason(&run.path).is_some();
+        let proof_manually_disabled = is_disabled(MANUAL_PROOF_DISABLED_FILES, &run.path);
         let supports_proofs = file_supports_proofs(&run.path) && !proof_manually_disabled;
+        let supports_proof_testing =
+            supports_proofs && !is_disabled(PROOF_TESTING_DISABLED_FILES, &run.path);
 
         if !requires_proofs {
             push_trial(run.clone());
@@ -449,7 +454,7 @@ fn generate_tests(glob: &str) -> Vec<Trial> {
             });
         }
 
-        if !should_fail && supports_proofs {
+        if !should_fail && supports_proof_testing {
             // proof_testing mode proves checks and extracts, which have different output
             push_trial(Run {
                 proof_testing: true,
@@ -473,6 +478,7 @@ fn generate_manual_proof_disable_snapshot_test() -> Trial {
     Trial::test("proof_manual_disabled_files", || {
         let mut snapshot = MANUAL_PROOF_DISABLED_FILES
             .iter()
+            .chain(PROOF_TESTING_DISABLED_FILES)
             .map(|disabled| format!("{}: {}", disabled.file, disabled.reason))
             .collect::<Vec<_>>();
         snapshot.sort();

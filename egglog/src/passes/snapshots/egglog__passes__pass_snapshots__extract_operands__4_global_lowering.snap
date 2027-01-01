@@ -15,8 +15,6 @@ expression: program
 (function @Globals_E (String) E :no-merge :unextractable :internal-role global)
 (set (@Globals_E "$g") (F (A)))
 
-(F (@Globals_E "$g"))
-
 (extract (@Globals_E "$g") 0)
 
 (extract (root) 0)
