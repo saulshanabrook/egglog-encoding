@@ -1,0 +1,9 @@
+---
+source: egglog/tests/files.rs
+expression: snapshot_content_across_treatments
+---
+(extraction-costs 2)
+(extraction-costs 1)
+((A 1)
+ (F 2)
+ (root 1))

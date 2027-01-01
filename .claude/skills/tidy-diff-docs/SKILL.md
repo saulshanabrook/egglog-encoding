@@ -65,6 +65,20 @@ design reasoning in documents whose purpose is explanation.
   need not repeat the shape; if a parameter's meaning is obvious from its name
   and type, do not spell it out again.
 
+## Also fix in the diff
+
+- **Function-local imports.** Put every `use` at the top of the file, not
+  inside a function body. An import in a function hides the dependency from
+  the module's import list, and the next function that needs the item
+  imports it again. A `mod tests` block imports at its own top.
+
+- **Import aliases.** Do not rename an item where it is imported
+  (`use crate::congruence::State as EqualityState;`): the reader then meets
+  one item under two names. Use the item's own name. If two items would clash,
+  give them distinct names where they are defined, or call a function through
+  its module (`flatten::lift(..)`). Importing a trait for its methods with
+  `as _` is not an alias.
+
 ## Keep these
 
 - What the item does and the shape of what it returns.

@@ -2,8 +2,8 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PairContainer {
-    do_rebuild_first: bool,
-    do_rebuild_second: bool,
+    pub do_rebuild_first: bool,
+    pub do_rebuild_second: bool,
     pub first: Value,
     pub second: Value,
 }

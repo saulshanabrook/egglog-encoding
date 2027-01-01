@@ -509,7 +509,7 @@ impl Macro<Vec<Command>> for RegionsAnnotation {
         &self,
         args: &[Sexp],
         span: Span,
-        _parser: &mut Parser,
+        parser: &mut Parser,
     ) -> Result<Vec<Command>, ParseError> {
         let mut region_commands = Vec::new();
         let stripped: Vec<Sexp> = match self.head {
@@ -544,7 +544,9 @@ impl Macro<Vec<Command>> for RegionsAnnotation {
         // does not recurse into itself.
         let mut items = vec![Sexp::Atom(self.head.into(), span.clone())];
         items.extend(stripped);
-        let mut commands = Parser::default().parse_command(&Sexp::List(items, span))?;
+        let mut builtin = Parser::default();
+        builtin.ensure_no_reserved_symbols = parser.ensure_no_reserved_symbols;
+        let mut commands = builtin.parse_command(&Sexp::List(items, span))?;
         commands.extend(region_commands);
         Ok(commands)
     }

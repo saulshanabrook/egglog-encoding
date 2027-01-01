@@ -1,0 +1,25 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (Holds (vec-of (A) (B))))
+(let prf (Fiat (= t t)))
+(let prf_1
+  (Congr
+        (= t (Holds (vec-of (A) (A))))
+        prf
+        (Congr
+          (= (vec-of (A) (B)) (vec-of (A) (A)))
+          (Proj (= (vec-of (A) (B)) (vec-of (A) (B))) prf 0)
+          (Sym (= (B) (A)) (Fiat (= (A) (B))))
+          1)
+        0))
+(Rule
+  (= (Found (A)) (Found (A)))
+  (name "second")
+  (premises
+    prf_1
+    (Proj (= (A) (A)) (Proj (= (vec-of (A) (A)) (vec-of (A) (A))) prf_1 0) 0))
+  (substitution (v (vec-of (A) (A))) (x (A))))
+)

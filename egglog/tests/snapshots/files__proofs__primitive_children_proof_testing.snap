@@ -1,0 +1,11 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(Rule
+  (= (Add 1 2) (Add 2 1))
+  (name "commutativity")
+  (premises (Fiat (= (Add 1 2) (Add 1 2))))
+  (substitution (a 1) (b 2)))
+)

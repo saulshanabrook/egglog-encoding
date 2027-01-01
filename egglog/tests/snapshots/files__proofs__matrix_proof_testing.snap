@@ -3,7 +3,9 @@ source: egglog/tests/files.rs
 expression: proof_snapshot
 ---
 (
-(Fiat (= (nrows (NamedMat "B")) (NamedDim "m")))
+(Sym
+  (= (nrows (NamedMat "B")) (NamedDim "m"))
+  (Fiat (= (NamedDim "m") (nrows (NamedMat "B")))))
 )
 (
 (let t (Kron (Id (NamedDim "n")) (NamedMat "B")))
@@ -42,7 +44,9 @@ expression: proof_snapshot
           (name "(rewrite (nrows (Kron A B)) (Times (nrows A) (nrows B)))")
           t_8
           t_10)
-        (Fiat (= (nrows (NamedMat "B")) (NamedDim "m")))
+        (Sym
+          (= (nrows (NamedMat "B")) (NamedDim "m"))
+          (Fiat (= (NamedDim "m") (nrows (NamedMat "B")))))
         1))
     (Rule
       (= t_5 (NamedDim "n"))
@@ -92,12 +96,12 @@ expression: proof_snapshot
                   (premises (Fiat (= t t)))
                   (substitution (e t) t_6 (B (NamedMat "B")))))
               (substitution (@rewrite_var___9 t_5) (n (NamedDim "n"))))
-            (Sym
-              (= (NamedDim "n") (nrows (NamedMat "A")))
-              (Fiat (= (nrows (NamedMat "A")) (NamedDim "n")))))
+            (Fiat (= (NamedDim "n") (nrows (NamedMat "A")))))
           (Trans
             (= (ncols (NamedMat "B")) t_7)
-            (Fiat (= (ncols (NamedMat "B")) (NamedDim "m")))
+            (Sym
+              (= (ncols (NamedMat "B")) (NamedDim "m"))
+              (Fiat (= (NamedDim "m") (ncols (NamedMat "B")))))
             (Sym
               (= (NamedDim "m") t_7)
               (Rule

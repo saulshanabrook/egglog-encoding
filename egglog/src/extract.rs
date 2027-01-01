@@ -1101,43 +1101,10 @@ impl Function {
         }
     }
 
-    /// Whether this is the functional-dependency view `(children) -> (eclass, {Unit|Proof})`,
-    /// where the e-class is the first output column rather than the last input column.
-    pub(crate) fn is_fd_view(&self) -> bool {
-        self.decl.role.is_view() && self.func_type.outputs.len() > 1
-    }
-
-    /// Whether this is a term/proof relation with its id in the last input column.
-    pub(crate) fn is_proof_node_relation(&self) -> bool {
-        self.decl.role.is_term_node()
-    }
-
-    /// Whether this term node's id belongs to `proof_sort`.
-    #[cfg(test)]
-    pub(crate) fn is_proof_node_of(&self, proof_sort: &str) -> bool {
-        self.is_proof_node_relation()
-            && self
-                .func_type
-                .input
-                .last()
-                .is_some_and(|sort| sort.name() == proof_sort)
-    }
-
-    /// True when the id is the last input column (old-form views and encoding
-    /// relations), rather than a real output column.
-    fn id_is_last_input(&self) -> bool {
-        (self.decl.role.is_view() && !self.is_fd_view()) || self.is_proof_node_relation()
-    }
-
     /// Returns the extracted output sort and its row index. The index is also
     /// the number of preceding child columns.
     pub(crate) fn extraction_layout(&self) -> (&ArcSort, usize) {
-        if self.id_is_last_input() {
-            let output_index = self.func_type.input.len() - 1;
-            (&self.func_type.input[output_index], output_index)
-        } else {
-            (self.func_type.output(), self.func_type.input.len())
-        }
+        (self.func_type.output(), self.func_type.input.len())
     }
 }
 

@@ -10,13 +10,14 @@
 use crate::{
     Term, TermDag, TermId,
     ast::{
-        FunctionSubtype, GenericAction, GenericNCommand, ResolvedExpr, ResolvedFact,
-        ResolvedNCommand,
+        FunctionSubtype, GenericAction, GenericNCommand, ResolvedAction, ResolvedExpr,
+        ResolvedFact, ResolvedNCommand,
     },
     core::ResolvedCall,
     proofs::proof_format::{Justification, Proof, ProofId, ProofStore, Proposition},
     util::{HashMap, HashSet, IndexMap, SymbolGen},
 };
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// A side condition is a rule-body fact that is just a container-producing
@@ -25,7 +26,7 @@ use thiserror::Error;
 /// [`Justification::Eval`] marker as its proof, and the checker verifies it by
 /// re-evaluation in [`ProofStore::check_side_condition`] rather than by matching
 /// a premise proposition. Both use this gate, so they cannot drift.
-pub(super) fn is_container_side_condition(fact: &ResolvedFact) -> bool {
+pub(crate) fn is_container_side_condition(fact: &ResolvedFact) -> bool {
     fn is_container_primitive(expr: &ResolvedExpr) -> bool {
         matches!(
             expr,
@@ -60,6 +61,47 @@ pub(crate) fn gather_global_actions(
             None
         }
     })
+}
+
+/// Whether `expr` reads the root of a zero-argument function: a call that
+/// finds the function's row and builds no term.
+pub(crate) fn reads_root(expr: &ResolvedExpr) -> bool {
+    matches!(
+        expr,
+        ResolvedExpr::Call(_, ResolvedCall::Func(function), args)
+            if function.subtype == FunctionSubtype::Custom && args.is_empty()
+    )
+}
+
+/// The operands of an `extract` that it evaluates as top-level actions, each
+/// with its index among the operands: every call but a root read
+/// ([`reads_root`]). The others are read, which builds no term.
+pub(crate) fn evaluated_operands<'a>(
+    expr: &'a ResolvedExpr,
+    variants: &'a ResolvedExpr,
+) -> impl Iterator<Item = (usize, &'a ResolvedExpr)> {
+    let operands = [expr, variants].into_iter().enumerate();
+    operands
+        .filter(|(_, operand)| matches!(operand, ResolvedExpr::Call(..)) && !reads_root(operand))
+}
+
+/// The actions `prog` runs at its top level, in order: its top-level actions
+/// and the operands its `extract`s evaluate.
+fn top_level_actions(prog: &[ResolvedNCommand]) -> Vec<Cow<'_, ResolvedAction>> {
+    let mut actions = Vec::new();
+    for command in prog {
+        match command {
+            GenericNCommand::CoreAction(action) => actions.push(Cow::Borrowed(action)),
+            GenericNCommand::Extract(span, expr, variants) => {
+                let operands = evaluated_operands(expr, variants);
+                actions.extend(operands.map(|(_, operand)| {
+                    Cow::Owned(GenericAction::Expr(span.clone(), operand.clone()))
+                }));
+            }
+            _ => {}
+        }
+    }
+    actions
 }
 
 /// Run a merge function and return the resulting term, as well as a set of propositions learned.
@@ -182,6 +224,16 @@ pub(crate) fn process_actions(
 }
 
 /// Evaluate an expression under a substitution.
+pub(crate) fn eval_expr(
+    rule_name: &str,
+    expr: &ResolvedExpr,
+    dag: &mut TermDag,
+    subst: &HashMap<String, TermId>,
+) -> Result<TermId, ProofCheckError> {
+    eval_into(rule_name, expr, dag, subst, &mut None)
+}
+
+/// Evaluate an expression under a substitution.
 /// Returns Ok((TermId, propositions)) if successful, where propositions include
 /// all reflexive equalities for the term and its subterms.
 /// Returns Err(()) if evaluation fails.
@@ -192,7 +244,19 @@ pub(crate) fn eval_expr_with_subst(
     subst: &HashMap<String, TermId>,
 ) -> Result<(TermId, HashSet<Proposition>), ProofCheckError> {
     let mut propositions = HashSet::default();
+    let term_id = eval_into(rule_name, expr, dag, subst, &mut Some(&mut propositions))?;
+    Ok((term_id, propositions))
+}
 
+/// Evaluate `expr`, adding to `propositions` the reflexive equality of every
+/// term evaluated on the way and of its subterms.
+fn eval_into(
+    rule_name: &str,
+    expr: &ResolvedExpr,
+    dag: &mut TermDag,
+    subst: &HashMap<String, TermId>,
+    propositions: &mut Option<&mut HashSet<Proposition>>,
+) -> Result<TermId, ProofCheckError> {
     let term_id = match expr {
         ResolvedExpr::Lit(_, lit) => dag.lit(lit.clone()),
         ResolvedExpr::Var(_, var) => subst.get(&var.name).copied().ok_or_else(|| {
@@ -204,21 +268,17 @@ pub(crate) fn eval_expr_with_subst(
         })?,
         ResolvedExpr::Call(_, head, args) => match head {
             ResolvedCall::Func(_func_type) => {
-                let mut arg_terms = Vec::new();
+                let mut arg_terms = Vec::with_capacity(args.len());
                 for arg in args {
-                    let (arg_term, arg_props) = eval_expr_with_subst(rule_name, arg, dag, subst)?;
-                    arg_terms.push(arg_term);
-                    propositions.extend(arg_props);
+                    arg_terms.push(eval_into(rule_name, arg, dag, subst, propositions)?);
                 }
                 dag.app(head.name().to_string(), arg_terms)
             }
             ResolvedCall::Primitive(specialized_primitive) => {
                 // run validator, throwing error if it fails
-                let mut arg_terms = Vec::new();
+                let mut arg_terms = Vec::with_capacity(args.len());
                 for arg in args {
-                    let (arg_term, arg_props) = eval_expr_with_subst(rule_name, arg, dag, subst)?;
-                    arg_terms.push(arg_term);
-                    propositions.extend(arg_props);
+                    arg_terms.push(eval_into(rule_name, arg, dag, subst, propositions)?);
                 }
                 // checked by earlier code showing this program supports proofs
                 let validator = specialized_primitive
@@ -234,10 +294,11 @@ pub(crate) fn eval_expr_with_subst(
         },
     };
 
-    // Add reflexive equality for this term and all its subterms
-    add_subterm_reflexive_equalities(term_id, dag, &mut propositions);
+    if let Some(propositions) = propositions {
+        add_subterm_reflexive_equalities(term_id, dag, propositions);
+    }
 
-    Ok((term_id, propositions))
+    Ok(term_id)
 }
 
 /// Add reflexive equalities for all subterms of a term.
@@ -556,8 +617,8 @@ impl ProofCheckContext {
             }
         }
 
-        // Use the new refactored functions
-        let actions: Vec<_> = gather_global_actions(prog).collect();
+        let actions = top_level_actions(prog);
+        let actions: Vec<_> = actions.iter().map(Cow::as_ref).collect();
         let action_ctx = process_actions("global_actions", HashMap::default(), &actions, term_dag)?;
 
         Ok(ProofCheckContext {
@@ -1074,7 +1135,7 @@ impl ProofStore {
             // A bare container-primitive fact binds nothing, but must still
             // evaluate under the substitution for the premise to hold.
             ResolvedFact::Fact(expr) => {
-                eval_expr_with_subst(rule_name, expr, &mut self.term_dag, subst)?;
+                eval_expr(rule_name, expr, &mut self.term_dag, subst)?;
                 return Ok(());
             }
         };
@@ -1120,7 +1181,7 @@ impl ProofStore {
         match expr {
             ResolvedExpr::Var(_, v) => Ok(subst.get(&v.name).copied()),
             _ => {
-                let (term, _) = eval_expr_with_subst(rule_name, expr, &mut self.term_dag, subst)?;
+                let term = eval_expr(rule_name, expr, &mut self.term_dag, subst)?;
                 Ok(Some(term))
             }
         }

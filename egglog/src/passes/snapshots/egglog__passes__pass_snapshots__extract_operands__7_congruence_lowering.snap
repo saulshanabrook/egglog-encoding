@@ -1,0 +1,82 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(ruleset @parent)
+(ruleset @rebuilding)
+(ruleset @rebuilding_cleanup)
+(ruleset @subsume_ruleset)
+(sort E :internal-uf @UF_E)
+(function @UF_E (E) E :merge ((set (@UF_E (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :unextractable :internal-hidden :internal-identity-vals 1 :internal-primitives ((canon @canon_E)))
+(rule ((= @local_2 (@UF_E @local))
+       (= @local_1 (@UF_E @local_2))
+       (!= @local_2 @local_1))
+      ((set (@UF_E @local) @local_1))
+        :ruleset @parent :name "@uf_path_compress")
+(function A () E :merge ((set (@UF_E (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_A)))
+(index @AOcc_E A (any 0))
+(rule ((= @local_5 (@UF_E @local_6))
+       (!= @local_6 @local_5)
+       (@AOcc_E @local_6 @local_4))
+      ((let @local_3 (@canon_E @local_4 @local_4))
+       (delete (A))
+       (set (A) @local_3))
+        :ruleset @rebuilding :name "@rebuild_rule" :unsafe-seminaive :internal-include-subsumed)
+(function F (E) E :merge ((set (@UF_E (ordering-max old new)) (ordering-min old new)) (ordering-min old new)) :internal-role constructor-view :internal-identity-vals 1 :internal-primitives ((intern @intern_F)))
+(index @FOcc_E F (any 0 1))
+(rule ((= @local_11 (@UF_E @local_12))
+       (!= @local_12 @local_11)
+       (@FOcc_E @local_12 @local_8 @local_10))
+      ((let @local_7 (@canon_E @local_8 @local_8))
+       (let @local_9 (@canon_E @local_10 @local_10))
+       (delete (F @local_8))
+       (set (F @local_7) @local_9))
+        :ruleset @rebuilding :name "@rebuild_rule_1" :unsafe-seminaive :internal-include-subsumed)
+
+(sort Es (Vec E) :internal-primitives ((rebuild @container_rebuild)))
+
+(function root () E :merge old :unextractable :internal-role function-view :internal-identity-vals 1 :internal-primitives ((root @root_root)))
+(rule ((= @local_14 (root))
+       (= @local_13 (@UF_E @local_14))
+       (!= @local_14 @local_13))
+      ((delete (root))
+       (set (root) @local_13))
+        :ruleset @rebuilding :name "@rebuild_rule_2" :internal-include-subsumed)
+
+(begin
+   (let @flatten-v (@intern_A))
+   (set (root) @flatten-v)
+)
+
+(function @Globals_E (String) E :no-merge :unextractable :internal-role global-view :internal-identity-vals 1 :internal-primitives ((root @root_@Globals_E)))
+(rule ((= @local_17 (@Globals_E @local_15))
+       (= @local_16 (@UF_E @local_17))
+       (!= @local_17 @local_16))
+      ((delete (@Globals_E @local_15))
+       (set (@Globals_E @local_15) @local_16))
+        :ruleset @rebuilding :name "@rebuild_rule_3" :internal-include-subsumed)
+(begin
+   (let @flatten-v (@intern_A))
+   (let @flatten-v_1 (@intern_F @flatten-v))
+   (set (@Globals_E "$g") @flatten-v_1)
+)
+
+(extract (@root_@Globals_E "$g") 0)
+
+(extract (@root_root) 0)
+
+(function @Globals_i64 (String) i64 :no-merge :unextractable :internal-role global-view :internal-identity-vals 1 :internal-primitives ((root @root_@Globals_i64)))
+(begin
+   (let @flatten-v (@Globals_E "$g"))
+   (let @flatten-v_1 (@intern_F @flatten-v))
+   (set (@Globals_E "@operand") @flatten-v_1)
+)
+(begin
+   (let @flatten-v (@intern_A))
+   (let @flatten-v_1 (@Globals_E "$g"))
+   (let @flatten-v_2 (vec-of @flatten-v @flatten-v_1))
+   (let @flatten-v_3 (vec-length @flatten-v_2))
+   (set (@Globals_i64 "@operand_1") @flatten-v_3)
+)
+(run-schedule (seq (saturate (seq (run @rebuilding_cleanup) (saturate (run @parent)) (run @rebuilding))) (run @subsume_ruleset)))
+(extract (@root_@Globals_E "@operand") (@root_@Globals_i64 "@operand_1"))

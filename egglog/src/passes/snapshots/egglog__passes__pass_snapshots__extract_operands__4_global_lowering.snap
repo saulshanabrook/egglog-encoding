@@ -1,0 +1,25 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(sort E)
+(constructor A () E)
+(constructor F (E) E)
+
+(sort Es (Vec E))
+
+(function root () E :merge old :unextractable)
+
+(set (root) (A))
+
+(function @Globals_E (String) E :no-merge :unextractable :internal-role global)
+(set (@Globals_E "$g") (F (A)))
+
+(extract (@Globals_E "$g") 0)
+
+(extract (root) 0)
+
+(function @Globals_i64 (String) i64 :no-merge :unextractable :internal-role global)
+(set (@Globals_E "@operand") (F (@Globals_E "$g")))
+(set (@Globals_i64 "@operand_1") (vec-length (vec-of (A) (@Globals_E "$g"))))
+(extract (@Globals_E "@operand") (@Globals_i64 "@operand_1"))

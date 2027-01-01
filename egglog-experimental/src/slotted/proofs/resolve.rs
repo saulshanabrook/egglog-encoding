@@ -448,8 +448,7 @@ impl Reader {
                 name: sort,
                 presort_and_args: None,
                 uf: None,
-                container_rebuild: None,
-                proof_constructors: None,
+                primitives: None,
                 unionable: true,
             });
         }

@@ -93,6 +93,9 @@ impl<'a> SourceLifter<'a> {
             | ProofOrigin::GlobalUnion {
                 program, action, ..
             } => (*program, *action),
+            ProofOrigin::ExtractTerm { .. } => {
+                return Err("slotted source builds no term in an `extract`".into());
+            }
             ProofOrigin::Rule {
                 program,
                 rule,

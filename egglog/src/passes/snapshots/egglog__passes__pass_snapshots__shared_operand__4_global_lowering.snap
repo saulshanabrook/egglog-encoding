@@ -1,0 +1,25 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(sort Math)
+
+(constructor Num (i64) Math)
+
+(constructor Add (Math Math) Math)
+
+(constructor Twice (Math) Math)
+
+(Add (Num 1) (Num 2))
+
+(rule ((= e (Add (Num a) (Num b))))
+      ((let sum (Num (+ a b)))
+       (union e sum)
+       (union (Twice e) (Add sum sum)))
+         :name "fold")
+
+(run-schedule (repeat 1 (run)))
+
+(check (= (Add (Num 1) (Num 2)) (Num 3)))
+
+(check (= (Twice (Num 3)) (Add (Num 3) (Num 3))))

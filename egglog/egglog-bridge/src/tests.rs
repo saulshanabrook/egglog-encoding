@@ -223,6 +223,7 @@ fn matching_columns_preserve_projection_subsumption_and_index_refresh() {
             (vec![keys[2], a, unit], false),
         ];
         egraph.add_values(expected.iter().map(|(row, _)| (table, row.clone())));
+        let action = TableAction::new(&egraph, table);
         for phase in 0..3 {
             if phase == 1 {
                 if !flat {
@@ -261,117 +262,16 @@ fn matching_columns_preserve_projection_subsumption_and_index_refresh() {
                 actual.sort();
                 matching.sort();
                 assert_eq!(actual, matching, "flat={flat}, phase={phase}, col={column}");
+                egraph.with_execution_state(None, |state| {
+                    let mut actual = Vec::new();
+                    action.for_each_matching_col(state, column, value, |row| {
+                        actual.push((row.vals.to_vec(), row.subsumed));
+                    });
+                    actual.sort();
+                    assert_eq!(actual, matching);
+                });
             }
         }
-    }
-}
-
-#[test]
-fn mint_batches_preserve_rows_and_fresh_ids() {
-    for n_args in [0, 2, 12] {
-        let mut egraph = EGraph::default();
-        let int = egraph.base_values_mut().register_type::<i64>();
-        let unit_ty = egraph.base_values_mut().register_type::<()>();
-        let unit = egraph.base_values_mut().get(());
-        // Mint primitives can be registered before their destination table.
-        let mint = egraph.register_mint_row("proof-row".into(), n_args, vec![unit]);
-        let mut schema = vec![ColumnTy::Base(int); n_args];
-        schema.extend([ColumnTy::Id, ColumnTy::Base(unit_ty)]);
-        let proof = egraph.add_internal_flat_table(FunctionConfig {
-            schema,
-            n_vals: 1,
-            n_identity_vals: None,
-            default: DefaultVal::Fail,
-            merge: MergeFn::AssertEq,
-            name: "proof-row".into(),
-            can_subsume: false,
-        });
-        let input = egraph.add_table(FunctionConfig {
-            schema: vec![ColumnTy::Base(int), ColumnTy::Id],
-            n_vals: 1,
-            n_identity_vals: None,
-            default: DefaultVal::FreshId,
-            merge: MergeFn::AssertEq,
-            name: "input".into(),
-            can_subsume: false,
-        });
-        let output = egraph.add_table(FunctionConfig {
-            schema: vec![ColumnTy::Base(int), ColumnTy::Id, ColumnTy::Id],
-            n_vals: 2,
-            n_identity_vals: None,
-            default: DefaultVal::Fail,
-            merge: MergeFn::Columns(vec![MergeFn::AssertEq, MergeFn::AssertEq]),
-            name: "output".into(),
-            can_subsume: false,
-        });
-        let fixed = egraph.base_value_constant(42i64);
-        let rule = {
-            let mut rb = egraph.new_rule("mint twice", true);
-            let x: QueryEntry = rb.new_var(ColumnTy::Base(int)).into();
-            let id: QueryEntry = rb.new_var(ColumnTy::Id).into();
-            rb.query_table(input, &[x.clone(), id], Some(false))
-                .unwrap();
-            let args: Vec<_> = (0..n_args)
-                .map(|i| if i % 2 == 0 { x.clone() } else { fixed.clone() })
-                .collect();
-            let a = rb.call_external_func(mint, &args, ColumnTy::Id, String::new);
-            let b = rb.call_external_func(mint, &args, ColumnTy::Id, String::new);
-            rb.set(output, &[x, a.into(), b.into()]);
-            rb.build()
-        };
-        assert!(!egraph.run_rules(&[rule], None).unwrap().changed());
-        let mut used_ids = hashbrown::HashSet::new();
-        for i in 0..600 {
-            let value = egraph.base_values_mut().get(i as i64);
-            used_ids.insert(egraph.add_term(input, &[value]));
-        }
-        assert!(egraph.run_rules(&[rule], None).unwrap().changed());
-        let mut expected = hashbrown::HashMap::new();
-        egraph.for_each(output, |row| {
-            for &id in &row.vals[1..] {
-                assert!(
-                    used_ids.insert(id),
-                    "mint ids must not collide with term ids"
-                );
-                assert!(
-                    expected.insert(id, row.vals[0]).is_none(),
-                    "minted ids must be unique"
-                );
-            }
-        });
-        assert_eq!(expected.len(), 1200);
-        let mut count = 0;
-        egraph.for_each(proof, |row| {
-            let x = expected.remove(&row.vals[n_args]).unwrap();
-            for i in 0..n_args {
-                let expected = if i % 2 == 0 {
-                    x
-                } else {
-                    egraph.base_values().get(42i64)
-                };
-                assert_eq!(row.vals[i], expected);
-            }
-            assert_eq!(row.vals[n_args + 1], unit);
-            count += 1;
-        });
-        assert_eq!(count, 1200);
-        assert!(expected.is_empty());
-        // Scalar calls share the same counter and still stage visible rows.
-        let args = vec![egraph.base_values().get(42i64); n_args];
-        let scalar = egraph
-            .with_execution_state(None, |state| state.call_external_func(mint, &args).unwrap());
-        assert!(used_ids.insert(scalar));
-        assert_ne!(scalar, egraph.fresh_id());
-        egraph.flush_updates();
-        let mut found = false;
-        egraph.for_each(proof, |row| {
-            if row.vals[n_args] == scalar {
-                assert_eq!(&row.vals[..n_args], &args);
-                assert_eq!(row.vals[n_args + 1], unit);
-                found = true;
-            }
-        });
-        assert!(found);
     }
 }
 
@@ -405,6 +305,37 @@ fn read_projection_is_part_of_table_construction() {
         registered.validate_read_projection(Some(TableKind::Constructor), true),
         Ok(1)
     );
+}
+
+#[test]
+fn a_clone_declaring_a_table_does_not_take_its_name() {
+    let declare = |egraph: &mut EGraph| {
+        egraph.add_table(FunctionConfig {
+            schema: vec![ColumnTy::Id, ColumnTy::Id],
+            n_vals: 1,
+            n_identity_vals: None,
+            default: DefaultVal::FreshId,
+            merge: MergeFn::UnionId,
+            name: "shared-name".into(),
+            can_subsume: false,
+        })
+    };
+    let names_own_table = |egraph: &EGraph| {
+        let registry = egraph.action_registry().read();
+        let table = registry.lookup_table("shared-name").cloned();
+        egraph.with_execution_state(None, |state| {
+            table.is_some_and(|table| table.is_live(state))
+        })
+    };
+    let mut original = EGraph::default();
+    let mut clone = original.clone();
+    declare(&mut original);
+    assert!(!names_own_table(&clone));
+    declare(&mut clone);
+    assert!(names_own_table(&clone));
+    assert!(names_own_table(&original));
+    drop(clone);
+    assert!(names_own_table(&original.clone()));
 }
 
 #[test]

@@ -169,6 +169,7 @@ impl Macro<Vec<Command>> for SetCostDeclarations {
                             role: FunctionRole::Ordinary,
                             unextractable: false,
                             identity_vals: None,
+                            primitives: TablePrimitives::default(),
                             cost: None,
                         });
                     }
@@ -198,6 +199,7 @@ fn generate_cost_table_commands_from_variants(variants: &[Variant]) -> Vec<Comma
                 role: FunctionRole::Ordinary,
                 unextractable: false,
                 identity_vals: None,
+                primitives: TablePrimitives::default(),
                 cost: None,
             }
         })

@@ -1,0 +1,18 @@
+; A rule that reads an element out of a container of e-classes, after a union
+; has changed one of the elements.
+
+(datatype E (A) (B))
+(sort Es (Vec E))
+(relation Holds (Es))
+(relation Found (E))
+
+(Holds (vec-of (A) (B)))
+(union (A) (B))
+
+(rule ((Holds v)
+       (= x (vec-get v 1)))
+      ((Found x))
+      :name "second")
+
+(run 1)
+(check (Found (A)))

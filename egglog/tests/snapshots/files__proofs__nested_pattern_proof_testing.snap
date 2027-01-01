@@ -1,0 +1,12 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (Add (Num 1) (Num 2)))
+(Rule
+  (= t (Add (Num 2) (Num 1)))
+  (name "commute")
+  (premises (Fiat (= t t)))
+  (substitution (e t) (a 1) (b (Num 2))))
+)

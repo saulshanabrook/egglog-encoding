@@ -1,0 +1,4 @@
+; Input lowering replaces an `(input …)` with one action per row of its file.
+(relation edge (i64 i64))
+(input edge "edge.csv")
+(check (edge 1 2) (edge 2 3))

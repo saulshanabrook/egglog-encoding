@@ -1,0 +1,42 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(sort E)
+(constructor A () E)
+(constructor F (E) E)
+
+(sort Es (Vec E))
+
+(function root () E :merge old :unextractable)
+
+(begin
+   (let @flatten-v (A))
+   (set (root) @flatten-v)
+)
+
+(function @Globals_E (String) E :no-merge :unextractable :internal-role global)
+(begin
+   (let @flatten-v (A))
+   (let @flatten-v_1 (F @flatten-v))
+   (set (@Globals_E "$g") @flatten-v_1)
+)
+
+(extract (@Globals_E "$g") 0)
+
+(extract (root) 0)
+
+(function @Globals_i64 (String) i64 :no-merge :unextractable :internal-role global)
+(begin
+   (let @flatten-v (@Globals_E "$g"))
+   (let @flatten-v_1 (F @flatten-v))
+   (set (@Globals_E "@operand") @flatten-v_1)
+)
+(begin
+   (let @flatten-v (A))
+   (let @flatten-v_1 (@Globals_E "$g"))
+   (let @flatten-v_2 (vec-of @flatten-v @flatten-v_1))
+   (let @flatten-v_3 (vec-length @flatten-v_2))
+   (set (@Globals_i64 "@operand_1") @flatten-v_3)
+)
+(extract (@Globals_E "@operand") (@Globals_i64 "@operand_1"))

@@ -13,15 +13,17 @@ use std::{
     hash::Hash,
     iter, mem,
     ops::{Index, IndexMut},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crate::core_relations::{
     BaseValue, BaseValueId, BaseValues, ColumnId, Constraint, ContainerValue, ContainerValues,
     CounterId, Database, DisplacedTable, ExecutionState, ExternalContext, ExternalFunction,
-    ExternalFunctionBatch, ExternalFunctionId, FlatTable, MergeVal, Offset, PlanStrategy,
-    SortedWritesTable, TableId, TableIdentity, TaggedRowBuffer, Value, WrappedTable,
-    make_external_func,
+    ExternalFunctionId, FlatTable, MergeVal, Offset, PlanStrategy, SortedWritesTable, TableId,
+    TableIdentity, TaggedRowBuffer, Value, WrappedTable, make_external_func,
 };
 use crate::numeric_id::{DenseIdMap, DenseIdMapWithReuse, NumericId, define_id};
 use egglog_concurrency::{ReadOptimizedLock, ThreadPool};
@@ -79,6 +81,14 @@ impl ActionRegistry {
         }
     }
 
+    /// Replace every table handle with `tables`.
+    fn set_tables(&mut self, tables: impl Iterator<Item = (String, TableAction)>) {
+        self.table_actions.clear();
+        for (name, action) in tables {
+            self.register_table(name, action);
+        }
+    }
+
     pub(crate) fn register_table(&mut self, name: String, action: TableAction) {
         assert!(
             action.identity.is_some(),
@@ -133,6 +143,22 @@ impl Timestamp {
     }
 }
 
+/// Tells an e-graph apart from its clones: a clone gets a value of its own.
+struct Instance(usize);
+
+impl Instance {
+    fn fresh() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for Instance {
+    fn clone(&self) -> Self {
+        Self::fresh()
+    }
+}
+
 /// The state associated with an egglog program.
 #[derive(Clone)]
 pub struct EGraph {
@@ -155,21 +181,20 @@ pub struct EGraph {
     /// in the egglog crate so name-indexed action methods on
     /// `WriteState` / `FullState` can resolve table actions at
     /// invoke time. Mutated in place from [`add_table`](EGraph::add_table).
+    ///
+    /// A clone shares it, so it names the tables of whichever of them ran
+    /// last: see [`EGraph::claim_registry`].
     action_registry: SharedActionRegistry,
-    /// Table each row-inserting external function writes, by name. A merge body
-    /// calling one declares the same write dependency an explicit `set` on that
-    /// table would (see [`MergeFn::fill_deps`]).
-    // Avoid introducing another randomly seeded hash table: row iteration order
-    // in proof extraction can depend on the seed sequence of existing maps.
-    external_write_deps: BTreeMap<ExternalFunctionId, String>,
+    instance: Instance,
+    /// The [`Instance`] whose tables `action_registry` names.
+    registry_owner: Arc<AtomicUsize>,
     /// Lowering data for the encoding's write primitives, keyed by the runtime
-    /// id their call sites resolve to. See [`EGraph::mint_insert_plan`].
+    /// id their call sites resolve to. See [`EGraph::intern_plan`].
     ///
     /// Each spec names its table rather than holding a [`TableId`], and the
     /// lowering resolves the name once, when the rule is built. The external
     /// path re-resolves it per call, so the two agree only because a table
     /// name is bound at most once (the typechecker rejects a redefinition).
-    mint_specs: BTreeMap<ExternalFunctionId, MintSpec>,
     intern_specs: BTreeMap<ExternalFunctionId, InternSpec>,
     view_col_specs: BTreeMap<ExternalFunctionId, ViewColSpec>,
     fresh_id_funcs: BTreeSet<ExternalFunctionId>,
@@ -290,6 +315,7 @@ impl EGraph {
             union_action,
             default_panic_id,
         )));
+        let instance = Instance::fresh();
 
         Self {
             db,
@@ -302,8 +328,8 @@ impl EGraph {
             panic_funcs,
             report_level: Default::default(),
             action_registry,
-            external_write_deps: Default::default(),
-            mint_specs: Default::default(),
+            registry_owner: Arc::new(AtomicUsize::new(instance.0)),
+            instance,
             intern_specs: Default::default(),
             view_col_specs: Default::default(),
             fresh_id_funcs: Default::default(),
@@ -336,6 +362,44 @@ impl EGraph {
         self.thread_pool.clone()
     }
 
+    /// Make the registry name this e-graph's tables.
+    ///
+    /// An e-graph shares the registry with its clones, and each of them
+    /// registers the tables it declares. So before this e-graph reads the
+    /// registry or runs anything that may, it replaces what another of them
+    /// left there.
+    fn claim_registry(&self) {
+        // Why this is needed: cloning an e-graph copies the `Arc`, so the
+        // clone and the original write to one registry. When both declare a
+        // table under the same name, the later registration replaces the
+        // earlier one. The first e-graph then resolves the name to a table it
+        // does not hold, and its by-name reads and writes fail.
+        //
+        // The egglog crate reaches this when a caller clones an e-graph and
+        // keeps using both, because it declares some tables on demand, such
+        // as the one holding the globals of a sort.
+        //
+        // The registry stays shared because the primitives registered before
+        // a clone hold the same `Arc` and are copied with the e-graph.
+        if self.registry_owner.load(Ordering::Acquire) == self.instance.0 {
+            return;
+        }
+        self.registry_owner
+            .store(self.instance.0, Ordering::Release);
+        // A table that is being declared registers itself once it is installed.
+        let installed = |info: &FunctionInfo| self.db.table_identity(info.table).is_some();
+        let tables = self.funcs.iter().filter(|(_, info)| installed(info));
+        let tables = tables.map(|(id, info)| (info.name.to_string(), TableAction::new(self, id)));
+        self.action_registry.lock().set_tables(tables);
+    }
+
+    /// Prepare to run database work: claim the registry for the external
+    /// functions the work may call, and return the pool to run it on.
+    fn enter(&self) -> Option<Arc<ThreadPool>> {
+        self.claim_registry();
+        self.thread_pool()
+    }
+
     fn next_ts(&self) -> Timestamp {
         Timestamp::from_usize(self.db.read_counter(self.timestamp_counter))
     }
@@ -364,7 +428,7 @@ impl EGraph {
     /// Intern the given container value into the EGraph.
     pub fn get_container_value<C: ContainerValue>(&mut self, val: C) -> Value {
         self.register_container_ty::<C>();
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             self.db.with_execution_state(None, |state| {
                 state.clone().container_values().register_val(val, state)
@@ -473,10 +537,9 @@ impl EGraph {
         id
     }
 
-    /// Register a reader for output column `col_idx` of the FD view named
+    /// Register a reader for output column `col_idx` of the view named
     /// `view_name` (`n_keys` key columns): `(keys, fallback) -> column`, returning
-    /// that output column for `keys` or `fallback` when the key is absent. The term
-    /// encoder reads its proof column with `col_idx = 1`.
+    /// that output column for `keys` or `fallback` when the key is absent.
     pub fn register_view_column_read(
         &mut self,
         view_name: String,
@@ -508,137 +571,6 @@ impl EGraph {
         id
     }
 
-    /// Register the term encoder's mint op for the term-node relation named
-    /// `table_name`, returning the [`ExternalFunctionId`] its call sites resolve
-    /// to.
-    ///
-    /// Invoked as `(args…)`, it mints a fresh id — from the same counter as
-    /// `get-fresh!`, so never one already in use — stages the row
-    /// `(args…, fresh, vals…)`, and returns `fresh`.
-    pub fn register_mint_row(
-        &mut self,
-        table_name: String,
-        n_args: usize,
-        vals: Vec<Value>,
-    ) -> ExternalFunctionId {
-        #[derive(Clone)]
-        struct MintRows {
-            registry: SharedActionRegistry,
-            table_name: String,
-            n_args: usize,
-            counter: CounterId,
-            vals: Vec<Value>,
-        }
-
-        impl ExternalFunction for MintRows {
-            fn invoke(&self, state: &mut ExecutionState, args: &[Value]) -> Option<Value> {
-                let registry = self.registry.read();
-                let action = registry.lookup_table(&self.table_name)?;
-                debug_assert_eq!(
-                    args.len(),
-                    self.n_args,
-                    "mint into `{}` takes {} arguments",
-                    self.table_name,
-                    self.n_args
-                );
-                let fresh = Value::from_usize(state.inc_counter(self.counter));
-                action.insert(
-                    state,
-                    args.iter()
-                        .copied()
-                        .chain([fresh])
-                        .chain(self.vals.iter().copied()),
-                );
-                Some(fresh)
-            }
-
-            fn invoke_batch(&self, state: &mut ExecutionState, batch: ExternalFunctionBatch<'_>) {
-                if batch.is_empty() {
-                    return;
-                }
-                let registry = self.registry.read();
-                let Some(action) = registry.lookup_table(&self.table_name) else {
-                    batch.map(|_| None);
-                    return;
-                };
-                // Mint ids before borrowing the table buffer, in the same order
-                // as scalar calls. Reuse the row scratch and notify only once.
-                let fresh: Vec<_> = (0..batch.len())
-                    .map(|_| Value::from_usize(state.inc_counter(self.counter)))
-                    .collect();
-                let mut fresh = fresh.into_iter();
-                let ts = Value::from_usize(state.read_counter(action.timestamp));
-                let mut row = SmallVec::<[Value; 8]>::new();
-                state.stage_batch(action.table, |buffer| {
-                    batch.map(|args| {
-                        debug_assert_eq!(args.len(), self.n_args);
-                        let fresh = fresh.next().unwrap();
-                        row.clear();
-                        row.extend_from_slice(args);
-                        row.push(fresh);
-                        row.extend_from_slice(&self.vals);
-                        action.table_math.write_table_row(
-                            &mut row,
-                            RowVals {
-                                timestamp: ts,
-                                subsume: action.table_math.subsume.then_some(NOT_SUBSUMED),
-                                ret_val: None,
-                            },
-                        );
-                        buffer.stage_insert(&row);
-                        Some(fresh)
-                    });
-                });
-            }
-        }
-
-        let dep = table_name.clone();
-        let spec = MintSpec {
-            table_name: table_name.clone(),
-            n_args,
-            vals: vals.clone(),
-            counter: self.id_counter,
-        };
-        let id = self.register_external_func(Box::new(MintRows {
-            registry: self.action_registry.clone(),
-            table_name,
-            n_args,
-            counter: self.id_counter,
-            vals,
-        }));
-        self.external_write_deps.insert(id, dep);
-        self.mint_specs.insert(id, spec);
-        id
-    }
-
-    /// The batched-instruction lowering of a `mint-<Relation>!` primitive
-    /// called with `n_args` arguments, or `None` if `func` is not one, its
-    /// table is not installed yet, or the call does not fill the row. A `None`
-    /// here is not an error: the call site stays on the per-row external path,
-    /// which validates the same shape itself.
-    pub(crate) fn mint_insert_plan(
-        &self,
-        func: ExternalFunctionId,
-        n_args: usize,
-    ) -> Option<MintInsertPlan> {
-        let spec = self.mint_specs.get(&func)?;
-        let registry = self.action_registry.read();
-        let action = registry.lookup_table(&spec.table_name)?;
-        let math = action.table_math;
-        // The row is `args ++ [fresh] ++ vals`, so the minted id sits at
-        // `n_args` and the three together must cover every function column.
-        if n_args != spec.n_args || n_args + 1 + spec.vals.len() != math.func_cols {
-            return None;
-        }
-        Some(MintInsertPlan {
-            table: action.table,
-            tail: spec.vals.clone(),
-            counter: spec.counter,
-            math,
-            minted_col: ColumnId::from_usize(n_args),
-        })
-    }
-
     /// The instruction lowering of an `intern-<View>!` primitive called
     /// with `n_args` arguments, or `None` if `func` is not one, its table is not
     /// installed yet, or the call does not supply exactly one value per value
@@ -649,7 +581,7 @@ impl EGraph {
         n_args: usize,
     ) -> Option<InternPlan> {
         let spec = self.intern_specs.get(&func)?;
-        let registry = self.action_registry.read();
+        let registry = self.action_registry().read();
         let action = registry.lookup_table(&spec.view_name)?;
         let math = action.table_math;
         if math.num_keys() != spec.n_keys
@@ -676,7 +608,7 @@ impl EGraph {
         n_args: usize,
     ) -> Option<ViewColPlan> {
         let spec = self.view_col_specs.get(&func)?;
-        let registry = self.action_registry.read();
+        let registry = self.action_registry().read();
         let action = registry.lookup_table(&spec.view_name)?;
         let math = action.table_math;
         if math.num_keys() != spec.n_keys
@@ -692,18 +624,8 @@ impl EGraph {
         })
     }
 
-    /// The table an external function inserts into, for the merge dependency
-    /// graph. `None` for a function that writes no table, or one whose table is
-    /// not declared yet.
-    fn external_write_table(&self, func: ExternalFunctionId) -> Option<TableId> {
-        let name = self.external_write_deps.get(&func)?;
-        Some(self.action_registry.read().lookup_table(name)?.table)
-    }
-
     pub fn free_external_func(&mut self, func: ExternalFunctionId) {
         self.fresh_id_funcs.remove(&func);
-        self.external_write_deps.remove(&func);
-        self.mint_specs.remove(&func);
         self.intern_specs.remove(&func);
         self.view_col_specs.remove(&func);
         self.db.free_external_function(func);
@@ -1187,7 +1109,7 @@ impl EGraph {
         info.nonincremental_rebuild_rule = nonincremental_rebuild_rule;
         let action = TableAction::new(self, res);
         let table_name = self.funcs[res].name.to_string();
-        self.action_registry
+        self.action_registry()
             .lock()
             .register_table(table_name, action);
         res
@@ -1198,7 +1120,10 @@ impl EGraph {
     /// `Arc` does not duplicate the underlying registry. Used by the
     /// egglog crate's primitive machinery to thread the registry into
     /// state wrappers at invoke time.
+    ///
+    /// It names this e-graph's tables until a clone of it runs.
     pub fn action_registry(&self) -> &SharedActionRegistry {
+        self.claim_registry();
         &self.action_registry
     }
 
@@ -1219,7 +1144,7 @@ impl EGraph {
         rules: &[RuleId],
         context: ExternalContext<'_>,
     ) -> Result<IterationReport> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || self.run_rules_inner(rules, context))
     }
 
@@ -1238,7 +1163,7 @@ impl EGraph {
         rules: &[RuleId],
         context: ExternalContext<'_>,
     ) -> Result<IterationReport> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             let ts = self.next_ts();
             let (assembly_time, rule_set_report) = run_rules_impl(
@@ -1265,7 +1190,7 @@ impl EGraph {
     /// [`EGraph::run_rules_no_rebuild`]. Returns `true` if the database is
     /// updated.
     pub fn flush_updates_no_rebuild(&mut self) -> bool {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             let updated = self.db.merge_all();
             self.inc_ts();
@@ -1276,7 +1201,7 @@ impl EGraph {
     /// Canonicalize the database after deferred-rebuild runs. Returns the time
     /// spent rebuilding.
     pub fn rebuild_now(&mut self) -> Result<Duration> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             let timer = Instant::now();
             self.rebuild()?;
@@ -1317,7 +1242,7 @@ impl EGraph {
         context: ExternalContext<'_>,
         actions: impl FnOnce(&mut ExecutionState),
     ) -> Result<()> {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             self.run_iteration(|this, _| {
                 this.db.with_execution_state(context, actions);
@@ -1717,7 +1642,7 @@ impl EGraph {
         context: ExternalContext<'_>,
         f: impl FnOnce(&mut ExecutionState<'_>) -> R,
     ) -> R {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || self.db.with_execution_state(context, f))
     }
 
@@ -1730,7 +1655,7 @@ impl EGraph {
         context: ExternalContext<'_>,
         f: impl FnOnce(&mut ExecutionState<'_>) -> R,
     ) -> (R, bool) {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || {
             self.db.with_execution_state_tracked(context, f)
         })
@@ -1739,7 +1664,7 @@ impl EGraph {
     /// Flush the pending update buffers to the EGraph.
     /// Returns `true` if the database is updated.
     pub fn flush_updates(&mut self) -> bool {
-        let thread_pool = self.thread_pool();
+        let thread_pool = self.enter();
         install_thread_pool(thread_pool, || self.flush_updates_inner())
     }
 
@@ -1900,12 +1825,6 @@ impl MergeFn {
                 args.iter()
                     .for_each(|arg| arg.fill_deps(egraph, read_deps, write_deps));
                 write_deps.insert(egraph.uf_table);
-                // A primitive that inserts rows writes its table just as a
-                // `set` on it would, and the merge must be ordered and
-                // buffered against that table the same way.
-                if let Some(table) = egraph.external_write_table(*id) {
-                    write_deps.insert(table);
-                }
                 // Canonicalizing a constructor in a merge reads its view before
                 // inserting on a miss. Keep that view available and merge its
                 // pending rows before this callback, just like a Function lookup.
@@ -2701,11 +2620,23 @@ impl TableAction {
         &self,
         state: &ExecutionState,
         value: Value,
+        f: impl FnMut(ScanEntry<'_>),
+    ) {
+        self.for_each_matching_col(state, self.read_projection.input_arity, value, f);
+    }
+
+    /// Call `f` on rows whose function column `col` equals `value`.
+    /// Panics if `col` is outside the function's input and output columns.
+    pub fn for_each_matching_col(
+        &self,
+        state: &ExecutionState,
+        col: usize,
+        value: Value,
         mut f: impl FnMut(ScanEntry<'_>),
     ) {
         let schema_math = self.table_math;
-        let output_col = ColumnId::from_usize(self.read_projection.input_arity);
-        state.for_each_matching_col(self.table, output_col, value, |row| {
+        assert!(col < schema_math.func_cols, "not a function column");
+        state.for_each_matching_col(self.table, ColumnId::from_usize(col), value, |row| {
             let subsumed = schema_math.subsume && row[schema_math.subsume_col()] == SUBSUMED;
             f(ScanEntry {
                 vals: &row[0..schema_math.func_cols],
@@ -3052,16 +2983,6 @@ struct SchemaMath {
     n_identity_vals: Option<usize>,
 }
 
-/// What a `mint-<Relation>!` primitive would do, kept so the rule builder can
-/// lower a call site to a batched [`core_relations`] instruction.
-#[derive(Clone)]
-struct MintSpec {
-    table_name: String,
-    n_args: usize,
-    vals: Vec<Value>,
-    counter: CounterId,
-}
-
 /// What an `intern-<View>!` primitive would do, kept so the rule builder
 /// can lower a call site to the existing `LookupOrInsertDefault` instruction.
 #[derive(Clone)]
@@ -3082,9 +3003,8 @@ pub(crate) struct InternPlan {
     pub(crate) counter: CounterId,
 }
 
-/// What a view-column read (`view-proof-<View>`, `@UF_<S>_canon`,
-/// `@UF_<S>_canon_proof`) would do, kept so the rule builder can lower a call
-/// site to the existing `LookupWithDefault` instruction.
+/// A reader [`EGraph::register_view_column_read`] registered: the view, its
+/// number of key columns, and the output column it returns.
 #[derive(Clone)]
 struct ViewColSpec {
     view_name: String,
@@ -3098,19 +3018,6 @@ pub(crate) struct ViewColPlan {
     pub(crate) table: TableId,
     pub(crate) n_keys: usize,
     pub(crate) dst_col: ColumnId,
-}
-
-/// A lowered mint: what the rule builder needs to stage the row.
-#[derive(Clone)]
-pub(crate) struct MintInsertPlan {
-    pub(crate) table: TableId,
-    /// Constant value columns written after the minted id.
-    pub(crate) tail: Vec<Value>,
-    /// Counter minting the fresh id.
-    pub(crate) counter: CounterId,
-    pub(crate) math: SchemaMath,
-    /// The column the minted id lands in.
-    pub(crate) minted_col: ColumnId,
 }
 
 /// A struct containing possible non-key portions of a table row. To be used with

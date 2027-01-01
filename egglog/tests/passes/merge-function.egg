@@ -1,0 +1,12 @@
+; A function with a merge, read and written by a rule.
+
+(function lo (i64) i64 :merge (min old new))
+(set (lo 0) 5)
+
+(rule ((= x (lo 0))
+       (> x 2))
+      ((set (lo 0) (- x 1)))
+      :name "lower")
+
+(run 5)
+(check (= (lo 0) 2))

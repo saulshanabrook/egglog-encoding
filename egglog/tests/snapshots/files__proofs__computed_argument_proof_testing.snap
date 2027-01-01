@@ -1,0 +1,24 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (Small (Neg (Num 1))))
+(let prop (= (Small (Num 2)) t))
+(let prf (Fiat (= (Neg (Num 1)) (Num 2))))
+(let prf_1
+  (Congr
+          (= t (Small (Num 2)))
+          (Rule
+            (= t t)
+            (name "small")
+            (premises (Fiat (= (Num 1) (Num 1))) prf (Fiat (= () ())))
+            (substitution (e (Num 1)) (a 1)))
+          prf
+          0))
+(Congr
+  prop
+  (Trans (= (Small (Num 2)) (Small (Num 2))) (Sym prop prf_1) prf_1)
+  (Sym (= (Num 2) (Neg (Num 1))) prf)
+  0)
+)

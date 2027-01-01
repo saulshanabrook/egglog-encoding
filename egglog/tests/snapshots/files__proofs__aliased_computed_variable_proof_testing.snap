@@ -1,0 +1,28 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let prf (Fiat (= 1 1)))
+(Rule
+  (= (R 1) (R 1))
+  (name "alias")
+  (premises prf prf)
+  (substitution (x 1) (y 1)))
+)
+(
+(let prf (Fiat (= 2 2)))
+(Rule
+  (= (R 2) (R 2))
+  (name "alias-chain")
+  (premises prf prf prf)
+  (substitution (x 2) (y 2) (z 2)))
+)
+(
+(let prf (Fiat (= 5 5)))
+(Rule
+  (= (R 5) (R 5))
+  (name "alias-of-computation")
+  (premises (Fiat (= (S 4) (S 4))) prf prf prf)
+  (substitution (a 4) (x 5) (y 5) (z 5)))
+)

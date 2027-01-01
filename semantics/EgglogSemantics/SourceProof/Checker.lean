@@ -79,7 +79,7 @@ def ruleFacts (r : Rule) (σ : Env) (premises : List Claim) : Option (List Claim
   \ir{Rule}{r_i=(p_1\land\cdots\land p_n\Rightarrow H)\\
     \sigma:\operatorname{FV}(p_1\land\cdots\land p_n)\to\mathit{Term}\\
     P\vdash\pi_j:\eval{e}=\eval{e'}\text{ for the $j$th equality pattern }e=e'\\
-    \eval{e}\ne\eval{e'}\text{ for each disequality pattern }e\ne e'\\
+    \eval{e}\ne\eval{e'}\text{ for each comparison pattern }e\ne e'\\
     c\in\operatorname{facts}_\sigma(H)}
     {P\vdash\kw{rule}_i(c,\sigma;\pi_1,\ldots,\pi_m):c}
   \end{mathpar}

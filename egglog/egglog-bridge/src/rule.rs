@@ -401,32 +401,6 @@ impl RuleBuilder<'_> {
             }));
             return res;
         }
-        // A mint cannot fail, so it needs no panic fallback: lower it to a
-        // batched insert whose minted column comes from the id counter.
-        if let Some(mint) = self.egraph.mint_insert_plan(func, args.len()) {
-            self.query.add_rule.push(Box::new(move |inner, rb| {
-                let mut row: Vec<WriteVal> = inner
-                    .convert_all(&args)
-                    .iter()
-                    .copied()
-                    .map(WriteVal::QueryEntry)
-                    .collect();
-                row.push(WriteVal::IncCounter(mint.counter));
-                row.extend(mint.tail.iter().map(|v| WriteVal::from(*v)));
-                mint.math.write_table_row(
-                    &mut row,
-                    RowVals {
-                        timestamp: WriteVal::QueryEntry(inner.next_ts()),
-                        subsume: mint.math.subsume.then(|| WriteVal::from(NOT_SUBSUMED)),
-                        ret_val: None,
-                    },
-                );
-                let var = rb.insert_and_bind(mint.table, &row, mint.minted_col)?;
-                inner.mapping.insert(res.id, var.into());
-                Ok(())
-            }));
-            return res;
-        }
         // Interning is exactly a lookup-or-insert on the view.
         if let Some(plan) = self.egraph.intern_plan(func, args.len()) {
             self.query.add_rule.push(Box::new(move |inner, rb| {

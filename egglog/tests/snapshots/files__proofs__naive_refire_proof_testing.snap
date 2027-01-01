@@ -1,0 +1,24 @@
+---
+source: egglog/tests/files.rs
+expression: proof_snapshot
+---
+(
+(let t (f (F (A)) 5))
+(let prf
+  (Congr
+            (= t (f (B) 5))
+            (Rule
+              (= t t)
+              (name "r")
+              (premises (Fiat (= (go) (go))))
+              (substitution))
+            (Fiat (= (F (A)) (B)))
+            0))
+(Rule
+  (= (@ExistsConstructor) (@ExistsConstructor))
+  (name "@prove_exists_rule")
+  (premises
+    (Trans (= (f (B) 5) (f (B) 5)) (Sym (= (f (B) 5) t) prf) prf)
+    (Fiat (= 5 5)))
+  (substitution (@n 5)))
+)

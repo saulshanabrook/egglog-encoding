@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use crate::constraint::{Problem, assign};
 use crate::core::StringOrEq;
+use crate::exec_state::{Core, Internal, Read};
+use crate::extract::find_canonical;
+use crate::passes::container_primitives::rebuild_with_leaders;
 use crate::sort::literal_sort;
 use crate::util::{HashMap, HashSet, IndexMap};
 use crate::{
@@ -51,8 +54,6 @@ impl EGraph {
         terms: &TermDag,
         roots: &[(TermId, Option<ArcSort>)],
     ) -> Result<Vec<(ArcSort, Value)>, Error> {
-        use crate::exec_state::{Core, Read};
-
         let (typed, roots) = self
             .typecheck_term_dag(terms, roots, Context::Read)
             .map_err(|error| Error::ExtractError(error.to_string()))?;
@@ -99,10 +100,6 @@ impl EGraph {
 /// Value-only canonicalization also supports user-provided internal union-finds;
 /// proof-bearing row layouts are irrelevant to existing-term membership.
 fn canonical_value(egraph: &EGraph, value: Value, sort: &ArcSort) -> Value {
-    use crate::exec_state::{Core, Internal};
-    use crate::extract::find_canonical;
-    use crate::proofs::proof_container_rebuild::rebuild_with_leaders;
-
     if !sort.is_eq_container_sort() {
         return find_canonical(egraph, value, sort);
     }
