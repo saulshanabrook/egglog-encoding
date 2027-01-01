@@ -10,7 +10,7 @@ use crate::{
     },
     core::ResolvedCall,
     passes::flatten::flat::{FlatFact, reads_table},
-    proofs::proof_checker::is_container_side_condition,
+    proofs::proof_checker::{is_container_side_condition, reads_root},
     util::{HashMap, HashSet},
 };
 
@@ -701,12 +701,7 @@ pub(crate) fn command_supports_proof_encoding(
         // A direct nullary function root reads an existing row. Other custom
         // lookups, including the variant count, still have action semantics.
         GenericCommand::Extract(_, expr, variants) => {
-            let function_root = matches!(
-                expr,
-                ResolvedExpr::Call(_, ResolvedCall::Func(func), args)
-                    if func.subtype == FunctionSubtype::Custom && args.is_empty()
-            );
-            if (!function_root && type_info.expr_has_function_lookup(expr).is_some())
+            if (!reads_root(expr) && type_info.expr_has_function_lookup(expr).is_some())
                 || type_info.expr_has_function_lookup(variants).is_some()
             {
                 Err(ProofEncodingUnsupportedReason::FunctionLookupInAction)

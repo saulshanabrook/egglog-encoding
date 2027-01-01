@@ -3,6 +3,7 @@
 pub(crate) mod congruence;
 pub(crate) mod construct_into;
 pub(crate) mod container_primitives;
+pub(crate) mod extract_operands;
 pub(crate) mod flatten;
 pub(crate) mod globals;
 pub(crate) mod input;
@@ -16,11 +17,13 @@ use crate::ast::desugar::desugar_command;
 use crate::ast::{ResolvedAction, ResolvedMerge, ResolvedNCommand, ResolvedRule};
 use crate::proofs::ground::fail;
 use crate::proofs::proof_builder::ProofBuilder;
+use crate::proofs::proof_checker::evaluated_operands;
 use crate::proofs::proof_format::ProofId;
 use crate::util::{HashMap, INTERNAL_SYMBOL_PREFIX, SymbolGen};
 use crate::{EGraph, Error};
 use congruence::{CongruencePass, CongruenceState, LoweredCommand};
 use construct_into::construct_into_program;
+use extract_operands::bind_operands;
 use flatten::flatten_program;
 use globals::{GlobalTables, remove_globals};
 use input::lower_inputs;
@@ -146,6 +149,9 @@ pub(crate) enum Pass {
     /// Replace each `(input …)` with an action per row of its file:
     /// [`input`].
     InputLowering,
+    /// Evaluate the operands of each `extract` in top-level actions:
+    /// [`extract_operands`].
+    ExtractOperands,
     /// Store globals in tables: [`globals`].
     GlobalLowering,
     /// Bind nested calls to variables: [`flatten`].
@@ -161,9 +167,10 @@ pub(crate) enum Pass {
 }
 
 /// Every pass, in the order they run.
-pub(crate) const PASSES: [Pass; 7] = [
+pub(crate) const PASSES: [Pass; 8] = [
     Pass::ProofNormalForm,
     Pass::InputLowering,
+    Pass::ExtractOperands,
     Pass::GlobalLowering,
     Pass::Flattening,
     Pass::ConstructInto,
@@ -173,7 +180,7 @@ pub(crate) const PASSES: [Pass; 7] = [
 
 /// The first pass with a lift. A program as this pass takes it is a
 /// *checking program*: the one proofs are about and are checked against.
-const FIRST_LIFTED: Pass = Pass::GlobalLowering;
+pub(crate) const FIRST_LIFTED: Pass = Pass::ExtractOperands;
 
 /// The passes with a lift, in the order they run.
 fn lifted() -> &'static [Pass] {
@@ -187,6 +194,7 @@ impl Pass {
         match self {
             Self::ProofNormalForm => "proof_normal_form",
             Self::InputLowering => "input_lowering",
+            Self::ExtractOperands => "extract_operands",
             Self::GlobalLowering => "global_lowering",
             Self::Flattening => "flattening",
             Self::ConstructInto => "construct_into",
@@ -201,6 +209,7 @@ impl Pass {
             Self::GlobalLowering => Mode::Native,
             Self::ProofNormalForm
             | Self::InputLowering
+            | Self::ExtractOperands
             | Self::Flattening
             | Self::ConstructInto
             | Self::CongruenceLowering => Mode::TermEncoding,
@@ -213,6 +222,9 @@ impl Pass {
         match self {
             Self::ProofNormalForm => Lower::Typed(|program, names, _| proof_form(program, names)),
             Self::InputLowering => Lower::Loading(lower_inputs),
+            Self::ExtractOperands => {
+                Lower::Typed(|program, names, _| bind_operands(program, names))
+            }
             Self::GlobalLowering => Lower::Typed(remove_globals),
             Self::Flattening => Lower::Typed(|program, _, _| flatten_program(program)),
             Self::ConstructInto => Lower::Typed(|program, _, _| construct_into_program(program)),
@@ -265,6 +277,9 @@ impl Pass {
                 lift_steps(self, globals::lift, lifting);
                 proved
             }
+            // The checker counts the operands the pass binds among the
+            // top-level actions of the program it takes, in the same order.
+            (Self::ExtractOperands, proved @ Proved::Proofs(_)) => proved,
             _ => panic!("{self:?} has no lift for what proves these rows"),
         })
     }
@@ -318,7 +333,6 @@ pub(crate) fn lower(
 }
 
 /// Typecheck commands the passes gave as the next commands `graph` executes.
-/// The globals those commands bind become rows, as the source's did.
 fn typecheck(
     commands: Vec<LoweredCommand>,
     graph: &mut EGraph,
@@ -331,11 +345,8 @@ fn typecheck(
             log::trace!("Desugared term encoding: {}", command.to_command());
         }
         let timer = Instant::now();
-        let commands = graph.typecheck_program(&desugared)?;
+        typed.extend(graph.typecheck_program(&desugared)?);
         graph.overall_report.typecheck += timer.elapsed();
-        let names = &mut graph.parser.symbol_gen;
-        let tables = &mut graph.type_info.global_tables;
-        typed.extend(remove_globals(commands, names, tables));
     }
     Ok(typed)
 }
@@ -388,22 +399,25 @@ fn run_typed(
 ///
 /// No pass keeps what it gave, and a lowered program can be printed and run
 /// again by an e-graph that never lowered it, so a lift runs the passes
-/// again. A rule, top-level action, or function is lowered when first asked
-/// for.
+/// again. A command is lowered when a rule, top-level action, or function it
+/// holds is first asked for.
 pub(crate) struct Lowered<'a> {
-    /// The rules, top-level actions, and functions of the checking program.
+    /// The commands of the checking program that hold a rule, a function, or
+    /// a top-level action.
     commands: Vec<&'a ResolvedNCommand>,
     /// The index in `commands` of each rule, by name.
     rules: HashMap<&'a str, usize>,
     /// The index in `commands` of each function, by name.
     functions: HashMap<&'a str, usize>,
-    /// The index in `commands` of each top-level action, in order.
-    actions: Vec<usize>,
+    /// Each top-level action, in order: the index in `commands` of the
+    /// command that runs it, and its index among the actions that command
+    /// runs.
+    actions: Vec<(usize, usize)>,
     names: RefCell<SymbolGen>,
     tables: RefCell<GlobalTables>,
     /// What each typed pass gives for each of `commands`, in the order of
     /// [`lifted`].
-    given: Vec<Vec<OnceCell<Box<ResolvedNCommand>>>>,
+    given: Vec<Vec<OnceCell<Vec<ResolvedNCommand>>>>,
 }
 
 impl<'a> Lowered<'a> {
@@ -422,7 +436,16 @@ impl<'a> Lowered<'a> {
                 ResolvedNCommand::Function(function) => {
                     functions.insert(function.name.as_str(), index);
                 }
-                ResolvedNCommand::CoreAction(_) => actions.push(index),
+                ResolvedNCommand::CoreAction(_) => actions.push((index, 0)),
+                // The operands an `extract` evaluates are top-level actions
+                // too, as the checker counts them.
+                ResolvedNCommand::Extract(_, expr, variants) => {
+                    let evaluated = evaluated_operands(expr, variants).count();
+                    if evaluated == 0 {
+                        continue;
+                    }
+                    actions.extend((0..evaluated).map(|nth| (index, nth)));
+                }
                 _ => continue,
             }
             commands.push(command);
@@ -447,57 +470,60 @@ impl<'a> Lowered<'a> {
         }
     }
 
-    /// The command at `index` of `commands` as `pass` takes it: after the
-    /// passes of [`lifted`] before `pass`. Panics if `pass` has no lift or
-    /// one of those is not a typed pass.
-    fn lower_to(&self, pass: Pass, index: usize) -> &ResolvedNCommand {
+    /// What the command at `index` of `commands` has become when `pass`
+    /// takes it: after the passes of [`lifted`] before `pass`. Panics if
+    /// `pass` has no lift or one of those is not a typed pass.
+    fn lower_to(&self, pass: Pass, index: usize) -> &[ResolvedNCommand] {
         let position = lifted().iter().position(|&listed| listed == pass);
         let position = position.expect("no proof is about the program this pass takes");
         let Some(last) = position.checked_sub(1) else {
-            return self.commands[index];
+            return std::slice::from_ref(self.commands[index]);
         };
         let last_pass = lifted()[last];
         let Lower::Typed(lower) = last_pass.lower() else {
             panic!("no lift runs {} again", last_pass.name())
         };
         self.given[last][index].get_or_init(|| {
-            let taken = self.lower_to(last_pass, index).clone();
+            let taken = self.lower_to(last_pass, index).to_vec();
             let names = &mut self.names.borrow_mut();
             let tables = &mut self.tables.borrow_mut();
-            // Every global already has its table, so the pass declares none.
-            let mut given = lower(vec![taken], names, tables);
-            let command = given.pop().expect("a pass gives a command for each");
-            assert!(given.is_empty(), "a pass gives one command for each");
-            Box::new(command)
+            lower(taken, names, tables)
         })
     }
 
     /// The rule named `name` as `pass` takes it. [`FIRST_LIFTED`] takes it
     /// as the checking program has it.
     pub(crate) fn rule(&self, pass: Pass, name: &str) -> Option<&ResolvedRule> {
-        match self.lower_to(pass, *self.rules.get(name)?) {
+        let mut commands = self.lower_to(pass, *self.rules.get(name)?).iter();
+        commands.find_map(|command| match command {
             ResolvedNCommand::NormRule { rule } => Some(rule),
-            _ => unreachable!("a pass gives a rule for a rule"),
-        }
+            _ => None,
+        })
     }
 
-    /// The top-level action at `index`, counting top-level actions alone, as
-    /// `pass` takes it: the action, or from flattening on the flat actions
-    /// that compute it.
+    /// The top-level action at `index` as `pass` takes it: the action, or
+    /// from flattening on the flat actions that compute it. `index` counts
+    /// the top-level actions of the checking program and the operands its
+    /// `extract`s evaluate. [`FIRST_LIFTED`] takes such an operand inside
+    /// its `extract`, so there is no action to give for it.
     pub(crate) fn action(&self, pass: Pass, index: usize) -> Option<&[ResolvedAction]> {
-        match self.lower_to(pass, *self.actions.get(index)?) {
+        let &(command, nth) = self.actions.get(index)?;
+        let commands = self.lower_to(pass, command).iter();
+        let mut actions = commands.filter_map(|command| match command {
             ResolvedNCommand::CoreAction(action) => Some(std::slice::from_ref(action)),
-            ResolvedNCommand::CoreActions(actions) => Some(&actions.0),
-            _ => unreachable!("a pass gives actions for an action"),
-        }
+            ResolvedNCommand::CoreActions(actions) => Some(actions.0.as_slice()),
+            _ => None,
+        });
+        actions.nth(nth)
     }
 
     /// The merge of `function` as `pass` takes it.
     pub(crate) fn merge(&self, pass: Pass, function: &str) -> Option<&ResolvedMerge> {
-        match self.lower_to(pass, *self.functions.get(function)?) {
+        let mut commands = self.lower_to(pass, *self.functions.get(function)?).iter();
+        commands.find_map(|command| match command {
             ResolvedNCommand::Function(function) => function.merge.as_ref(),
-            _ => unreachable!("a pass gives a function for a function"),
-        }
+            _ => None,
+        })
     }
 }
 

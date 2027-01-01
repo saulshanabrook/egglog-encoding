@@ -397,6 +397,11 @@ mod tests {
                 path,
                 program,
             } => ("global-term".into(), action, path.to_vec(), program.len()),
+            ProofOrigin::ExtractTerm {
+                command,
+                path,
+                program,
+            } => ("extract-term".into(), command, path.to_vec(), program.len()),
             ProofOrigin::GlobalUnion {
                 action,
                 swapped,

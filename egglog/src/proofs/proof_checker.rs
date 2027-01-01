@@ -10,13 +10,14 @@
 use crate::{
     Term, TermDag, TermId,
     ast::{
-        FunctionSubtype, GenericAction, GenericNCommand, ResolvedExpr, ResolvedFact,
-        ResolvedNCommand,
+        FunctionSubtype, GenericAction, GenericNCommand, ResolvedAction, ResolvedExpr,
+        ResolvedFact, ResolvedNCommand,
     },
     core::ResolvedCall,
     proofs::proof_format::{Justification, Proof, ProofId, ProofStore, Proposition},
     util::{HashMap, HashSet, IndexMap, SymbolGen},
 };
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// A side condition is a rule-body fact that is just a container-producing
@@ -60,6 +61,47 @@ pub(crate) fn gather_global_actions(
             None
         }
     })
+}
+
+/// Whether `expr` reads the root of a zero-argument function: a call that
+/// finds the function's row and builds no term.
+pub(crate) fn reads_root(expr: &ResolvedExpr) -> bool {
+    matches!(
+        expr,
+        ResolvedExpr::Call(_, ResolvedCall::Func(function), args)
+            if function.subtype == FunctionSubtype::Custom && args.is_empty()
+    )
+}
+
+/// The operands of an `extract` that it evaluates as top-level actions, each
+/// with its index among the operands: every call but a root read
+/// ([`reads_root`]). The others are read, which builds no term.
+pub(crate) fn evaluated_operands<'a>(
+    expr: &'a ResolvedExpr,
+    variants: &'a ResolvedExpr,
+) -> impl Iterator<Item = (usize, &'a ResolvedExpr)> {
+    let operands = [expr, variants].into_iter().enumerate();
+    operands
+        .filter(|(_, operand)| matches!(operand, ResolvedExpr::Call(..)) && !reads_root(operand))
+}
+
+/// The actions `prog` runs at its top level, in order: its top-level actions
+/// and the operands its `extract`s evaluate.
+fn top_level_actions(prog: &[ResolvedNCommand]) -> Vec<Cow<'_, ResolvedAction>> {
+    let mut actions = Vec::new();
+    for command in prog {
+        match command {
+            GenericNCommand::CoreAction(action) => actions.push(Cow::Borrowed(action)),
+            GenericNCommand::Extract(span, expr, variants) => {
+                let operands = evaluated_operands(expr, variants);
+                actions.extend(operands.map(|(_, operand)| {
+                    Cow::Owned(GenericAction::Expr(span.clone(), operand.clone()))
+                }));
+            }
+            _ => {}
+        }
+    }
+    actions
 }
 
 /// Run a merge function and return the resulting term, as well as a set of propositions learned.
@@ -575,8 +617,8 @@ impl ProofCheckContext {
             }
         }
 
-        // Use the new refactored functions
-        let actions: Vec<_> = gather_global_actions(prog).collect();
+        let actions = top_level_actions(prog);
+        let actions: Vec<_> = actions.iter().map(Cow::as_ref).collect();
         let action_ctx = process_actions("global_actions", HashMap::default(), &actions, term_dag)?;
 
         Ok(ProofCheckContext {

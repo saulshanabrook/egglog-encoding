@@ -255,14 +255,6 @@ pub(crate) fn flat_actions(actions: &ResolvedActions) -> (ResolvedActions, Vec<S
     flatten_actions(&actions.0, &mut fresh_names(&[], actions))
 }
 
-/// The flat actions computing `expr`, with their variables taken from
-/// `names`. The last is an expression action holding the value: a variable,
-/// a literal, or a call applied to variables and literals.
-pub(crate) fn flat_value(expr: &ResolvedExpr, names: &mut SymbolGen) -> ResolvedActions {
-    let value = ResolvedAction::Expr(expr.span(), expr.clone());
-    flatten_actions(&[value], names).0
-}
-
 /// `merge` with its actions flat. Its result is a variable, a literal, or a
 /// call applied to variables and literals.
 pub(crate) fn flat_merge(merge: &ResolvedMerge) -> ResolvedMerge {
@@ -280,8 +272,7 @@ pub(crate) fn flat_merge(merge: &ResolvedMerge) -> ResolvedMerge {
 
 /// Flatten the queries, actions, and merge expressions of a resolved program
 /// that is in proof normal form and has no global bindings. Every top-level
-/// action becomes a block. The operands of an `extract` stay as written,
-/// since the command holds no actions.
+/// action becomes a block.
 pub(crate) fn flatten_program(program: Vec<ResolvedNCommand>) -> Vec<ResolvedNCommand> {
     program
         .into_iter()

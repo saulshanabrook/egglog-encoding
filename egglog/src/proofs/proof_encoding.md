@@ -11,7 +11,9 @@ source proof <── globals lift <── flatten lift <────────
 
 [`crate::passes`] lists the passes, each with its lift, and
 [`crate::passes::lift`] undoes them last to first. Construct-into changes no
-conclusion, so its lift does nothing.
+conclusion, so its lift does nothing. Not drawn is the first of these passes,
+which binds the operands an `extract` evaluates in actions of their own: its
+lift does nothing either.
 
 This follows the separation in the extended egglog paper: congruence lowering
 produces an ordinary program, instrumentation records its derivations, and a

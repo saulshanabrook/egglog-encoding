@@ -2,7 +2,7 @@
 mod tests {
     use crate::ast::{
         GenericAction, GenericNCommand, Literal, ResolvedAction, ResolvedCommand, ResolvedExpr,
-        RuleEvalMode,
+        ResolvedNCommand, RuleEvalMode,
     };
     use crate::passes::congruence::Origin;
     use crate::passes::congruence::head::{Firing, HeadPlan, HeadWalk};
@@ -13,6 +13,7 @@ mod tests {
     use crate::proofs::proof_checker::eval_expr_with_subst;
     use crate::proofs::proof_extraction::ProveExistsError;
     use crate::proofs::proof_format::{ProofId, ProofStore, Proposition};
+    use crate::proofs::proof_origin::ProofOrigin;
     use crate::util::{HashMap, HashSet, IndexMap};
     use crate::{
         CommandOutput, EGraph, Error, ProofEncodingUnsupportedReason, TermDag, TermId,
@@ -323,6 +324,64 @@ mod tests {
     }
 
     #[test]
+    fn terms_an_extract_builds_have_proofs() {
+        let mut graph = EGraph::new_with_proofs();
+        graph
+            .parse_and_run_program(
+                None,
+                "(datatype E (A) (B) (F E) (G E))
+                 (sort Es (Vec E))
+                 (rule ((= x (F y))) ((G x)))
+                 (let first (A))
+                 (extract (F first) (vec-length (vec-of (B))))
+                 (let last (F (B)))
+                 (run 1)
+                 (prove (G (F (A))))",
+            )
+            .unwrap();
+        let mut terms = TermDag::default();
+        let sort = graph.get_sort_by_name("E").unwrap().clone();
+        let [a, b] = ["A", "B"].map(|name| terms.app(name.into(), vec![]));
+        let inputs = [a, b].map(|child| (terms.app("F".into(), vec![child]), sort.clone()));
+        let inputs = [inputs.to_vec(), vec![(b, sort)]].concat();
+        let recorded = graph.record_existing_terms(&terms, &inputs).unwrap();
+        let mut origins = Vec::new();
+        let (mut store, roots) = recorded.lift_with_visitor(&graph, &mut |store, id, origin| {
+            let term = store.term_dag().to_string(store.get(id).lhs());
+            origins.push(match origin {
+                ProofOrigin::ExtractTerm {
+                    program,
+                    command,
+                    path,
+                } => {
+                    assert!(matches!(program[command], ResolvedNCommand::Extract(..)));
+                    ("operand".to_owned(), path.to_vec(), term)
+                }
+                ProofOrigin::GlobalTerm { action, path, .. } => {
+                    (format!("action {action}"), path.to_vec(), term)
+                }
+                _ => unreachable!("the program unions nothing and no rule built these"),
+            });
+        });
+        // The operands are not among the program's actions, so `last` is
+        // its second.
+        let expected = [
+            ("action 0", vec![0], "(A)"),
+            ("operand", vec![0], "(F (A))"),
+            ("operand", vec![1, 0, 0], "(B)"),
+            ("action 1", vec![0, 0], "(B)"),
+            ("action 1", vec![0], "(F (B))"),
+        ];
+        let expected = expected.map(|(site, path, term)| (site.to_owned(), path, term.to_owned()));
+        assert_eq!(origins, expected);
+        for root in roots {
+            store
+                .check_proof(root, recorded.checking_program(&graph))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn ordinary_extract_function_root_reads_existing_output() {
         let source = r#"
             (datatype E (A) (B))
@@ -502,13 +561,16 @@ mod tests {
                     "#,
                 )
                 .unwrap();
-            for command in [
-                "(extract (root))",
-                "(extract (root) (vec-length (vec-of (A))))",
+            for (command, evaluates) in [
+                ("(extract (root))", false),
+                // The count is evaluated before the `extract` reads the
+                // missing row.
+                ("(extract (root) (vec-length (vec-of (A))))", true),
             ] {
                 let shape = (egraph.num_nodes(), egraph.get_size("root"));
                 let error = egraph.parse_and_run_program(None, command).unwrap_err();
-                assert_eq!((egraph.num_nodes(), egraph.get_size("root")), shape);
+                assert_eq!(egraph.get_size("root"), shape.1);
+                assert_eq!(egraph.num_nodes() > shape.0, evaluates, "{command}");
                 assert!(
                     !matches!(error, Error::UnsupportedProofCommand { .. }),
                     "{error}"

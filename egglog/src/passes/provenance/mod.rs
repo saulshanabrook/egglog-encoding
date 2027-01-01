@@ -843,14 +843,6 @@ impl Instrument<'_> {
                 actions.0 = self.finish(instrumented, context, index);
             }
             Command::Action(action) => {
-                if let Action::Let(span, name, expr) = action {
-                    let mut context = self.context();
-                    let mut actions = Vec::new();
-                    let value = self.expression(expr.clone(), &mut context, &mut actions);
-                    let mut actions = self.finish(actions, context, index);
-                    actions.push(Action::Expr(span.clone(), value));
-                    return Command::LetBegin(span.clone(), name.clone(), GenericActions(actions));
-                }
                 return self.command(
                     Command::Actions(GenericActions(vec![action.clone()])),
                     index,
@@ -866,18 +858,9 @@ impl Instrument<'_> {
                 });
             }
             Command::Fail(_, nested) => {
-                *nested = nested
-                    .drain(..)
-                    .flat_map(|command| match self.command(command, index) {
-                        Command::LetBegin(span, name, mut actions) => {
-                            let Some(Action::Expr(_, value)) = actions.0.pop() else {
-                                unreachable!()
-                            };
-                            actions.0.push(Action::Let(span, name, value));
-                            actions.0.into_iter().map(Command::Action).collect()
-                        }
-                        command => vec![command],
-                    })
+                let commands = nested.drain(..);
+                *nested = commands
+                    .map(|command| self.command(command, index))
                     .collect();
             }
             _ => {}

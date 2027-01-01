@@ -6,14 +6,13 @@ mod maintain;
 
 use crate::ArcSort;
 use crate::ast::{
-    Change, Command, ContainerPrimitives, FunctionSubtype, GenericRunConfig, GenericSchedule,
-    Literal, Parser, ResolvedAction, ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand,
-    ResolvedRule, ResolvedSchedule, RunConfig, Schedule,
+    Change, Command, ContainerPrimitives, GenericRunConfig, GenericSchedule, Literal, Parser,
+    ResolvedAction, ResolvedExpr, ResolvedExprExt, ResolvedFact, ResolvedNCommand, ResolvedRule,
+    ResolvedSchedule, RunConfig, Schedule,
 };
 use crate::core::ResolvedCall;
 use crate::passes::construct_into::is_constructor;
 use crate::passes::flatten::flat::{FlatAction, FlatFact, call, reads_table};
-use crate::passes::flatten::flat_value;
 use crate::span;
 use crate::typechecking::TypeInfo;
 use crate::util::{FreshGen, HashMap, SymbolGen};
@@ -352,15 +351,16 @@ impl<'a> CongruencePass<'a> {
         (actions, var)
     }
 
-    /// Lower `expr`, which is not flat, to the actions computing it and the
-    /// variable or literal holding its value. An `extract` holds such
-    /// expressions, where the commands flattening reaches hold actions.
-    fn nested_value(&mut self, expr: &ResolvedExpr) -> (Vec<String>, String) {
-        let mut flat = flat_value(expr, &mut self.parser.symbol_gen).0;
-        let Some(ResolvedAction::Expr(_, value)) = flat.pop() else {
-            unreachable!("the actions computing a value end in it")
-        };
-        self.value(&flat, &value)
+    /// Lower an operand of an `extract`: a literal, or the value of a
+    /// function's row, which the function's root primitive reads.
+    fn read(&self, operand: &ResolvedExpr) -> String {
+        match call(operand) {
+            Some((head @ ResolvedCall::Func(function), args)) if !is_constructor(head) => {
+                format!("({} {})", self.state.roots[&function.name], operands(args))
+            }
+            Some(_) => panic!("an `extract` evaluates {operand} before congruence lowering"),
+            None => operand.to_string(),
+        }
     }
 
     /// The maintenance schedule if running `actions` can leave rows to
@@ -509,38 +509,15 @@ impl<'a> CongruencePass<'a> {
                 }
                 vec![Command::Fail(span.clone(), out).into()]
             }
+            // Its operands read rows alone: the terms it builds have
+            // top-level actions of their own by now.
             ResolvedNCommand::Extract(span, expr, variants) => {
-                // The extraction reads rebuilt tables.
-                let evaluated = [expr, variants];
-                let evaluated =
-                    evaluated.map(|expr| ResolvedAction::Expr(span.clone(), expr.clone()));
-                let rebuild = self.rebuild_after(&evaluated);
-                let mut actions = Vec::new();
-                let value = match expr {
-                    ResolvedExpr::Call(_, ResolvedCall::Func(func), args)
-                        if func.subtype == FunctionSubtype::Custom && args.is_empty() =>
-                    {
-                        let value = self.fresh();
-                        let root = &self.state.roots[&func.name];
-                        actions.push(format!("(let {value} ({root}))"));
-                        value
-                    }
-                    _ => {
-                        let (lowered, value) = self.nested_value(expr);
-                        actions.extend(lowered);
-                        value
-                    }
-                };
-                let (lowered, variants) = self.nested_value(variants);
-                actions.extend(lowered);
-                let mut out = self.emit(&actions.join(" "), None);
-                out.extend(rebuild);
+                let [value, variants] = [expr, variants].map(|operand| self.read(operand));
                 let mut extract = self.parse(&format!("(extract {value} {variants})"));
                 let Command::Extract(_, value, variants) = extract.pop().unwrap() else {
                     unreachable!()
                 };
-                out.push(Command::Extract(span.clone(), value, variants).into());
-                out
+                vec![Command::Extract(span.clone(), value, variants).into()]
             }
             // These write no rows. `pop` restores tables that `push` saved
             // between two commands.

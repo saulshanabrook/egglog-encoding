@@ -1,0 +1,25 @@
+---
+source: egglog/src/passes/pass_snapshots.rs
+expression: program
+---
+(sort E)
+(constructor A () E)
+(constructor F (E) E)
+
+(sort Es (Vec E))
+
+(function root () E :merge old :unextractable)
+
+(set (root) (A))
+
+(let $g (F (A)))
+
+(F $g)
+
+(extract $g 0)
+
+(extract (root) 0)
+
+(let @operand (F $g))
+(let @operand_1 (vec-length (vec-of (A) $g)))
+(extract @operand @operand_1)

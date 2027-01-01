@@ -10,6 +10,7 @@ proves that row of the program it takes.
 | --- | --- | --- | --- | --- |
 | [Proof normal form](proof_normal_form) | term encoding | queries as written | queries whose primitives the checker can evaluate | none |
 | [Input lowering](input) | term encoding | `(input …)` commands | one action per row of each file | none |
+| [Extract operands](extract_operands) | term encoding | operands an `extract` evaluates | a top-level `let` for each, before the `extract` | nothing: the checker counts those operands as top-level actions |
 | [Global lowering](globals) | native | globals | one table of globals per sort, read by the rules that mention them | [drops the reads](globals) from rule steps |
 | [Flattening](flatten) | term encoding | nested calls | one table read per fact, one call per action | [restores nested premises](flatten::lift) in rule steps |
 | [Construct-into](mod@construct_into) | term encoding | a `let` of a term, then a `union` with it | a `union` holding the call | nothing: no conclusion changes |
@@ -43,12 +44,16 @@ program does on the way down, and [`Proved`] holds each form:
 - Undoing recording gives a derivation of each row from other rows.
 - Undoing congruence lowering gives a proof of each row, whose rule steps
   are about the program that pass took.
-- Undoing construct-into, flattening, and global lowering leaves the same
-  proofs, with their rule steps rewritten to be about the program each took.
+- Undoing construct-into, flattening, global lowering, and extract operands
+  leaves the same proofs, with their rule steps rewritten to be about the
+  program each took.
 
 The passes before congruence lowering keep nothing for their lifts.
 [`Lowered`] runs them again on the checking program, and gives a rule,
-top-level action, or merge as any of them takes it. Recording keeps a
+top-level action, or merge as any of them takes it. A top-level action has
+one number in all of them: its index among the actions the checking program
+runs at its top level, which are its top-level actions and the operands its
+`extract`s evaluate. Recording keeps a
 [registry](provenance::registry) on the e-graph, which its lift and
 congruence lowering's read: the action lists it instrumented, and the tag
 congruence lowering gave each.
@@ -61,8 +66,8 @@ which [`proof_origin`](crate::proofs::proof_origin) maps back.
 ## Layout
 
 Each pass has a folder here holding its transformation and its lift:
-[`proof_normal_form`], [`input`], [`globals`], [`flatten`],
-[`mod@construct_into`], [`congruence`], and [`provenance`].
+[`proof_normal_form`], [`input`], [`extract_operands`], [`globals`],
+[`flatten`], [`mod@construct_into`], [`congruence`], and [`provenance`].
 
 [`table_primitives`] and [`container_primitives`] implement the operations a
 lowered program calls on its tables and containers.
