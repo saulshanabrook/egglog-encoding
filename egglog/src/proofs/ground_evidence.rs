@@ -2,7 +2,7 @@
 
 use super::ground::{Node, Row, fail};
 use super::proof_builder::{ProofBuilder, reflexive_at_rhs};
-use super::proof_checker::{ProofCheckError, eval_expr};
+use super::proof_checker::{ProofCheckError, eval_expr, live_commands};
 use super::proof_format::{Justification, ProofId, ProofStore, RecordedProofs};
 use super::proof_origin::{ProofVisitor, visit_origins};
 use crate::passes::provenance::extraction::Evidence;
@@ -10,13 +10,14 @@ use crate::passes::{self, Lowered};
 use crate::*;
 use std::iter::once;
 
-/// Evaluate top-level let definitions in declaration order.
+/// Evaluate the top-level let definitions in effect at the end of `program`,
+/// in declaration order.
 pub(in crate::proofs) fn global_bindings(
     program: &[ResolvedNCommand],
     dag: &mut TermDag,
 ) -> Result<HashMap<String, TermId>, ProofCheckError> {
     let mut bindings = HashMap::default();
-    for command in program {
+    for command in live_commands(program) {
         if let ResolvedNCommand::CoreAction(GenericAction::Let(_, var, expr)) = command {
             let term = eval_expr("global_action", expr, dag, &bindings)?;
             bindings.insert(var.name.clone(), term);
@@ -59,7 +60,7 @@ impl<'program> Proofs<'program> {
                 value_heads.insert(head);
             }
         }
-        let program = egraph.proof_check_program.as_slice();
+        let program = egraph.proof_checking_program();
         let mut store = ProofStore::new(TermDag::default(), normalizers, value_heads);
         let globals = global_bindings(program, &mut store.term_dag)
             .unwrap_or_else(|_| panic!("failed to gather globals from program"));

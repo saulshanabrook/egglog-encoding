@@ -17,7 +17,7 @@ use crate::ast::desugar::desugar_command;
 use crate::ast::{ResolvedAction, ResolvedMerge, ResolvedNCommand, ResolvedRule};
 use crate::proofs::ground::fail;
 use crate::proofs::proof_builder::ProofBuilder;
-use crate::proofs::proof_checker::evaluated_operands;
+use crate::proofs::proof_checker::{evaluated_operands, live_commands};
 use crate::proofs::proof_format::ProofId;
 use crate::util::{HashMap, INTERNAL_SYMBOL_PREFIX, SymbolGen};
 use crate::{EGraph, Error};
@@ -421,34 +421,41 @@ pub(crate) struct Lowered<'a> {
 }
 
 impl<'a> Lowered<'a> {
-    /// `program` is a checking program.
+    /// `program` is a checking program. Rules and functions are those in
+    /// effect at its end; a top-level action keeps its index among all of the
+    /// program's actions.
     pub(crate) fn new(program: &'a [ResolvedNCommand]) -> Self {
         let mut commands = Vec::new();
         let mut rules = HashMap::default();
         let mut functions = HashMap::default();
-        let mut actions = Vec::new();
-        for command in program {
+        for command in live_commands(program) {
             let index = commands.len();
             match command {
                 ResolvedNCommand::NormRule { rule } => {
-                    rules.entry(rule.name.as_str()).or_insert(index);
+                    rules.insert(rule.name.as_str(), index);
                 }
                 ResolvedNCommand::Function(function) => {
                     functions.insert(function.name.as_str(), index);
                 }
-                ResolvedNCommand::CoreAction(_) => actions.push((index, 0)),
-                // The operands an `extract` evaluates are top-level actions
-                // too, as the checker counts them.
-                ResolvedNCommand::Extract(_, expr, variants) => {
-                    let evaluated = evaluated_operands(expr, variants).count();
-                    if evaluated == 0 {
-                        continue;
-                    }
-                    actions.extend((0..evaluated).map(|nth| (index, nth)));
-                }
                 _ => continue,
             }
             commands.push(command);
+        }
+        let mut actions = Vec::new();
+        for command in program {
+            let runs = match command {
+                ResolvedNCommand::CoreAction(_) => 1,
+                // The operands an `extract` evaluates are top-level actions
+                // too, as the checker counts them.
+                ResolvedNCommand::Extract(_, expr, variants) => {
+                    evaluated_operands(expr, variants).count()
+                }
+                _ => 0,
+            };
+            if runs > 0 {
+                actions.extend((0..runs).map(|nth| (commands.len(), nth)));
+                commands.push(command);
+            }
         }
         let typed = lifted().iter();
         let typed = typed.take_while(|pass| matches!(pass.lower(), Lower::Typed(_)));
